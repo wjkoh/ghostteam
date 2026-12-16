@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -150,13 +151,42 @@ func runServe(args []string) error {
 	})
 
 	var builderWorker builder.StagingWorker
-	bCfg := builder.Config{
-		RepoPath:      os.Getenv("BUILDER_REPO_PATH"),
-		StagingTarget: os.Getenv("BUILDER_STAGING_TARGET"),
+	autoDeployStaging := envBool("BUILDER_AUTO_DEPLOY_STAGING", false)
+	ghCfg := builder.GitHubConfig{
+		Owner:             os.Getenv("BUILDER_GITHUB_OWNER"),
+		Repo:              os.Getenv("BUILDER_GITHUB_REPO"),
+		Token:             os.Getenv("BUILDER_GITHUB_TOKEN"),
+		ReviewerToken:     os.Getenv("BUILDER_GITHUB_REVIEWER_TOKEN"),
+		BaseBranch:        os.Getenv("BUILDER_BASE_BRANCH"),
+		StagingTarget:     os.Getenv("BUILDER_STAGING_TARGET"),
+		VerifyWorkflow:    os.Getenv("BUILDER_VERIFY_WORKFLOW"),
+		DeployWorkflow:    os.Getenv("BUILDER_DEPLOY_WORKFLOW"),
+		LiveSoakWorkflow:  os.Getenv("BUILDER_LIVE_SOAK_WORKFLOW"),
+		AutoApprovePR:     envBool("BUILDER_AUTO_APPROVE_PR", false),
+		AutoDeployStaging: autoDeployStaging,
 	}
-	if bCfg.Enabled() {
-		builderWorker = builder.New(bCfg, nil)
-		logger.Info("builder staging worker enabled", "staging_target", bCfg.StagingTarget)
+	if ghCfg.Enabled() {
+		builderWorker = builder.NewGitHubWorker(ghCfg)
+		logger.Info("github actions builder enabled",
+			"repo", ghCfg.Owner+"/"+ghCfg.Repo,
+			"staging_target", ghCfg.StagingTarget,
+			"auto_approve_pr", ghCfg.AutoApprovePR,
+			"auto_deploy_staging", ghCfg.AutoDeployStaging,
+		)
+	} else {
+		bCfg := builder.Config{
+			RepoPath:          os.Getenv("BUILDER_REPO_PATH"),
+			BaseBranch:        os.Getenv("BUILDER_BASE_BRANCH"),
+			StagingTarget:     os.Getenv("BUILDER_STAGING_TARGET"),
+			AutoDeployStaging: autoDeployStaging,
+		}
+		if bCfg.Enabled() {
+			builderWorker = builder.New(bCfg, nil)
+			logger.Info("local builder staging worker enabled",
+				"staging_target", bCfg.StagingTarget,
+				"auto_deploy_staging", bCfg.AutoDeployStaging,
+			)
+		}
 	}
 
 	var gate orchestrator.DecisionGate
@@ -270,5 +300,17 @@ func pollTelegram(ctx context.Context, cli *telegram.Client, orch *orchestrator.
 				log.Warn("handle telegram update error", "update_id", upd.UpdateID, "err", err)
 			}
 		}
+	}
+}
+
+func envBool(key string, fallback bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
 	}
 }

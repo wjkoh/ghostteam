@@ -866,10 +866,17 @@ type stagingPromotionMeta struct {
 	TargetHost string `json:"target_host"`
 }
 
-// PrepareStagingProposal runs the Builder verification gates and queues a pilot_admin staging promotion approval.
+// PrepareStagingProposal runs verification gates and either auto-deploys to the isolated staging sandbox
+// followed by live and soak tests (when AutoDeployEnabled is true) or queues a pilot_admin approval.
+// Global /pause always halts autonomous staging deployments fail-closed.
 func (o *Orchestrator) PrepareStagingProposal(ctx context.Context, req builder.ProposalRequest) (string, builder.ProposalResult, error) {
 	if o.builder == nil {
 		return "", builder.ProposalResult{}, builder.ErrNotConfigured
+	}
+	if paused, err := o.store.IsPaused(ctx); err != nil {
+		return "", builder.ProposalResult{}, err
+	} else if paused {
+		return "paused", builder.ProposalResult{}, policy.ErrSystemPaused
 	}
 	res, err := o.builder.PrepareStagingBranch(ctx, req)
 	if err != nil {
@@ -881,6 +888,44 @@ func (o *Orchestrator) PrepareStagingProposal(ctx context.Context, req builder.P
 		})
 		return "blocked", res, err
 	}
+
+	if o.builder.AutoDeployEnabled() {
+		if err := o.builder.DeployStaging(ctx, res.BranchName, res.TargetHost); err != nil {
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				TicketID:  res.TicketID,
+				EventType: "staging_auto_deploy_failed",
+				AfterText: fmt.Sprintf("%s -> %s: %v", res.BranchName, res.TargetHost, err),
+				Decision:  "failed",
+			})
+			return "auto_deploy_failed", res, err
+		}
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			TicketID:  res.TicketID,
+			EventType: "staging_auto_deployed",
+			AfterText: fmt.Sprintf("%s -> %s (pr_auto_approved=%v)", res.BranchName, res.TargetHost, res.PRAutoApproved),
+			Decision:  "deployed",
+		})
+		post, err := o.builder.VerifyStagingLive(ctx, res.BranchName, res.TargetHost)
+		if err != nil {
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				TicketID:  res.TicketID,
+				EventType: "staging_live_soak_failed",
+				AfterText: fmt.Sprintf("%s -> %s failed=%s", res.BranchName, res.TargetHost, post.FailedCheck),
+				Decision:  "failed",
+			})
+			o.notifyAdminsInfo(ctx, fmt.Sprintf("[Staging Alert] %s deployed to %s, live/soak failed at %s", res.BranchName, res.TargetHost, post.FailedCheck))
+			return "auto_deployed_live_failed", res, err
+		}
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			TicketID:  res.TicketID,
+			EventType: "staging_live_soak_passed",
+			AfterText: fmt.Sprintf("%s -> %s live=%v soak=%v", res.BranchName, res.TargetHost, post.LivePassed, post.SoakPassed),
+			Decision:  "verified",
+		})
+		o.notifyAdminsInfo(ctx, fmt.Sprintf("[Staging Verified] %s auto-deployed to %s; live and soak tests passed.", res.BranchName, res.TargetHost))
+		return "auto_deployed_and_verified", res, nil
+	}
+
 	metaBytes, _ := json.Marshal(stagingPromotionMeta{
 		BranchName: res.BranchName,
 		TargetHost: res.TargetHost,
@@ -894,7 +939,7 @@ func (o *Orchestrator) PrepareStagingProposal(ctx context.Context, req builder.P
 	if err != nil {
 		return "", res, err
 	}
-	o.notifyAdminsApproval(ctx, aprID, "Staging Promotion", fmt.Sprintf("%s -> %s (%d/4 gates passed)", res.BranchName, res.TargetHost, len(res.GateResults)))
+	o.notifyAdminsApproval(ctx, aprID, "Staging Promotion", fmt.Sprintf("%s -> %s (%d gates passed)", res.BranchName, res.TargetHost, len(res.GateResults)))
 	return "queued_approval:" + aprID, res, nil
 }
 
@@ -916,7 +961,31 @@ func (o *Orchestrator) executeStagingPromotion(ctx context.Context, apr store.Ap
 		AfterText: fmt.Sprintf("%s -> %s", meta.BranchName, meta.TargetHost),
 		Decision:  "deployed",
 	})
+	post, err := o.builder.VerifyStagingLive(ctx, meta.BranchName, meta.TargetHost)
+	if err != nil {
+		return err
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		TicketID:  apr.TicketID,
+		ActorID:   adminID,
+		EventType: "staging_live_soak_passed",
+		AfterText: fmt.Sprintf("%s -> %s live=%v soak=%v", meta.BranchName, meta.TargetHost, post.LivePassed, post.SoakPassed),
+		Decision:  "verified",
+	})
 	return nil
+}
+
+func (o *Orchestrator) notifyAdminsInfo(ctx context.Context, text string) {
+	if o.tg == nil {
+		return
+	}
+	for _, admin := range o.wl.AdminUsers() {
+		_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   text,
+		}, nil)
+	}
 }
 
 func (o *Orchestrator) boardSummaryText(ctx context.Context) (string, error) {

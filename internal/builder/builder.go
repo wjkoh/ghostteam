@@ -14,6 +14,7 @@ var (
 	ErrInvalidBranchName      = errors.New("builder: staging branch must match staging/* or agent/*")
 	ErrStagingTargetMismatch  = errors.New("builder: deploy target does not match configured staging host")
 	ErrVerificationGateFailed = errors.New("builder: automated verification gate failed")
+	ErrPostDeployFailed       = errors.New("builder: post-deploy live or soak verification failed")
 )
 
 var safeBranchRE = regexp.MustCompile(`^(staging|agent)/[a-zA-Z0-9._-]{2,80}$`)
@@ -35,6 +36,15 @@ func DefaultGates() []GateCommand {
 	}
 }
 
+// PostDeployGates returns live E2E and soak tests executed strictly against the staging URL.
+func PostDeployGates(targetHost string) []GateCommand {
+	targetURL := "https://" + strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(targetHost), "https://"), "http://")
+	return []GateCommand{
+		{Name: "verify:live", Cmd: "direnv", Args: []string{"exec", ".", "task", "verify:live", "TARGET_URL=" + targetURL}},
+		{Name: "verify:soak", Cmd: "direnv", Args: []string{"exec", ".", "task", "verify:soak", "SOAK_URL=" + targetURL}},
+	}
+}
+
 // CommandRunner abstracts subprocess execution for hermetic offline testing.
 type CommandRunner interface {
 	Run(ctx context.Context, dir, name string, args ...string) ([]byte, error)
@@ -51,12 +61,13 @@ func (ExecRunner) Run(ctx context.Context, dir, name string, args ...string) ([]
 
 // Config configures the Builder worker for a downstream repository and isolated staging target.
 type Config struct {
-	RepoPath      string
-	BaseBranch    string
-	StagingTarget string
-	Gates         []GateCommand
-	DeployCmd     string
-	DeployArgs    []string
+	RepoPath          string
+	BaseBranch        string
+	StagingTarget     string
+	AutoDeployStaging bool
+	Gates             []GateCommand
+	DeployCmd         string
+	DeployArgs        []string
 }
 
 func (c Config) normalized() Config {
@@ -71,7 +82,7 @@ func (c Config) normalized() Config {
 	}
 	if strings.TrimSpace(c.DeployCmd) == "" {
 		c.DeployCmd = "direnv"
-		c.DeployArgs = []string{"exec", ".", "task", "deploy:staging"}
+		c.DeployArgs = []string{"exec", ".", "task", "deploy:dev"}
 	}
 	return c
 }
@@ -96,21 +107,37 @@ type GateResult struct {
 	Output string `json:"output,omitempty"`
 }
 
-// ProposalResult captures full gate verification results prior to admin staging promotion.
+// ProposalResult captures full gate verification results prior to staging deployment.
 type ProposalResult struct {
 	TicketID          string       `json:"ticket_id"`
 	BranchName        string       `json:"branch_name"`
 	TargetHost        string       `json:"target_host"`
+	PRNumber          int          `json:"pr_number,omitempty"`
+	PRURL             string       `json:"pr_url,omitempty"`
+	PRAutoApproved    bool         `json:"pr_auto_approved,omitempty"`
 	Passed            bool         `json:"passed"`
 	ReadyForPromotion bool         `json:"ready_for_promotion"`
 	FailedGate        string       `json:"failed_gate,omitempty"`
 	GateResults       []GateResult `json:"gate_results"`
 }
 
-// StagingWorker defines the orchestrator port for verified staging proposals and deployments.
+// PostDeployResult records live test and soak test results against the deployed staging sandbox.
+type PostDeployResult struct {
+	BranchName  string       `json:"branch_name"`
+	TargetHost  string       `json:"target_host"`
+	Passed      bool         `json:"passed"`
+	LivePassed  bool         `json:"live_passed"`
+	SoakPassed  bool         `json:"soak_passed"`
+	FailedCheck string       `json:"failed_check,omitempty"`
+	Checks      []GateResult `json:"checks"`
+}
+
+// StagingWorker defines the orchestrator port for verified staging proposals, deploys, and live/soak checks.
 type StagingWorker interface {
 	PrepareStagingBranch(ctx context.Context, req ProposalRequest) (ProposalResult, error)
 	DeployStaging(ctx context.Context, branchName, targetHost string) error
+	VerifyStagingLive(ctx context.Context, branchName, targetHost string) (PostDeployResult, error)
+	AutoDeployEnabled() bool
 }
 
 var _ StagingWorker = (*Worker)(nil)
@@ -191,6 +218,51 @@ func (w *Worker) DeployStaging(ctx context.Context, branchName, targetHost strin
 		return fmt.Errorf("staging deploy to %s failed: %w (%s)", targetHost, err, trimOutput(out))
 	}
 	return nil
+}
+
+// VerifyStagingLive runs automated live E2E and soak tests strictly against the configured staging host.
+func (w *Worker) VerifyStagingLive(ctx context.Context, branchName, targetHost string) (PostDeployResult, error) {
+	res := PostDeployResult{
+		BranchName: strings.TrimSpace(branchName),
+		TargetHost: strings.TrimSpace(targetHost),
+	}
+	if !w.cfg.Enabled() {
+		return res, ErrNotConfigured
+	}
+	if !safeBranchRE.MatchString(res.BranchName) {
+		return res, fmt.Errorf("%w: %q", ErrInvalidBranchName, res.BranchName)
+	}
+	if res.TargetHost != w.cfg.StagingTarget {
+		return res, fmt.Errorf("%w: got %q want %q", ErrStagingTargetMismatch, res.TargetHost, w.cfg.StagingTarget)
+	}
+
+	for _, gate := range PostDeployGates(res.TargetHost) {
+		out, err := w.runner.Run(ctx, w.cfg.RepoPath, gate.Cmd, gate.Args...)
+		gr := GateResult{
+			Name:   gate.Name,
+			Passed: err == nil,
+			Output: trimOutput(out),
+		}
+		res.Checks = append(res.Checks, gr)
+		if err != nil {
+			res.Passed = false
+			res.FailedCheck = gate.Name
+			return res, fmt.Errorf("%w: %s: %v", ErrPostDeployFailed, gate.Name, err)
+		}
+		if gate.Name == "verify:live" {
+			res.LivePassed = true
+		}
+		if gate.Name == "verify:soak" {
+			res.SoakPassed = true
+		}
+	}
+	res.Passed = true
+	return res, nil
+}
+
+// AutoDeployEnabled reports whether passing staging builds auto-deploy to StagingTarget.
+func (w *Worker) AutoDeployEnabled() bool {
+	return w.cfg.AutoDeployStaging
 }
 
 func trimOutput(b []byte) string {

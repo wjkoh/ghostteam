@@ -76,6 +76,15 @@ func TestBuilderEnforcesGatesAndStagingOnlyTarget(t *testing.T) {
 		t.Fatalf("DeployStaging failed: %v", err)
 	}
 
+	// Post-deploy live E2E and soak verification runs strictly against staging host.
+	post, err := w.VerifyStagingLive(ctx, "staging/t1-001", "staging.example.com")
+	if err != nil || !post.Passed || !post.LivePassed || !post.SoakPassed || len(post.Checks) != 2 {
+		t.Fatalf("VerifyStagingLive failed: post=%+v err=%v", post, err)
+	}
+	if _, err := w.VerifyStagingLive(ctx, "staging/t1-001", "prod.example.com"); !errors.Is(err, ErrStagingTargetMismatch) {
+		t.Fatalf("expected ErrStagingTargetMismatch on prod live test, got %v", err)
+	}
+
 	// Failing gate halts immediately and marks ReadyForPromotion=false.
 	failRunner := &fakeRunner{failMatch: "verify:e2e"}
 	wf := New(Config{RepoPath: "/tmp/acme-app", StagingTarget: "staging.example.com"}, failRunner)

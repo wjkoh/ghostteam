@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -315,7 +316,13 @@ func (f *fakeBookClient) PatchChapter(_ context.Context, slug, _, content string
 
 type fakeBuilderWorker struct {
 	failPrepare bool
+	autoDeploy  bool
 	deployed    []string
+	verified    []string
+}
+
+func (f *fakeBuilderWorker) AutoDeployEnabled() bool {
+	return f.autoDeploy
 }
 
 func (f *fakeBuilderWorker) PrepareStagingBranch(_ context.Context, req builder.ProposalRequest) (builder.ProposalResult, error) {
@@ -331,6 +338,8 @@ func (f *fakeBuilderWorker) PrepareStagingBranch(_ context.Context, req builder.
 		TicketID:          req.TicketID,
 		BranchName:        req.BranchName,
 		TargetHost:        req.TargetHost,
+		PRNumber:          7,
+		PRAutoApproved:    f.autoDeploy,
 		Passed:            true,
 		ReadyForPromotion: true,
 		GateResults: []builder.GateResult{
@@ -345,6 +354,17 @@ func (f *fakeBuilderWorker) PrepareStagingBranch(_ context.Context, req builder.
 func (f *fakeBuilderWorker) DeployStaging(_ context.Context, branchName, targetHost string) error {
 	f.deployed = append(f.deployed, branchName+"@"+targetHost)
 	return nil
+}
+
+func (f *fakeBuilderWorker) VerifyStagingLive(_ context.Context, branchName, targetHost string) (builder.PostDeployResult, error) {
+	f.verified = append(f.verified, branchName+"@"+targetHost)
+	return builder.PostDeployResult{
+		BranchName: branchName,
+		TargetHost: targetHost,
+		Passed:     true,
+		LivePassed: true,
+		SoakPassed: true,
+	}, nil
 }
 
 func TestColleagueOTPOnboardingBoardSyncCitedPatchAndStagingPromotion(t *testing.T) {
@@ -491,5 +511,34 @@ func TestColleagueOTPOnboardingBoardSyncCitedPatchAndStagingPromotion(t *testing
 	}
 	if len(bld.deployed) != 1 || bld.deployed[0] != "staging/t1-001@staging.example.com" {
 		t.Fatalf("expected staging deploy executed after approval, got %v", bld.deployed)
+	}
+	if len(bld.verified) != 1 || bld.verified[0] != "staging/t1-001@staging.example.com" {
+		t.Fatalf("expected live and soak verification executed after staging deploy, got %v", bld.verified)
+	}
+
+	// 5. Autonomous staging mode auto-deploys and runs live+soak without manual approval,
+	// while still obeying global /pause fail-closed.
+	bld.autoDeploy = true
+	autoStatus, _, err := orch.PrepareStagingProposal(ctx, builder.ProposalRequest{
+		TicketID:   "T1-001",
+		BranchName: "staging/t1-auto",
+		TargetHost: "staging.example.com",
+	})
+	if err != nil || autoStatus != "auto_deployed_and_verified" {
+		t.Fatalf("expected auto_deployed_and_verified, got %q err=%v", autoStatus, err)
+	}
+	if len(bld.deployed) != 2 || len(bld.verified) != 2 {
+		t.Fatalf("expected autonomous deploy+live+soak executed, deployed=%v verified=%v", bld.deployed, bld.verified)
+	}
+
+	if err := st.SetPaused(ctx, true, "admin_stop"); err != nil {
+		t.Fatalf("SetPaused: %v", err)
+	}
+	if _, _, err := orch.PrepareStagingProposal(ctx, builder.ProposalRequest{
+		TicketID:   "T1-001",
+		BranchName: "staging/t1-paused",
+		TargetHost: "staging.example.com",
+	}); !errors.Is(err, policy.ErrSystemPaused) {
+		t.Fatalf("expected ErrSystemPaused to block autonomous staging deploy, got %v", err)
 	}
 }
