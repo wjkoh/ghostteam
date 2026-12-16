@@ -23,8 +23,12 @@ func (f *fakeBook) Search(_ context.Context, query string) (string, error) {
 	return f.resp, nil
 }
 
+func (f *fakeBook) TableOfContents(_ context.Context) (string, error)       { return "", nil }
 func (f *fakeBook) ReadChapter(_ context.Context, _ string) (string, error) { return "", nil }
 func (f *fakeBook) PatchChapter(_ context.Context, _, _, _ string) error    { return nil }
+func (f *fakeBook) PatchChapterSurgical(_ context.Context, _, _, _, _, _ string) error {
+	return nil
+}
 
 func TestScoutPrechecksGhostbookAndEnforcesDailyBudgetCeiling(t *testing.T) {
 	var secHits, masHits, acraHits, ofacHits, bdHits atomic.Int32

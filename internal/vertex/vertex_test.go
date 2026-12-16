@@ -2,6 +2,7 @@ package vertex
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wjkoh/ghostdesk/internal/email"
+	"github.com/wjkoh/ghostdesk/internal/orchestrator"
 )
 
 func TestMetadataTokenProviderCachingAndFailure(t *testing.T) {
@@ -162,6 +164,35 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 	// 5. Empty audio fails fast without upstream call.
 	if _, err := synth.TranscribeVoice(ctx, nil, "audio/ogg"); err == nil {
 		t.Fatal("expected error for empty voice payload")
+	}
+
+	// 6. Grounded ReplyDM enforces maxChars ceiling.
+	dmReply, err := synth.ReplyDM(ctx, orchestrator.DMReplyRequest{
+		UserName:         "Alice Smith",
+		Message:          "What is the current status?",
+		TicketsSummary:   "- [T1-001] (open): Wiring rule",
+		GhostbookContext: "Chapter 4 covers zero-custody rails.",
+		GhostbookURL:     "https://book.example.com",
+	}, 200)
+	if err != nil || dmReply == "" || utf8.RuneCountInString(dmReply) > 200 {
+		t.Fatalf("ReplyDM failed: reply=%q err=%v", dmReply, err)
+	}
+
+	// 7. Inline PDF attachment in SummarizeEmail passes multimodal inlineData.
+	pdfSummary, err := synth.SummarizeEmail(ctx, email.InboundEmail{
+		From:    "alice@example.com",
+		Subject: "Term Sheet",
+		Text:    "Attached.",
+		Attachments: []email.Attachment{
+			{
+				Filename:    "memo.pdf",
+				ContentType: "application/pdf",
+				Content:     base64.StdEncoding.EncodeToString([]byte("%PDF-1.4 sample")),
+			},
+		},
+	}, 200)
+	if err != nil || pdfSummary == "" {
+		t.Fatalf("SummarizeEmail with inline PDF failed: %q err=%v", pdfSummary, err)
 	}
 }
 

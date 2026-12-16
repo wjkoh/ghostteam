@@ -304,6 +304,8 @@ func (f *fakeBookClient) Search(_ context.Context, query string) (string, error)
 	return `{"matches":[]}`, nil
 }
 
+func (f *fakeBookClient) TableOfContents(_ context.Context) (string, error) { return "", nil }
+
 func (f *fakeBookClient) ReadChapter(_ context.Context, slug string) (string, error) {
 	return f.patches[slug], nil
 }
@@ -313,6 +315,14 @@ func (f *fakeBookClient) PatchChapter(_ context.Context, slug, _, content string
 		f.patches = make(map[string]string)
 	}
 	f.patches[slug] = content
+	return nil
+}
+
+func (f *fakeBookClient) PatchChapterSurgical(_ context.Context, slug, _, _, _, newText string) error {
+	if f.patches == nil {
+		f.patches = make(map[string]string)
+	}
+	f.patches[slug] = newText
 	return nil
 }
 

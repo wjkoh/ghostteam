@@ -37,9 +37,20 @@ type DecisionGate interface {
 	CheckContradiction(ctx context.Context, chapter, text string) (ContradictionCheck, error)
 }
 
+type DMReplyRequest struct {
+	UserName         string
+	Honorific        string
+	Message          string
+	TicketsSummary   string
+	MeetingsSummary  string
+	GhostbookContext string
+	GhostbookURL     string
+}
+
 type Synthesizer interface {
 	SummarizeEmail(ctx context.Context, msg email.InboundEmail, maxChars int) (string, error)
 	TranscribeVoice(ctx context.Context, audio []byte, mimeType string) (string, error)
+	ReplyDM(ctx context.Context, req DMReplyRequest, maxChars int) (string, error)
 }
 
 type HeuristicGate struct{}
@@ -82,6 +93,14 @@ func (TemplateSynthesizer) TranscribeVoice(_ context.Context, audio []byte, mime
 		mimeType = "audio/ogg"
 	}
 	return fmt.Sprintf("Voice note captured (%d bytes, %s).", len(audio), mimeType), nil
+}
+
+func (s TemplateSynthesizer) ReplyDM(_ context.Context, req DMReplyRequest, maxChars int) (string, error) {
+	url := req.GhostbookURL
+	if url == "" {
+		url = s.BookURL
+	}
+	return truncateRunes(fmt.Sprintf("Recorded. Full context log: %s", url), maxChars), nil
 }
 
 type Orchestrator struct {
@@ -353,13 +372,55 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 		AfterText: text,
 		Decision:  "captured",
 	})
-	reply := fmt.Sprintf("Recorded. Full context log: %s", o.wl.GhostbookURL)
+	reply := o.buildGroundedDMReply(ctx, user, text)
 	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
 		ChatID: user.TelegramID,
 		Kind:   policy.KindDirectReply,
 		Text:   truncateRunes(reply, o.wl.MaxTelegramChars),
 	}, nil)
 	return err
+}
+
+func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.User, text string) string {
+	tickets, _ := o.store.ListAllTickets(ctx)
+	var tb strings.Builder
+	for _, t := range tickets {
+		fmt.Fprintf(&tb, "- [%s] (%s, chapter %s): %s\n", t.ID, t.Status, t.Chapter, t.Title)
+	}
+
+	meetings, _ := o.store.ListMeetings(ctx, "scheduled")
+	var mb strings.Builder
+	for _, m := range meetings {
+		fmt.Fprintf(&mb, "- %s at %s (%s)\n", m.Summary, m.StartUTC.UTC().Format("2006-01-02 15:04 UTC"), m.MeetingURL)
+	}
+
+	var gb strings.Builder
+	if o.book != nil {
+		if res, err := o.book.Search(ctx, text); err == nil && strings.TrimSpace(res) != "" {
+			gb.WriteString("Search matches:\n")
+			gb.WriteString(truncateRunes(strings.TrimSpace(res), 3000))
+			gb.WriteString("\n")
+		}
+		if toc, err := o.book.TableOfContents(ctx); err == nil && strings.TrimSpace(toc) != "" {
+			gb.WriteString("Table of contents:\n")
+			gb.WriteString(truncateRunes(strings.TrimSpace(toc), 2000))
+		}
+	}
+
+	reply, err := o.synth.ReplyDM(ctx, DMReplyRequest{
+		UserName:         user.DisplayName,
+		Honorific:        user.Honorific,
+		Message:          text,
+		TicketsSummary:   tb.String(),
+		MeetingsSummary:  mb.String(),
+		GhostbookContext: gb.String(),
+		GhostbookURL:     o.wl.GhostbookURL,
+	}, o.wl.MaxTelegramChars)
+	if err != nil || strings.TrimSpace(reply) == "" {
+		o.log.Warn("grounded DM synthesis fallback", "err", err)
+		return fmt.Sprintf("Recorded. Full context log: %s", o.wl.GhostbookURL)
+	}
+	return reply
 }
 
 func (o *Orchestrator) DispatchGapQuestion(ctx context.Context, ticketID string, targetUserID int64) (string, error) {

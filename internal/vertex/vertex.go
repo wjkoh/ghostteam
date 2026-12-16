@@ -421,7 +421,8 @@ func NewSynthesizer(client *Client, bookURL string) *Synthesizer {
 	}
 }
 
-// SummarizeEmail generates a concise 3-line summary bounded strictly by maxChars runes.
+// SummarizeEmail generates a concise 3-line summary bounded strictly by maxChars runes,
+// passing the first PDF attachment inline to Gemini 4 Neon when present.
 func (s *Synthesizer) SummarizeEmail(ctx context.Context, msg email.InboundEmail, maxChars int) (string, error) {
 	if s.client == nil {
 		return "", ErrNotConfigured
@@ -430,10 +431,22 @@ func (s *Synthesizer) SummarizeEmail(ctx context.Context, msg email.InboundEmail
 		maxChars = 300
 	}
 
+	const maxInlinePDFBytes = 8 << 20
+	var inlineMime string
+	var inlineBytes []byte
 	attNames := make([]string, 0, len(msg.Attachments))
 	for _, a := range msg.Attachments {
 		if name := strings.TrimSpace(a.Filename); name != "" {
 			attNames = append(attNames, name)
+		}
+		if inlineMime == "" && strings.TrimSpace(a.Content) != "" &&
+			(strings.Contains(strings.ToLower(a.ContentType), "application/pdf") ||
+				strings.HasSuffix(strings.ToLower(strings.TrimSpace(a.Filename)), ".pdf")) {
+			if decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(a.Content)); err == nil &&
+				len(decoded) > 0 && len(decoded) <= maxInlinePDFBytes {
+				inlineMime = "application/pdf"
+				inlineBytes = decoded
+			}
 		}
 	}
 
@@ -451,6 +464,50 @@ func (s *Synthesizer) SummarizeEmail(ctx context.Context, msg email.InboundEmail
 		fmt.Fprintf(&b, "Reference URL: %s\n", s.bookURL)
 	}
 	fmt.Fprintf(&b, "Body:\n%s", truncateRunes(strings.TrimSpace(msg.Text), 4000))
+
+	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), inlineMime, inlineBytes, false)
+	if err != nil {
+		return "", err
+	}
+	return truncateRunes(strings.TrimSpace(out), maxChars), nil
+}
+
+// ReplyDM answers a teammate's Telegram DM directly in their language, grounded strictly in live
+// Ghostbook search results, open /board gap tickets, and scheduled meetings, bounded by maxChars runes.
+func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyRequest, maxChars int) (string, error) {
+	if s.client == nil {
+		return "", ErrNotConfigured
+	}
+	if maxChars <= 0 {
+		maxChars = 200
+	}
+	sysPrompt := fmt.Sprintf(
+		"You are an internal AI agent team replying to a teammate in Telegram DM. "+
+			"Reply in the exact same language as the user message (Korean or English) with concise, active prose. "+
+			"Answer questions directly using ONLY the provided open gap tickets, scheduled meetings, and Master Book excerpts. "+
+			"Never fabricate facts or numbers. If the user shared an update, acknowledge the specific fact recorded. "+
+			"Keep the entire reply strictly under %d characters with zero markdown syntax.",
+		maxChars,
+	)
+	var b strings.Builder
+	if req.Honorific != "" {
+		fmt.Fprintf(&b, "Teammate: %s (%s)\n", req.UserName, req.Honorific)
+	} else if req.UserName != "" {
+		fmt.Fprintf(&b, "Teammate: %s\n", req.UserName)
+	}
+	fmt.Fprintf(&b, "Message: %s\n\n", strings.TrimSpace(req.Message))
+	if strings.TrimSpace(req.TicketsSummary) != "" {
+		fmt.Fprintf(&b, "Tracked /board gaps:\n%s\n", req.TicketsSummary)
+	}
+	if strings.TrimSpace(req.MeetingsSummary) != "" {
+		fmt.Fprintf(&b, "Scheduled meetings:\n%s\n", req.MeetingsSummary)
+	}
+	if strings.TrimSpace(req.GhostbookContext) != "" {
+		fmt.Fprintf(&b, "Master Book context:\n%s\n", truncateRunes(req.GhostbookContext, 4500))
+	}
+	if req.GhostbookURL != "" {
+		fmt.Fprintf(&b, "Master Book URL: %s\n", req.GhostbookURL)
+	}
 
 	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
 	if err != nil {
