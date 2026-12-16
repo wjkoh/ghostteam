@@ -67,14 +67,33 @@ type Trajectory struct {
 }
 
 type Metrics struct {
-	EventsTotal      int
-	OpenTickets      int
-	ConflictTickets  int
-	ResolvedTickets  int
-	PendingApprovals int
-	Trajectories     int
-	DynamicUsers     int
-	Paused           bool
+	EventsTotal       int
+	OpenTickets       int
+	ConflictTickets   int
+	ResolvedTickets   int
+	PendingApprovals  int
+	Trajectories      int
+	DynamicUsers      int
+	ScheduledMeetings int
+	Paused            bool
+}
+
+type Meeting struct {
+	UID            string
+	Sequence       int
+	Method         string
+	Summary        string
+	OrganizerEmail string
+	Attendees      []string
+	Location       string
+	MeetingURL     string
+	StartUTC       time.Time
+	EndUTC         time.Time
+	Status         string
+	RSVPStatus     string
+	RawICS         string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 type OnboardingRequest struct {
@@ -216,6 +235,25 @@ CREATE TABLE IF NOT EXISTS enrichment_spend (
 	created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_enrichment_spend_day ON enrichment_spend(day_key);
+
+CREATE TABLE IF NOT EXISTS meetings (
+	uid TEXT PRIMARY KEY,
+	sequence INTEGER NOT NULL DEFAULT 0,
+	method TEXT NOT NULL DEFAULT 'REQUEST',
+	summary TEXT NOT NULL DEFAULT '',
+	organizer_email TEXT NOT NULL DEFAULT '',
+	attendees_json TEXT NOT NULL DEFAULT '[]',
+	location TEXT NOT NULL DEFAULT '',
+	meeting_url TEXT NOT NULL DEFAULT '',
+	start_utc TEXT NOT NULL DEFAULT '',
+	end_utc TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'scheduled',
+	rsvp_status TEXT NOT NULL DEFAULT '',
+	raw_ics TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_meetings_start ON meetings(start_utc);
 `
 
 func Open(path string) (*Store, error) {
@@ -518,6 +556,7 @@ func (s *Store) Metrics(ctx context.Context) (Metrics, error) {
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approvals WHERE status='pending'`).Scan(&m.PendingApprovals)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM trajectories`).Scan(&m.Trajectories)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dynamic_users`).Scan(&m.DynamicUsers)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM meetings WHERE status='scheduled'`).Scan(&m.ScheduledMeetings)
 	return m, nil
 }
 
@@ -705,4 +744,109 @@ func (s *Store) ReserveEnrichmentSpend(ctx context.Context, provider, query stri
 		return false, current, err
 	}
 	return true, current + costUSD, nil
+}
+
+func (s *Store) UpsertMeeting(ctx context.Context, m Meeting) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	if m.Status == "" {
+		m.Status = "scheduled"
+	}
+	if m.Method == "" {
+		m.Method = "REQUEST"
+	}
+	attJSON, err := json.Marshal(m.Attendees)
+	if err != nil {
+		return err
+	}
+	startStr := ""
+	if !m.StartUTC.IsZero() {
+		startStr = m.StartUTC.UTC().Format(time.RFC3339)
+	}
+	endStr := ""
+	if !m.EndUTC.IsZero() {
+		endStr = m.EndUTC.UTC().Format(time.RFC3339)
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO meetings(uid, sequence, method, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(uid) DO UPDATE SET
+			sequence=excluded.sequence,
+			method=excluded.method,
+			summary=excluded.summary,
+			organizer_email=excluded.organizer_email,
+			attendees_json=excluded.attendees_json,
+			location=excluded.location,
+			meeting_url=excluded.meeting_url,
+			start_utc=excluded.start_utc,
+			end_utc=excluded.end_utc,
+			status=excluded.status,
+			rsvp_status=excluded.rsvp_status,
+			raw_ics=excluded.raw_ics,
+			updated_at=excluded.updated_at
+	`, m.UID, m.Sequence, m.Method, m.Summary, m.OrganizerEmail, string(attJSON), m.Location, m.MeetingURL, startStr, endStr, m.Status, m.RSVPStatus, m.RawICS, now, now)
+	return err
+}
+
+func (s *Store) GetMeeting(ctx context.Context, uid string) (Meeting, error) {
+	var m Meeting
+	var attRaw, startRaw, endRaw, createdRaw, updatedRaw string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT uid, sequence, method, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at
+		FROM meetings WHERE uid=?
+	`, uid).Scan(&m.UID, &m.Sequence, &m.Method, &m.Summary, &m.OrganizerEmail, &attRaw, &m.Location, &m.MeetingURL, &startRaw, &endRaw, &m.Status, &m.RSVPStatus, &m.RawICS, &createdRaw, &updatedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Meeting{}, ErrNotFound
+	}
+	if err != nil {
+		return Meeting{}, err
+	}
+	_ = json.Unmarshal([]byte(attRaw), &m.Attendees)
+	if startRaw != "" {
+		m.StartUTC, _ = time.Parse(time.RFC3339, startRaw)
+	}
+	if endRaw != "" {
+		m.EndUTC, _ = time.Parse(time.RFC3339, endRaw)
+	}
+	m.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+	m.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+	return m, nil
+}
+
+func (s *Store) ListMeetings(ctx context.Context, statusFilter string) ([]Meeting, error) {
+	var rows *sql.Rows
+	var err error
+	if statusFilter == "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT uid, sequence, method, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at
+			FROM meetings ORDER BY start_utc ASC
+		`)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT uid, sequence, method, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at
+			FROM meetings WHERE status=? ORDER BY start_utc ASC
+		`, statusFilter)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Meeting
+	for rows.Next() {
+		var m Meeting
+		var attRaw, startRaw, endRaw, createdRaw, updatedRaw string
+		if err := rows.Scan(&m.UID, &m.Sequence, &m.Method, &m.Summary, &m.OrganizerEmail, &attRaw, &m.Location, &m.MeetingURL, &startRaw, &endRaw, &m.Status, &m.RSVPStatus, &m.RawICS, &createdRaw, &updatedRaw); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(attRaw), &m.Attendees)
+		if startRaw != "" {
+			m.StartUTC, _ = time.Parse(time.RFC3339, startRaw)
+		}
+		if endRaw != "" {
+			m.EndUTC, _ = time.Parse(time.RFC3339, endRaw)
+		}
+		m.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+		m.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }

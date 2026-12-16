@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -540,5 +541,96 @@ func TestColleagueOTPOnboardingBoardSyncCitedPatchAndStagingPromotion(t *testing
 		TargetHost: "staging.example.com",
 	}); !errors.Is(err, policy.ErrSystemPaused) {
 		t.Fatalf("expected ErrSystemPaused to block autonomous staging deploy, got %v", err)
+	}
+}
+
+func TestIMIPCalendarInviteAutoRSVPExternalHoldAndCancel(t *testing.T) {
+	orch, st, tg, mail := setupOrchestrator(t)
+	ctx := context.Background()
+
+	internalICS := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"VERSION:2.0",
+		"METHOD:REQUEST",
+		"BEGIN:VEVENT",
+		"UID:mtg-internal-001@example.com",
+		"SEQUENCE:0",
+		"DTSTART:20261218T180000Z",
+		"DTEND:20261218T183000Z",
+		"SUMMARY:Weekly Sync",
+		"DESCRIPTION:Google Meet https://meet.google.com/xyz-abcd-efg",
+		"ORGANIZER:mailto:alice@example.com",
+		"ATTENDEE:mailto:desk@example.com",
+		"END:VEVENT",
+		"END:VCALENDAR",
+	}, "\r\n")
+
+	// 1. Internal invite auto-accepts with METHOD:REPLY .ics attachment and shows in feed.
+	if err := orch.HandleInboundEmail(ctx, email.InboundEmail{
+		From:    "alice@example.com",
+		Subject: "Invitation: Weekly Sync",
+		Attachments: []email.Attachment{
+			{
+				Filename:    "invite.ics",
+				ContentType: "text/calendar; method=REQUEST",
+				Content:     base64.StdEncoding.EncodeToString([]byte(internalICS)),
+			},
+		},
+	}); err != nil {
+		t.Fatalf("HandleInboundEmail internal ICS: %v", err)
+	}
+	if len(mail.sent) != 1 || !mail.sent[0].CalendarRSVP || len(mail.sent[0].Attachments) != 1 {
+		t.Fatalf("expected 1 iMIP RSVP email with .ics attachment, got %+v", mail.sent)
+	}
+	decodedReply, err := base64.StdEncoding.DecodeString(mail.sent[0].Attachments[0].ContentBase64)
+	if err != nil || !strings.Contains(string(decodedReply), "METHOD:REPLY") || !strings.Contains(string(decodedReply), "PARTSTAT=ACCEPTED") {
+		t.Fatalf("invalid METHOD:REPLY ICS attachment: %q err=%v", string(decodedReply), err)
+	}
+	mtg, err := st.GetMeeting(ctx, "mtg-internal-001@example.com")
+	if err != nil || mtg.Status != "scheduled" || mtg.MeetingURL != "https://meet.google.com/xyz-abcd-efg" {
+		t.Fatalf("unexpected persisted meeting: %+v err=%v", mtg, err)
+	}
+	feed, err := orch.RenderCalendarFeed(ctx)
+	if err != nil || !strings.Contains(feed, "mtg-internal-001@example.com") {
+		t.Fatalf("expected meeting in calendar feed: %q err=%v", feed, err)
+	}
+
+	// 2. External domain invite pauses for pilot_admin approval (zero auto-RSVP).
+	extICS := strings.ReplaceAll(internalICS, "mtg-internal-001@example.com", "mtg-ext-002@outside.org")
+	extICS = strings.ReplaceAll(extICS, "alice@example.com", "vendor@outside.org")
+	if err := orch.HandleInboundEmail(ctx, email.InboundEmail{
+		From:    "vendor@outside.org",
+		Subject: "External Intro",
+		Text:    extICS,
+	}); err != nil {
+		t.Fatalf("HandleInboundEmail external ICS: %v", err)
+	}
+	if len(mail.sent) != 1 {
+		t.Fatalf("external invite must not auto-RSVP, got %d sent emails", len(mail.sent))
+	}
+	extMtg, err := st.GetMeeting(ctx, "mtg-ext-002@outside.org")
+	if err != nil || extMtg.Status != "pending_approval" {
+		t.Fatalf("expected external meeting pending_approval, got %+v err=%v", extMtg, err)
+	}
+	if len(tg.sent) == 0 {
+		t.Fatal("expected pilot_admin notification for external calendar invite")
+	}
+
+	// 3. METHOD:CANCEL cancels the meeting and drops it from scheduled feed.
+	cancelICS := strings.ReplaceAll(internalICS, "METHOD:REQUEST", "METHOD:CANCEL")
+	if err := orch.HandleInboundEmail(ctx, email.InboundEmail{
+		From:    "alice@example.com",
+		Subject: "Canceled: Weekly Sync",
+		Text:    cancelICS,
+	}); err != nil {
+		t.Fatalf("HandleInboundEmail cancel ICS: %v", err)
+	}
+	cancelled, _ := st.GetMeeting(ctx, "mtg-internal-001@example.com")
+	if cancelled.Status != "cancelled" {
+		t.Fatalf("expected cancelled meeting, got %+v", cancelled)
+	}
+	feedAfter, _ := orch.RenderCalendarFeed(ctx)
+	if strings.Contains(feedAfter, "mtg-internal-001@example.com") {
+		t.Fatalf("cancelled meeting must not appear in scheduled feed: %q", feedAfter)
 	}
 }

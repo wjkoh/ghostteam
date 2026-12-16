@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -247,6 +248,31 @@ func runServe(args []string) error {
 		_ = json.NewEncoder(w).Encode(m)
 	})
 	mux.Handle("/webhooks/resend", mailClient.WebhookHandler(orch.HandleInboundEmail))
+
+	calFeedToken := strings.TrimSpace(os.Getenv("CALENDAR_FEED_TOKEN"))
+	mux.HandleFunc("/calendar.ics", func(w http.ResponseWriter, r *http.Request) {
+		if calFeedToken == "" {
+			http.Error(w, "calendar feed disabled", http.StatusNotFound)
+			return
+		}
+		provided := strings.TrimSpace(r.URL.Query().Get("token"))
+		if provided == "" {
+			if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
+				provided = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+			}
+		}
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(calFeedToken)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		feed, err := orch.RenderCalendarFeed(r.Context())
+		if err != nil {
+			http.Error(w, "calendar feed error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/calendar; charset=utf-8")
+		_, _ = w.Write([]byte(feed))
+	})
 
 	srv := &http.Server{
 		Addr:              *listen,

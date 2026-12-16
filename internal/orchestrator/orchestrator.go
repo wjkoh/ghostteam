@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wjkoh/ghostdesk/internal/builder"
+	"github.com/wjkoh/ghostdesk/internal/calendar"
 	"github.com/wjkoh/ghostdesk/internal/config"
 	"github.com/wjkoh/ghostdesk/internal/email"
 	"github.com/wjkoh/ghostdesk/internal/ghostbook"
@@ -403,6 +405,11 @@ func (o *Orchestrator) HandleInboundEmail(ctx context.Context, msg email.Inbound
 		SenderEmail: msg.From,
 		PayloadJSON: string(raw),
 	})
+
+	// Check for iMIP .ics calendar invite or cancellation before running prose summary path.
+	if rawICS, ok := extractInboundICS(msg); ok {
+		return o.handleInboundCalendarICS(ctx, msg.From, rawICS)
+	}
 
 	check, err := o.gate.CheckContradiction(ctx, "", msg.Subject+" "+msg.Text)
 	if err != nil {
@@ -1030,6 +1037,171 @@ func extractCorporateEmail(text string) (string, bool) {
 				return strings.ToLower(clean), true
 			}
 		}
+	}
+	return "", false
+}
+
+func (o *Orchestrator) RenderCalendarFeed(ctx context.Context) (string, error) {
+	meetings, err := o.store.ListMeetings(ctx, "scheduled")
+	if err != nil {
+		return "", err
+	}
+	events := make([]calendar.Event, 0, len(meetings))
+	for _, m := range meetings {
+		events = append(events, calendar.Event{
+			UID:            m.UID,
+			Sequence:       m.Sequence,
+			Method:         m.Method,
+			Summary:        m.Summary,
+			Location:       m.Location,
+			MeetingURL:     m.MeetingURL,
+			OrganizerEmail: m.OrganizerEmail,
+			Attendees:      m.Attendees,
+			StartUTC:       m.StartUTC,
+			EndUTC:         m.EndUTC,
+		})
+	}
+	return calendar.BuildFeedICS(o.wl.TeamID+" Agent Schedule", events, time.Now().UTC()), nil
+}
+
+func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail, rawICS string) error {
+	ev, err := calendar.ParseICS(rawICS)
+	if err != nil {
+		return err
+	}
+	organizer := ev.OrganizerEmail
+	if organizer == "" {
+		organizer = strings.ToLower(strings.TrimSpace(senderEmail))
+		ev.OrganizerEmail = organizer
+	}
+
+	if ev.Method == calendar.MethodCancel {
+		if err := o.store.UpsertMeeting(ctx, store.Meeting{
+			UID:            ev.UID,
+			Sequence:       ev.Sequence,
+			Method:         ev.Method,
+			Summary:        ev.Summary,
+			OrganizerEmail: organizer,
+			Attendees:      ev.Attendees,
+			Location:       ev.Location,
+			MeetingURL:     ev.MeetingURL,
+			StartUTC:       ev.StartUTC,
+			EndUTC:         ev.EndUTC,
+			Status:         "cancelled",
+			RSVPStatus:     "CANCELLED",
+			RawICS:         rawICS,
+		}); err != nil {
+			return err
+		}
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			EventType: "meeting_cancelled",
+			AfterText: fmt.Sprintf("%s (%s)", ev.Summary, ev.UID),
+			Decision:  "cancelled",
+		})
+		return nil
+	}
+
+	// Governance guardrail: external organizers or meetings containing never_dm_observer_only attendees
+	// pause for pilot_admin review instead of auto-accepting.
+	needsAdmin := !o.wl.IsAllowedEmailDomain(organizer)
+	if !needsAdmin {
+		for _, att := range ev.Attendees {
+			if u, found := o.wl.LookupEmail(att); found && u.Tier == config.TierNeverDM {
+				needsAdmin = true
+				break
+			}
+		}
+	}
+	if needsAdmin {
+		if err := o.store.UpsertMeeting(ctx, store.Meeting{
+			UID:            ev.UID,
+			Sequence:       ev.Sequence,
+			Method:         ev.Method,
+			Summary:        ev.Summary,
+			OrganizerEmail: organizer,
+			Attendees:      ev.Attendees,
+			Location:       ev.Location,
+			MeetingURL:     ev.MeetingURL,
+			StartUTC:       ev.StartUTC,
+			EndUTC:         ev.EndUTC,
+			Status:         "pending_approval",
+			RSVPStatus:     "NEEDS-ACTION",
+			RawICS:         rawICS,
+		}); err != nil {
+			return err
+		}
+		aprID, err := o.store.CreateApproval(ctx, store.Approval{
+			Kind:        "calendar_invite",
+			TargetEmail: organizer,
+			Body:        fmt.Sprintf("Calendar invite from %s: %s (%s)", organizer, ev.Summary, ev.MeetingURL),
+		})
+		if err != nil {
+			return err
+		}
+		o.notifyAdminsApproval(ctx, aprID, "Calendar Invite Review", fmt.Sprintf("%s invited %s: %s", organizer, o.wl.EmailAddress, ev.Summary))
+		return nil
+	}
+
+	if err := o.store.UpsertMeeting(ctx, store.Meeting{
+		UID:            ev.UID,
+		Sequence:       ev.Sequence,
+		Method:         ev.Method,
+		Summary:        ev.Summary,
+		OrganizerEmail: organizer,
+		Attendees:      ev.Attendees,
+		Location:       ev.Location,
+		MeetingURL:     ev.MeetingURL,
+		StartUTC:       ev.StartUTC,
+		EndUTC:         ev.EndUTC,
+		Status:         "scheduled",
+		RSVPStatus:     calendar.PartStatAccepted,
+		RawICS:         rawICS,
+	}); err != nil {
+		return err
+	}
+
+	replyICS := calendar.BuildReplyICS(ev, o.wl.EmailAddress, calendar.PartStatAccepted, time.Now().UTC())
+	_, err = o.mail.SendReply(ctx, policy.EmailRequest{
+		To:           organizer,
+		Subject:      "Accepted: " + ev.Summary,
+		Body:         fmt.Sprintf("Accepted %s (%s).", ev.Summary, ev.StartUTC.UTC().Format(time.RFC3339)),
+		CalendarRSVP: true,
+		Attachments: []policy.EmailAttachment{
+			{
+				Filename:      "invite.ics",
+				ContentType:   "text/calendar; method=REPLY; charset=UTF-8",
+				ContentBase64: base64.StdEncoding.EncodeToString([]byte(replyICS)),
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		EventType: "meeting_rsvp_accepted",
+		AfterText: fmt.Sprintf("%s (%s) url=%s", ev.Summary, ev.UID, ev.MeetingURL),
+		Decision:  "accepted",
+	})
+	return nil
+}
+
+func extractInboundICS(msg email.InboundEmail) (string, bool) {
+	for _, att := range msg.Attachments {
+		isICS := strings.Contains(strings.ToLower(att.ContentType), "text/calendar") ||
+			strings.HasSuffix(strings.ToLower(strings.TrimSpace(att.Filename)), ".ics")
+		if !isICS || strings.TrimSpace(att.Content) == "" {
+			continue
+		}
+		raw := strings.TrimSpace(att.Content)
+		if strings.Contains(raw, "BEGIN:VCALENDAR") {
+			return raw, true
+		}
+		if decoded, err := base64.StdEncoding.DecodeString(raw); err == nil && strings.Contains(string(decoded), "BEGIN:VCALENDAR") {
+			return string(decoded), true
+		}
+	}
+	if strings.Contains(msg.Text, "BEGIN:VCALENDAR") && strings.Contains(msg.Text, "BEGIN:VEVENT") {
+		return msg.Text, true
 	}
 	return "", false
 }

@@ -39,12 +39,20 @@ type TelegramRequest struct {
 	Now             time.Time
 }
 
+type EmailAttachment struct {
+	Filename      string `json:"filename"`
+	ContentType   string `json:"content_type,omitempty"`
+	ContentBase64 string `json:"content"`
+}
+
 type EmailRequest struct {
 	To            string
 	Subject       string
 	Body          string
 	Summary       bool
 	OnboardingOTP bool
+	CalendarRSVP  bool
+	Attachments   []EmailAttachment
 }
 
 type Decision struct {
@@ -192,8 +200,8 @@ func (e *Engine) CheckEmailSend(ctx context.Context, req EmailRequest) (Decision
 		}
 	}
 	if !ok {
-		if req.OnboardingOTP {
-			return Decision{Allow: true, Reason: "onboarding_otp_email"}, nil
+		if req.OnboardingOTP || req.CalendarRSVP {
+			return Decision{Allow: true, Reason: "allowlisted_domain_protocol_reply"}, nil
 		}
 		return Decision{
 			Allow:           false,

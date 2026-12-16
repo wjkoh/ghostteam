@@ -31,6 +31,7 @@ type Attachment struct {
 	Filename    string `json:"filename"`
 	ContentType string `json:"content_type"`
 	SizeBytes   int    `json:"size_bytes,omitempty"`
+	Content     string `json:"content,omitempty"`
 }
 
 type InboundHandler func(ctx context.Context, msg InboundEmail) error
@@ -89,6 +90,9 @@ func (c *ResendClient) SendReply(ctx context.Context, req policy.EmailRequest) (
 		"to":      []string{req.To},
 		"subject": req.Subject,
 		"text":    req.Body,
+	}
+	if len(req.Attachments) > 0 {
+		payload["attachments"] = req.Attachments
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
