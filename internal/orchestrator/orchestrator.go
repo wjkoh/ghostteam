@@ -28,6 +28,7 @@ type DecisionGate interface {
 
 type Synthesizer interface {
 	SummarizeEmail(ctx context.Context, msg email.InboundEmail, maxChars int) (string, error)
+	TranscribeVoice(ctx context.Context, audio []byte, mimeType string) (string, error)
 }
 
 type HeuristicGate struct{}
@@ -65,11 +66,19 @@ func (s TemplateSynthesizer) SummarizeEmail(_ context.Context, msg email.Inbound
 	return truncateRunes(summary, maxChars), nil
 }
 
+func (TemplateSynthesizer) TranscribeVoice(_ context.Context, audio []byte, mimeType string) (string, error) {
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = "audio/ogg"
+	}
+	return fmt.Sprintf("Voice note captured (%d bytes, %s).", len(audio), mimeType), nil
+}
+
 type Orchestrator struct {
 	wl     *config.Whitelist
 	store  *store.Store
 	policy *policy.Engine
 	tg     telegram.Sender
+	voice  telegram.FileDownloader
 	mail   email.Sender
 	book   ghostbook.BookClient
 	gate   DecisionGate
@@ -78,15 +87,16 @@ type Orchestrator struct {
 }
 
 type Dependencies struct {
-	Whitelist   *config.Whitelist
-	Store       *store.Store
-	Policy      *policy.Engine
-	Telegram    telegram.Sender
-	Email       email.Sender
-	Ghostbook   ghostbook.BookClient
-	Gate        DecisionGate
-	Synthesizer Synthesizer
-	Logger      *slog.Logger
+	Whitelist       *config.Whitelist
+	Store           *store.Store
+	Policy          *policy.Engine
+	Telegram        telegram.Sender
+	VoiceDownloader telegram.FileDownloader
+	Email           email.Sender
+	Ghostbook       ghostbook.BookClient
+	Gate            DecisionGate
+	Synthesizer     Synthesizer
+	Logger          *slog.Logger
 }
 
 func New(deps Dependencies) *Orchestrator {
@@ -102,11 +112,18 @@ func New(deps Dependencies) *Orchestrator {
 	if lg == nil {
 		lg = slog.Default()
 	}
+	voice := deps.VoiceDownloader
+	if voice == nil && deps.Telegram != nil {
+		if dl, ok := deps.Telegram.(telegram.FileDownloader); ok {
+			voice = dl
+		}
+	}
 	return &Orchestrator{
 		wl:     deps.Whitelist,
 		store:  deps.Store,
 		policy: deps.Policy,
 		tg:     deps.Telegram,
+		voice:  voice,
 		mail:   deps.Email,
 		book:   deps.Ghostbook,
 		gate:   gate,
@@ -174,6 +191,37 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 	text := strings.TrimSpace(msg.Text)
 	if text == "" {
 		text = strings.TrimSpace(msg.Caption)
+	}
+
+	// Voice-note capture: download via Telegram getFile and transcribe via Synthesizer.
+	if msg.Voice != nil && strings.TrimSpace(msg.Voice.FileID) != "" && o.voice != nil {
+		audioBytes, contentType, err := o.voice.DownloadFile(ctx, msg.Voice.FileID)
+		if err != nil {
+			return fmt.Errorf("download voice note: %w", err)
+		}
+		mimeType := strings.TrimSpace(msg.Voice.MimeType)
+		if mimeType == "" {
+			mimeType = contentType
+		}
+		transcript, err := o.synth.TranscribeVoice(ctx, audioBytes, mimeType)
+		if err != nil {
+			return fmt.Errorf("transcribe voice note: %w", err)
+		}
+		transcript = strings.TrimSpace(transcript)
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			ActorID:    user.TelegramID,
+			EventType:  "voice_note_transcribed",
+			BeforeText: fmt.Sprintf("file_id=%s duration=%ds mime=%s", msg.Voice.FileID, msg.Voice.Duration, mimeType),
+			AfterText:  transcript,
+			Decision:   "transcribed",
+		})
+		if transcript != "" {
+			if text == "" {
+				text = transcript
+			} else {
+				text = text + "\n" + transcript
+			}
+		}
 	}
 
 	// Admin kill switch commands.

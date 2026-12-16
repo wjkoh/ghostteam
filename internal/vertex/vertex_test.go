@@ -1,0 +1,177 @@
+package vertex
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/wjkoh/ghostdesk/internal/email"
+)
+
+func TestMetadataTokenProviderCachingAndFailure(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("Metadata-Flavor") != "Google" {
+			http.Error(w, "missing metadata header", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok_workload_id","expires_in":3600}`))
+	}))
+	defer metaSrv.Close()
+
+	p := &MetadataTokenProvider{
+		client:  metaSrv.Client(),
+		metaURL: metaSrv.URL,
+	}
+	tok1, err := p.Token(context.Background())
+	if err != nil || tok1 != "tok_workload_id" {
+		t.Fatalf("Token 1 failed: tok=%q err=%v", tok1, err)
+	}
+	tok2, err := p.Token(context.Background())
+	if err != nil || tok2 != "tok_workload_id" {
+		t.Fatalf("Token 2 failed: tok=%q err=%v", tok2, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 cached metadata fetch, got %d", calls.Load())
+	}
+
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer failSrv.Close()
+	failP := &MetadataTokenProvider{client: failSrv.Client(), metaURL: failSrv.URL}
+	if _, err := failP.Token(context.Background()); err == nil {
+		t.Fatal("expected error when metadata server returns 503")
+	}
+}
+
+func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
+	t.Parallel()
+
+	var modelCalls atomic.Int32
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		modelCalls.Add(1)
+		if got := r.Header.Get("Authorization"); got != "Bearer tok_adc" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+
+		switch {
+		case strings.Contains(r.URL.Path, "/models/gemini-decision-2:generateContent"):
+			// Confirm decision model does not inject thinkingConfig.
+			if gc, ok := body["generationConfig"].(map[string]any); ok {
+				if _, hasThinking := gc["thinkingConfig"]; hasThinking {
+					http.Error(w, "unexpected thinkingConfig on decision model", http.StatusBadRequest)
+					return
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"conflict\":true,\"reason\":\"contradicts non-advisory boundary\"}"}]}}]}`))
+		case strings.Contains(r.URL.Path, "/models/gemini-4-neon:generateContent"):
+			// Check whether inlineData is present (voice note) or text-only (email summary).
+			rawBytes, _ := json.Marshal(body)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(string(rawBytes), `"inlineData"`) {
+				_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"internal thought","thought":true},{"text":"다음 주 화요일에 송금 절차 확정됩니다."}]}}]}`))
+				return
+			}
+			longSummary := "1) Summary line one covering the forwarded regulatory note.\n2) Action item confirmed for settlement verification.\n3) Full record archived at https://book.example.com " + strings.Repeat("extra ", 60)
+			resp, _ := json.Marshal(map[string]any{
+				"candidates": []map[string]any{
+					{"content": map[string]any{"parts": []map[string]any{{"text": longSummary}}}},
+				},
+			})
+			_, _ = w.Write(resp)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+
+	metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok_adc","expires_in":3600}`))
+	}))
+	defer metaSrv.Close()
+
+	cli := NewClient(Config{
+		VertexProject:  "acme-ai-project",
+		VertexLocation: "global",
+		BaseURL:        apiSrv.URL,
+	})
+	cli.SetHTTPClient(apiSrv.Client())
+	cli.SetTokenSource(&MetadataTokenProvider{client: metaSrv.Client(), metaURL: metaSrv.URL})
+
+	ctx := context.Background()
+	gate := NewDecisionGate(cli)
+
+	// 1. Deterministic heuristic guardrail triggers without hitting upstream LLM.
+	detCheck, err := gate.CheckContradiction(ctx, "04-rails", "custody required for this flow")
+	if err != nil || !detCheck.Conflict {
+		t.Fatalf("expected deterministic conflict, got check=%+v err=%v", detCheck, err)
+	}
+	if modelCalls.Load() != 0 {
+		t.Fatalf("expected 0 model calls on deterministic conflict hit, got %d", modelCalls.Load())
+	}
+
+	// 2. Semantic conflict detected by Gemini Decision 2 over keyless Vertex AI.
+	llmCheck, err := gate.CheckContradiction(ctx, "11-ux", "Let us start recommending bespoke funds directly to retail buyers.")
+	if err != nil || !llmCheck.Conflict || !strings.Contains(llmCheck.Reason, "non-advisory") {
+		t.Fatalf("expected Gemini Decision 2 conflict, got check=%+v err=%v", llmCheck, err)
+	}
+
+	// 3. Gemini 4 Neon email summarization enforces maxChars rune ceiling.
+	synth := NewSynthesizer(cli, "https://book.example.com")
+	summary, err := synth.SummarizeEmail(ctx, email.InboundEmail{
+		From:        "alice@example.com",
+		Subject:     "Regulatory Note",
+		Text:        "Attached review memo.",
+		Attachments: []email.Attachment{{Filename: "memo.pdf"}},
+	}, 200)
+	if err != nil {
+		t.Fatalf("SummarizeEmail: %v", err)
+	}
+	if utf8.RuneCountInString(summary) > 200 {
+		t.Fatalf("summary exceeded 200 runes: len=%d", utf8.RuneCountInString(summary))
+	}
+
+	// 4. Gemini 4 Neon voice transcription skips thought parts and returns Korean transcript.
+	transcript, err := synth.TranscribeVoice(ctx, []byte("OggS-audio-bytes"), "audio/ogg")
+	if err != nil {
+		t.Fatalf("TranscribeVoice: %v", err)
+	}
+	if transcript != "다음 주 화요일에 송금 절차 확정됩니다." {
+		t.Fatalf("unexpected transcript: %q", transcript)
+	}
+
+	// 5. Empty audio fails fast without upstream call.
+	if _, err := synth.TranscribeVoice(ctx, nil, "audio/ogg"); err == nil {
+		t.Fatal("expected error for empty voice payload")
+	}
+}
+
+func TestUnconfiguredClientFailsClosed(t *testing.T) {
+	t.Parallel()
+	cli := NewClient(Config{})
+	if cli.Config().Enabled() {
+		t.Fatal("empty config should not be enabled")
+	}
+	if _, err := cli.Generate(context.Background(), "", "", "hello", "", nil, false); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("expected ErrNotConfigured, got %v", err)
+	}
+}

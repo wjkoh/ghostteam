@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/wjkoh/ghostdesk/internal/policy"
 	"github.com/wjkoh/ghostdesk/internal/store"
 )
+
+const maxDownloadBytes = 10 << 20 // 10 MiB ceiling protects the 512M VM budget.
 
 type InlineKeyboardMarkup struct {
 	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
@@ -46,6 +49,13 @@ type Voice struct {
 	MimeType string `json:"mime_type"`
 }
 
+type File struct {
+	FileID       string `json:"file_id"`
+	FileUniqueID string `json:"file_unique_id,omitempty"`
+	FileSize     int64  `json:"file_size,omitempty"`
+	FilePath     string `json:"file_path,omitempty"`
+}
+
 type CallbackQuery struct {
 	ID      string   `json:"id"`
 	From    User     `json:"from"`
@@ -68,6 +78,10 @@ type Chat struct {
 type Sender interface {
 	SendMessage(ctx context.Context, req policy.TelegramRequest, markup *InlineKeyboardMarkup) (policy.Decision, error)
 	AnswerCallback(ctx context.Context, callbackID, text string) error
+}
+
+type FileDownloader interface {
+	DownloadFile(ctx context.Context, fileID string) ([]byte, string, error)
 }
 
 type Client struct {
@@ -195,4 +209,98 @@ func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSec int) (
 		return nil, errors.New("telegram getUpdates returned ok=false")
 	}
 	return envelope.Result, nil
+}
+
+func (c *Client) GetFile(ctx context.Context, fileID string) (File, error) {
+	if c.token == "" {
+		return File{}, errors.New("telegram: bot token not configured")
+	}
+	fileID = strings.TrimSpace(fileID)
+	if fileID == "" {
+		return File{}, errors.New("telegram: file_id is required")
+	}
+	endpoint := fmt.Sprintf("%s/bot%s/getFile?file_id=%s", c.baseURL, c.token, url.QueryEscape(fileID))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return File{}, err
+	}
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return File{}, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return File{}, fmt.Errorf("telegram getFile status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var envelope struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description,omitempty"`
+		Result      File   `json:"result"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&envelope); err != nil {
+		return File{}, err
+	}
+	if !envelope.OK {
+		return File{}, fmt.Errorf("telegram getFile ok=false: %s", strings.TrimSpace(envelope.Description))
+	}
+	fp := strings.TrimSpace(envelope.Result.FilePath)
+	if fp == "" {
+		return File{}, errors.New("telegram getFile returned empty file_path")
+	}
+	if strings.HasPrefix(fp, "/") || strings.Contains(fp, "..") || strings.Contains(fp, "://") {
+		return File{}, fmt.Errorf("telegram getFile rejected unsafe file_path %q", fp)
+	}
+	envelope.Result.FilePath = fp
+	return envelope.Result, nil
+}
+
+func (c *Client) DownloadFile(ctx context.Context, fileID string) ([]byte, string, error) {
+	f, err := c.GetFile(ctx, fileID)
+	if err != nil {
+		return nil, "", err
+	}
+	if f.FileSize > maxDownloadBytes {
+		return nil, "", fmt.Errorf("telegram file %q exceeds %d-byte ceiling (%d bytes)", f.FileID, maxDownloadBytes, f.FileSize)
+	}
+
+	segments := strings.Split(f.FilePath, "/")
+	for i, seg := range segments {
+		segments[i] = url.PathEscape(seg)
+	}
+	downloadURL := fmt.Sprintf("%s/file/bot%s/%s", c.baseURL, c.token, strings.Join(segments, "/"))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, "", fmt.Errorf("telegram file download status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxDownloadBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(data)) > maxDownloadBytes {
+		return nil, "", fmt.Errorf("telegram file %q exceeded %d-byte download ceiling", f.FileID, maxDownloadBytes)
+	}
+	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+	if idx := strings.IndexByte(contentType, ';'); idx >= 0 {
+		contentType = strings.TrimSpace(contentType[:idx])
+	}
+	if contentType == "" || contentType == "application/octet-stream" {
+		contentType = "audio/ogg"
+	}
+	return data, contentType, nil
 }

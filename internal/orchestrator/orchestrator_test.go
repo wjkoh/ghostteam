@@ -18,6 +18,14 @@ type fakeTG struct {
 	store *store.Store
 	sent  []policy.TelegramRequest
 	acks  []string
+	files map[string][]byte
+}
+
+func (f *fakeTG) DownloadFile(_ context.Context, fileID string) ([]byte, string, error) {
+	if data, ok := f.files[fileID]; ok {
+		return data, "audio/ogg", nil
+	}
+	return []byte("OggS-default"), "audio/ogg", nil
 }
 
 func (f *fakeTG) SendMessage(ctx context.Context, req policy.TelegramRequest, _ *telegram.InlineKeyboardMarkup) (policy.Decision, error) {
@@ -182,5 +190,102 @@ func TestEndToEndPilotWorkflows(t *testing.T) {
 	paused, _ := st.IsPaused(ctx)
 	if !paused {
 		t.Fatal("expected system paused after /pause")
+	}
+}
+
+type fakeVoiceSynthesizer struct {
+	TemplateSynthesizer
+	transcripts map[string]string
+}
+
+func (f fakeVoiceSynthesizer) TranscribeVoice(_ context.Context, audio []byte, _ string) (string, error) {
+	if t, ok := f.transcripts[string(audio)]; ok {
+		return t, nil
+	}
+	return "normal update", nil
+}
+
+func TestVoiceNoteDownloadTranscribeSnoozeAndConflict(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "voice_orch.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{
+		pol:   pol,
+		store: st,
+		files: map[string][]byte{
+			"voice_snooze_20s":   []byte("ogg-snooze"),
+			"voice_conflict_20s": []byte("ogg-conflict"),
+		},
+	}
+	mail := &fakeMail{pol: pol}
+	synth := fakeVoiceSynthesizer{
+		TemplateSynthesizer: TemplateSynthesizer{BookURL: wl.GhostbookURL},
+		transcripts: map[string]string{
+			"ogg-snooze":   "다음 주 휴가라서 2주 동안 알림 꺼줘",
+			"ogg-conflict": "PB 등록 필수라서 외부 송금이 막힌다",
+		},
+	}
+	orch := New(Dependencies{
+		Whitelist:   wl,
+		Store:       st,
+		Policy:      pol,
+		Telegram:    tg,
+		Email:       mail,
+		Synthesizer: synth,
+	})
+	ctx := context.Background()
+
+	// 1. Voice note in silent group stays 100% silent.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			Chat:  telegram.Chat{ID: -1001000001, Type: "supergroup"},
+			From:  &telegram.User{ID: 10002},
+			Voice: &telegram.Voice{FileID: "voice_conflict_20s", Duration: 20, MimeType: "audio/ogg"},
+		},
+	}); err != nil {
+		t.Fatalf("silent group voice: %v", err)
+	}
+	if len(tg.sent) != 0 {
+		t.Fatalf("expected 0 outbound messages for silent group voice note, got %d", len(tg.sent))
+	}
+
+	// 2. Voice note DM with Korean holiday snooze pauses proactive DMs.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			Chat:  telegram.Chat{ID: 10002, Type: "private"},
+			From:  &telegram.User{ID: 10002},
+			Voice: &telegram.Voice{FileID: "voice_snooze_20s", Duration: 20, MimeType: "audio/ogg"},
+		},
+	}); err != nil {
+		t.Fatalf("dm snooze voice: %v", err)
+	}
+	_, snoozed, _ := st.SnoozeUntil(ctx, 10002)
+	if !snoozed {
+		t.Fatal("expected user 10002 snoozed from voice note transcript")
+	}
+
+	// 3. Voice note DM with contradiction escalates to pilot_admin approval queue.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			Chat:  telegram.Chat{ID: 10003, Type: "private"},
+			From:  &telegram.User{ID: 10003},
+			Voice: &telegram.Voice{FileID: "voice_conflict_20s", Duration: 20, MimeType: "audio/ogg"},
+		},
+	}); err != nil {
+		t.Fatalf("dm conflict voice: %v", err)
+	}
+	metrics, err := st.Metrics(ctx)
+	if err != nil {
+		t.Fatalf("Metrics: %v", err)
+	}
+	if metrics.PendingApprovals != 1 {
+		t.Fatalf("expected 1 pending conflict approval from voice note, got %d", metrics.PendingApprovals)
 	}
 }

@@ -1,0 +1,507 @@
+package vertex
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/wjkoh/ghostdesk/internal/email"
+	"github.com/wjkoh/ghostdesk/internal/orchestrator"
+)
+
+const (
+	defaultLocation      = "global"
+	defaultDecisionModel = "gemini-decision-2"
+	defaultNeonModel     = "gemini-4-neon"
+	defaultMetadataURL   = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
+	maxResponseBytes     = 2 << 20
+)
+
+var (
+	ErrNotConfigured = errors.New("vertex: neither VERTEX_PROJECT nor GEMINI_API_KEY is configured")
+	ErrUpstream      = errors.New("vertex: upstream model request failed")
+)
+
+// Compile-time interface assertions against orchestrator ports.
+var (
+	_ orchestrator.DecisionGate = (*DecisionGate)(nil)
+	_ orchestrator.Synthesizer  = (*Synthesizer)(nil)
+)
+
+// Config configures keyless GCP Vertex AI workload identity and optional Gemini Developer API fallback.
+type Config struct {
+	APIKey         string
+	VertexProject  string
+	VertexLocation string
+	DecisionModel  string
+	NeonModel      string
+	BaseURL        string // Optional origin override for hermetic HTTP tests.
+}
+
+// ConfigFromEnv loads Vertex AI and Gemini configuration from process environment variables.
+func ConfigFromEnv() Config {
+	project := strings.TrimSpace(os.Getenv("VERTEX_PROJECT"))
+	if project == "" {
+		project = strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_PROJECT"))
+	}
+	return Config{
+		APIKey:         strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		VertexProject:  project,
+		VertexLocation: strings.TrimSpace(os.Getenv("VERTEX_LOCATION")),
+		DecisionModel:  strings.TrimSpace(os.Getenv("GEMINI_DECISION_MODEL")),
+		NeonModel:      strings.TrimSpace(os.Getenv("GEMINI_NEON_MODEL")),
+	}.Normalized()
+}
+
+// Normalized fills safe defaults for empty fields.
+func (c Config) Normalized() Config {
+	c.APIKey = strings.TrimSpace(c.APIKey)
+	c.VertexProject = strings.TrimSpace(c.VertexProject)
+	c.VertexLocation = strings.TrimSpace(c.VertexLocation)
+	c.DecisionModel = strings.TrimSpace(c.DecisionModel)
+	c.NeonModel = strings.TrimSpace(c.NeonModel)
+	c.BaseURL = strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+
+	if c.VertexLocation == "" {
+		c.VertexLocation = defaultLocation
+	}
+	if c.DecisionModel == "" {
+		c.DecisionModel = defaultDecisionModel
+	}
+	if c.NeonModel == "" {
+		c.NeonModel = defaultNeonModel
+	}
+	return c
+}
+
+// Enabled reports whether either keyless Vertex AI or API-key Gemini access is configured.
+func (c Config) Enabled() bool {
+	return c.VertexProject != "" || c.APIKey != ""
+}
+
+// TokenSource mints OAuth2 Bearer tokens for keyless Vertex AI calls.
+type TokenSource interface {
+	Token(ctx context.Context) (string, error)
+}
+
+// MetadataTokenProvider caches short-lived OAuth2 Bearer tokens from the GCE metadata server.
+type MetadataTokenProvider struct {
+	mu      sync.Mutex
+	token   string
+	expiry  time.Time
+	client  *http.Client
+	metaURL string
+	now     func() time.Time
+}
+
+// NewMetadataTokenProvider constructs a keyless GCE workload-identity token provider.
+func NewMetadataTokenProvider() *MetadataTokenProvider {
+	return &MetadataTokenProvider{
+		client:  &http.Client{Timeout: 3 * time.Second},
+		metaURL: defaultMetadataURL,
+		now:     time.Now,
+	}
+}
+
+// Token returns a cached or freshly minted GCE metadata Bearer token.
+func (p *MetadataTokenProvider) Token(ctx context.Context) (string, error) {
+	nowFn := p.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	p.mu.Lock()
+	if p.token != "" && nowFn().Add(2*time.Minute).Before(p.expiry) {
+		tok := p.token
+		p.mu.Unlock()
+		return tok, nil
+	}
+	p.mu.Unlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.metaURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Metadata-Flavor", "Google")
+
+	client := p.client
+	if client == nil {
+		client = &http.Client{Timeout: 3 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("gce metadata token fetch: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("gce metadata status %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int    `json:"expires_in"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil || strings.TrimSpace(parsed.AccessToken) == "" {
+		return "", errors.New("invalid gce metadata token payload")
+	}
+
+	ttl := time.Duration(parsed.ExpiresIn) * time.Second
+	if ttl <= 0 {
+		ttl = 30 * time.Minute
+	}
+	p.mu.Lock()
+	p.token = strings.TrimSpace(parsed.AccessToken)
+	p.expiry = nowFn().Add(ttl)
+	p.mu.Unlock()
+	return p.token, nil
+}
+
+// Client invokes Gemini models on keyless Vertex AI (preferred when VertexProject is set) or Developer API.
+type Client struct {
+	cfg    Config
+	http   *http.Client
+	tokens TokenSource
+}
+
+// NewClient constructs a Vertex AI / Gemini HTTP client with GCE workload-identity tokens.
+func NewClient(cfg Config) *Client {
+	return &Client{
+		cfg:    cfg.Normalized(),
+		http:   &http.Client{Timeout: 45 * time.Second},
+		tokens: NewMetadataTokenProvider(),
+	}
+}
+
+// SetHTTPClient overrides the underlying HTTP client (primarily for hermetic tests).
+func (c *Client) SetHTTPClient(hc *http.Client) {
+	if hc != nil {
+		c.http = hc
+	}
+}
+
+// SetTokenSource overrides the Bearer token provider (primarily for hermetic tests).
+func (c *Client) SetTokenSource(ts TokenSource) {
+	if ts != nil {
+		c.tokens = ts
+	}
+}
+
+// Config returns the normalized client configuration.
+func (c *Client) Config() Config {
+	return c.cfg
+}
+
+// Generate invokes the specified model with optional system instructions and inline multimodal payload.
+func (c *Client) Generate(
+	ctx context.Context,
+	model string,
+	systemPrompt string,
+	userPrompt string,
+	inlineMime string,
+	inlineBytes []byte,
+	jsonMode bool,
+) (string, error) {
+	cfg := c.cfg.Normalized()
+	if !cfg.Enabled() {
+		return "", ErrNotConfigured
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		model = cfg.NeonModel
+	}
+
+	parts := []map[string]any{{"text": userPrompt}}
+	if strings.TrimSpace(inlineMime) != "" && len(inlineBytes) > 0 {
+		parts = append(parts, map[string]any{
+			"inlineData": map[string]any{
+				"mimeType": strings.TrimSpace(inlineMime),
+				"data":     base64.StdEncoding.EncodeToString(inlineBytes),
+			},
+		})
+	}
+
+	genCfg := map[string]any{}
+	if strings.Contains(strings.ToLower(model), "neon") {
+		genCfg["thinkingConfig"] = map[string]any{
+			"thinkingLevel": "LOW",
+		}
+	}
+	if jsonMode {
+		genCfg["responseMimeType"] = "application/json"
+	}
+
+	bodyObj := map[string]any{
+		"contents": []map[string]any{
+			{"role": "user", "parts": parts},
+		},
+		"generationConfig": genCfg,
+	}
+	if strings.TrimSpace(systemPrompt) != "" {
+		bodyObj["systemInstruction"] = map[string]any{
+			"parts": []map[string]any{{"text": systemPrompt}},
+		}
+	}
+
+	payload, err := json.Marshal(bodyObj)
+	if err != nil {
+		return "", err
+	}
+
+	endpoint, authHeader, apiKeyHeader, err := c.resolveEndpoint(ctx, cfg, model)
+	if err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	if apiKeyHeader != "" {
+		req.Header.Set("x-goog-api-key", apiKeyHeader)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrUpstream, err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%w: status %d: %s", ErrUpstream, resp.StatusCode, strings.TrimSpace(string(rawResp)))
+	}
+
+	var parsed struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					Text    string `json:"text"`
+					Thought bool   `json:"thought"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(rawResp, &parsed); err != nil || len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content.Parts) == 0 {
+		return "", fmt.Errorf("%w: empty model response", ErrUpstream)
+	}
+
+	var out strings.Builder
+	for _, p := range parsed.Candidates[0].Content.Parts {
+		if p.Thought {
+			continue
+		}
+		out.WriteString(p.Text)
+	}
+	text := strings.TrimSpace(out.String())
+	if jsonMode {
+		text = stripCodeFence(text)
+	}
+	if text == "" {
+		return "", fmt.Errorf("%w: blank candidate text", ErrUpstream)
+	}
+	return text, nil
+}
+
+func (c *Client) resolveEndpoint(ctx context.Context, cfg Config, model string) (endpoint, authHeader, apiKeyHeader string, err error) {
+	// Prefer keyless GCP Vertex AI workload identity whenever VertexProject is configured.
+	if cfg.VertexProject != "" {
+		if c.tokens == nil {
+			return "", "", "", errors.New("vertex: token source not configured")
+		}
+		tok, err := c.tokens.Token(ctx)
+		if err != nil {
+			return "", "", "", fmt.Errorf("vertex auth: %w", err)
+		}
+		origin := cfg.BaseURL
+		if origin == "" {
+			if cfg.VertexLocation == "global" {
+				origin = "https://aiplatform.googleapis.com"
+			} else {
+				origin = fmt.Sprintf("https://%s-aiplatform.googleapis.com", cfg.VertexLocation)
+			}
+		}
+		endpoint = fmt.Sprintf("%s/v1/projects/%s/locations/%s/publishers/google/models/%s:generateContent",
+			origin, cfg.VertexProject, cfg.VertexLocation, model)
+		return endpoint, "Bearer " + tok, "", nil
+	}
+
+	origin := cfg.BaseURL
+	if origin == "" {
+		origin = "https://generativelanguage.googleapis.com"
+	}
+	endpoint = fmt.Sprintf("%s/v1beta/models/%s:generateContent", origin, model)
+	return endpoint, "", cfg.APIKey, nil
+}
+
+// DecisionGate implements orchestrator.DecisionGate using Gemini Decision 2 over keyless Vertex AI,
+// layered monotonically on top of the deterministic HeuristicGate guardrail.
+type DecisionGate struct {
+	client    *Client
+	heuristic orchestrator.HeuristicGate
+}
+
+// NewDecisionGate constructs a Gemini Decision 2 contradiction gate.
+func NewDecisionGate(client *Client) *DecisionGate {
+	return &DecisionGate{client: client}
+}
+
+// CheckContradiction evaluates deterministic guardrails first, then calls Gemini Decision 2.
+// Deterministic conflict detections are monotonic and cannot be cleared by model output.
+func (g *DecisionGate) CheckContradiction(ctx context.Context, chapter, text string) (orchestrator.ContradictionCheck, error) {
+	if check, err := g.heuristic.CheckContradiction(ctx, chapter, text); err != nil {
+		return check, err
+	} else if check.Conflict {
+		return check, nil
+	}
+	if strings.TrimSpace(text) == "" {
+		return orchestrator.ContradictionCheck{Conflict: false}, nil
+	}
+	if g.client == nil {
+		return orchestrator.ContradictionCheck{}, ErrNotConfigured
+	}
+
+	sysPrompt := "You are a strict compliance and specification invariant gate. " +
+		"Determine whether the input message contradicts zero-custody architecture, non-advisory regulatory boundaries, " +
+		"or direct settlement rail assumptions. Respond ONLY with JSON: {\"conflict\": boolean, \"reason\": string}."
+	userPrompt := fmt.Sprintf("Target chapter: %s\nMessage:\n%s", strings.TrimSpace(chapter), strings.TrimSpace(text))
+
+	raw, err := g.client.Generate(ctx, g.client.cfg.DecisionModel, sysPrompt, userPrompt, "", nil, true)
+	if err != nil {
+		return orchestrator.ContradictionCheck{}, err
+	}
+
+	var parsed struct {
+		Conflict bool   `json:"conflict"`
+		Reason   string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return orchestrator.ContradictionCheck{}, fmt.Errorf("vertex decision parse: %w", err)
+	}
+	return orchestrator.ContradictionCheck{
+		Conflict: parsed.Conflict,
+		Reason:   strings.TrimSpace(parsed.Reason),
+	}, nil
+}
+
+// Synthesizer implements orchestrator.Synthesizer using Gemini 4 Neon over keyless Vertex AI.
+type Synthesizer struct {
+	client  *Client
+	bookURL string
+}
+
+// NewSynthesizer constructs a Gemini 4 Neon multimodal synthesizer for email summaries and voice transcription.
+func NewSynthesizer(client *Client, bookURL string) *Synthesizer {
+	return &Synthesizer{
+		client:  client,
+		bookURL: strings.TrimSpace(bookURL),
+	}
+}
+
+// SummarizeEmail generates a concise 3-line summary bounded strictly by maxChars runes.
+func (s *Synthesizer) SummarizeEmail(ctx context.Context, msg email.InboundEmail, maxChars int) (string, error) {
+	if s.client == nil {
+		return "", ErrNotConfigured
+	}
+	if maxChars <= 0 {
+		maxChars = 300
+	}
+
+	attNames := make([]string, 0, len(msg.Attachments))
+	for _, a := range msg.Attachments {
+		if name := strings.TrimSpace(a.Filename); name != "" {
+			attNames = append(attNames, name)
+		}
+	}
+
+	sysPrompt := fmt.Sprintf(
+		"Write a crisp 3-line summary numbered 1), 2), 3) in the same language as the email. "+
+			"Keep the entire output strictly under %d characters. No markdown formatting, no filler.",
+		maxChars,
+	)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Subject: %s\n", strings.TrimSpace(msg.Subject))
+	if len(attNames) > 0 {
+		fmt.Fprintf(&b, "Attachments: %s\n", strings.Join(attNames, ", "))
+	}
+	if s.bookURL != "" {
+		fmt.Fprintf(&b, "Reference URL: %s\n", s.bookURL)
+	}
+	fmt.Fprintf(&b, "Body:\n%s", truncateRunes(strings.TrimSpace(msg.Text), 4000))
+
+	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	if err != nil {
+		return "", err
+	}
+	return truncateRunes(strings.TrimSpace(out), maxChars), nil
+}
+
+// TranscribeVoice transcribes a Telegram voice note (e.g. 20-second Korean or English audio) using Gemini 4 Neon.
+func (s *Synthesizer) TranscribeVoice(ctx context.Context, audio []byte, mimeType string) (string, error) {
+	if s.client == nil {
+		return "", ErrNotConfigured
+	}
+	if len(audio) == 0 {
+		return "", errors.New("vertex: empty audio payload")
+	}
+	mimeType = strings.TrimSpace(mimeType)
+	if mimeType == "" {
+		mimeType = "audio/ogg"
+	}
+
+	sysPrompt := "Transcribe the spoken audio faithfully in its original language (Korean or English). " +
+		"Return only the plain transcript with no timestamps, prefixes, or commentary."
+	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, "Transcribe this voice note.", mimeType, audio, false)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+func stripCodeFence(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "```") {
+		return s
+	}
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	if idx := strings.LastIndex(s, "```"); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 || utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	runes := []rune(s)
+	if max <= 3 {
+		return string(runes[:max])
+	}
+	return string(runes[:max-3]) + "..."
+}

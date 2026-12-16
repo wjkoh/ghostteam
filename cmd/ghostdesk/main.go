@@ -20,6 +20,7 @@ import (
 	"github.com/wjkoh/ghostdesk/internal/policy"
 	"github.com/wjkoh/ghostdesk/internal/store"
 	"github.com/wjkoh/ghostdesk/internal/telegram"
+	"github.com/wjkoh/ghostdesk/internal/vertex"
 )
 
 var (
@@ -141,14 +142,34 @@ func runServe(args []string) error {
 	mailClient := email.NewResendClient(resendKey, wl.EmailAddress, webhookSecret, pol, st)
 	bookClient := ghostbook.NewClient(wl.GhostbookURL, bookToken)
 
+	var gate orchestrator.DecisionGate
+	var synth orchestrator.Synthesizer
+	vCfg := vertex.ConfigFromEnv()
+	if vCfg.Enabled() {
+		vClient := vertex.NewClient(vCfg)
+		gate = vertex.NewDecisionGate(vClient)
+		synth = vertex.NewSynthesizer(vClient, wl.GhostbookURL)
+		logger.Info("vertex ai adapters enabled",
+			"vertex_project", vCfg.VertexProject,
+			"vertex_location", vCfg.VertexLocation,
+			"decision_model", vCfg.DecisionModel,
+			"neon_model", vCfg.NeonModel,
+		)
+	} else {
+		logger.Info("VERTEX_PROJECT and GEMINI_API_KEY unset; using deterministic offline gate and synthesizer")
+	}
+
 	orch := orchestrator.New(orchestrator.Dependencies{
-		Whitelist: wl,
-		Store:     st,
-		Policy:    pol,
-		Telegram:  tgClient,
-		Email:     mailClient,
-		Ghostbook: bookClient,
-		Logger:    logger,
+		Whitelist:       wl,
+		Store:           st,
+		Policy:          pol,
+		Telegram:        tgClient,
+		VoiceDownloader: tgClient,
+		Email:           mailClient,
+		Ghostbook:       bookClient,
+		Gate:            gate,
+		Synthesizer:     synth,
+		Logger:          logger,
 	})
 	if n, err := orch.SeedInitialGaps(context.Background()); err == nil {
 		logger.Info("seeded initial gaps", "count", n, "team_id", wl.TeamID)

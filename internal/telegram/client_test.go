@@ -61,3 +61,66 @@ func TestClientBlocksSilentGroupBeforeHTTP(t *testing.T) {
 		t.Fatalf("expected 1 HTTP call, got %d", hits.Load())
 	}
 }
+
+func TestClientGetFileAndDownloadVoice(t *testing.T) {
+	voiceBytes := []byte("OggS-fake-opus-voice-note-20s")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/bottest-token/getFile":
+			switch r.URL.Query().Get("file_id") {
+			case "voice_ok":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"file_id":"voice_ok","file_size":29,"file_path":"voice/file_42.oga"}}`))
+			case "voice_traversal":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"file_id":"voice_traversal","file_path":"../../etc/passwd"}}`))
+			case "voice_too_big":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"file_id":"voice_too_big","file_size":99999999,"file_path":"voice/huge.oga"}}`))
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"ok":false,"description":"file not found"}`))
+			}
+		case r.URL.Path == "/file/bottest-token/voice/file_42.oga":
+			w.Header().Set("Content-Type", "audio/ogg; codecs=opus")
+			_, _ = w.Write(voiceBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "tg_voice.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cli := NewClient("test-token", policy.New(wl, st), st)
+	cli.SetBaseURL(srv.URL)
+
+	data, mimeType, err := cli.DownloadFile(context.Background(), "voice_ok")
+	if err != nil {
+		t.Fatalf("DownloadFile: %v", err)
+	}
+	if string(data) != string(voiceBytes) {
+		t.Fatalf("unexpected voice bytes: got %q", string(data))
+	}
+	if mimeType != "audio/ogg" {
+		t.Fatalf("expected audio/ogg, got %q", mimeType)
+	}
+
+	if _, _, err := cli.DownloadFile(context.Background(), "voice_traversal"); err == nil {
+		t.Fatal("expected unsafe file_path to be rejected")
+	}
+	if _, _, err := cli.DownloadFile(context.Background(), "voice_too_big"); err == nil {
+		t.Fatal("expected oversized voice file to be rejected")
+	}
+	if _, _, err := cli.DownloadFile(context.Background(), "missing"); err == nil {
+		t.Fatal("expected ok=false getFile to return error")
+	}
+}
