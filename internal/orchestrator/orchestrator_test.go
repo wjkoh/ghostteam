@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wjkoh/ghostdesk/internal/builder"
 	"github.com/wjkoh/ghostdesk/internal/config"
 	"github.com/wjkoh/ghostdesk/internal/email"
 	"github.com/wjkoh/ghostdesk/internal/policy"
@@ -287,5 +288,208 @@ func TestVoiceNoteDownloadTranscribeSnoozeAndConflict(t *testing.T) {
 	}
 	if metrics.PendingApprovals != 1 {
 		t.Fatalf("expected 1 pending conflict approval from voice note, got %d", metrics.PendingApprovals)
+	}
+}
+
+type fakeBookClient struct {
+	searches []string
+	patches  map[string]string
+}
+
+func (f *fakeBookClient) Search(_ context.Context, query string) (string, error) {
+	f.searches = append(f.searches, query)
+	return `{"matches":[]}`, nil
+}
+
+func (f *fakeBookClient) ReadChapter(_ context.Context, slug string) (string, error) {
+	return f.patches[slug], nil
+}
+
+func (f *fakeBookClient) PatchChapter(_ context.Context, slug, _, content string) error {
+	if f.patches == nil {
+		f.patches = make(map[string]string)
+	}
+	f.patches[slug] = content
+	return nil
+}
+
+type fakeBuilderWorker struct {
+	failPrepare bool
+	deployed    []string
+}
+
+func (f *fakeBuilderWorker) PrepareStagingBranch(_ context.Context, req builder.ProposalRequest) (builder.ProposalResult, error) {
+	if f.failPrepare {
+		return builder.ProposalResult{
+			TicketID:   req.TicketID,
+			BranchName: req.BranchName,
+			TargetHost: req.TargetHost,
+			FailedGate: "verify:e2e",
+		}, builder.ErrVerificationGateFailed
+	}
+	return builder.ProposalResult{
+		TicketID:          req.TicketID,
+		BranchName:        req.BranchName,
+		TargetHost:        req.TargetHost,
+		Passed:            true,
+		ReadyForPromotion: true,
+		GateResults: []builder.GateResult{
+			{Name: "eval:fast", Passed: true},
+			{Name: "check:coverage", Passed: true},
+			{Name: "verify:e2e", Passed: true},
+			{Name: "audit:ui", Passed: true},
+		},
+	}, nil
+}
+
+func (f *fakeBuilderWorker) DeployStaging(_ context.Context, branchName, targetHost string) error {
+	f.deployed = append(f.deployed, branchName+"@"+targetHost)
+	return nil
+}
+
+func TestColleagueOTPOnboardingBoardSyncCitedPatchAndStagingPromotion(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "phase2_orch.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	mail := &fakeMail{pol: pol}
+	book := &fakeBookClient{}
+	bld := &fakeBuilderWorker{}
+
+	orch := New(Dependencies{
+		Whitelist:    wl,
+		Store:        st,
+		Policy:       pol,
+		Telegram:     tg,
+		Email:        mail,
+		Ghostbook:    book,
+		Builder:      bld,
+		OTPGenerator: func() (string, error) { return "482910", nil },
+	})
+	ctx := context.Background()
+	if _, err := orch.SeedInitialGaps(ctx); err != nil {
+		t.Fatalf("SeedInitialGaps: %v", err)
+	}
+
+	// 1. Unlisted external domain is ignored silently (zero email, zero Telegram).
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			Chat: telegram.Chat{ID: 30001, Type: "private"},
+			From: &telegram.User{ID: 30001, FirstName: "Stranger"},
+			Text: "/start stranger@outside.org",
+		},
+	}); err != nil {
+		t.Fatalf("external onboarding ignored: %v", err)
+	}
+	if len(mail.sent) != 0 || len(tg.sent) != 0 {
+		t.Fatalf("expected zero outbound for non-allowlisted domain, mail=%d tg=%d", len(mail.sent), len(tg.sent))
+	}
+
+	// 2. 20-second colleague onboarding: corporate email -> 6-digit OTP -> approver one-tap confirmation.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			Chat: telegram.Chat{ID: 30002, Type: "private"},
+			From: &telegram.User{ID: 30002, FirstName: "Dana", Username: "dana_new"},
+			Text: "/onboard dana@example.com",
+		},
+	}); err != nil {
+		t.Fatalf("corporate onboarding start: %v", err)
+	}
+	if len(mail.sent) != 1 || !strings.Contains(mail.sent[0].Body, "482910") {
+		t.Fatalf("expected 6-digit OTP email sent, got %+v", mail.sent)
+	}
+
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			Chat: telegram.Chat{ID: 30002, Type: "private"},
+			From: &telegram.User{ID: 30002, FirstName: "Dana"},
+			Text: "482910",
+		},
+	}); err != nil {
+		t.Fatalf("OTP verify: %v", err)
+	}
+
+	// Find approval ID sent to admin (10001).
+	var onbAprID string
+	for _, m := range tg.sent {
+		if m.ChatID == 10001 && strings.Contains(m.Text, "[Approval apr_") {
+			start := strings.Index(m.Text, "apr_")
+			end := strings.Index(m.Text[start:], "]")
+			onbAprID = m.Text[start : start+end]
+		}
+	}
+	if onbAprID == "" {
+		t.Fatalf("expected onboarding approval notification to admin, got %+v", tg.sent)
+	}
+
+	// Existing proactive_pilot approver (10002) taps Approve -> colleague persisted as verified_inbound.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		CallbackQuery: &telegram.CallbackQuery{
+			ID:   "cb_onb",
+			From: telegram.User{ID: 10002},
+			Data: "approve:" + onbAprID,
+		},
+	}); err != nil {
+		t.Fatalf("approve onboarding: %v", err)
+	}
+	du, found, err := st.GetDynamicUser(ctx, 30002)
+	if err != nil || !found || du.Tier != string(config.TierVerifiedIn) {
+		t.Fatalf("expected onboarded dynamic user verified_inbound, got du=%+v found=%v err=%v", du, found, err)
+	}
+
+	// 3. Cited chapter patch halts on invariant conflict without touching Ghostbook.
+	alice, _ := wl.LookupUser(10001)
+	status, err := orch.ApplyCitedPatch(ctx, alice, "T1-001", "04-rails", "Telegram DM", "custody required before any wire")
+	if err != nil || status != "conflict_halted" {
+		t.Fatalf("expected conflict_halted, got status=%q err=%v", status, err)
+	}
+	if _, patched := book.patches["04-rails"]; patched {
+		t.Fatal("contradictory patch must never write to Ghostbook")
+	}
+
+	// Valid cited patch writes chapter and syncs /board.
+	status, err = orch.ApplyCitedPatch(ctx, alice, "T1-001", "04-rails", "Email reply Dec 16", "Direct wire transfers are supported without pre-registration.")
+	if err != nil || status != "patched" {
+		t.Fatalf("expected patched, got status=%q err=%v", status, err)
+	}
+	if !strings.Contains(book.patches["04-rails"], "Source: Email reply Dec 16") {
+		t.Fatalf("expected cited patch content, got %q", book.patches["04-rails"])
+	}
+	if !strings.Contains(book.patches["board"], "T1-001") || !strings.Contains(book.patches["board"], "resolved") {
+		t.Fatalf("expected synced /board chapter with T1-001 resolved, got %q", book.patches["board"])
+	}
+
+	// 4. Builder staging proposal queues admin approval and deploys only after pilot_admin approval.
+	stgStatus, _, err := orch.PrepareStagingProposal(ctx, builder.ProposalRequest{
+		TicketID:   "T1-001",
+		BranchName: "staging/t1-001",
+		TargetHost: "staging.example.com",
+	})
+	if err != nil || !strings.HasPrefix(stgStatus, "queued_approval:") {
+		t.Fatalf("expected queued_approval for staging promotion, got %q err=%v", stgStatus, err)
+	}
+	stgAprID := strings.TrimPrefix(stgStatus, "queued_approval:")
+	if len(bld.deployed) != 0 {
+		t.Fatal("staging deploy must wait for admin approval")
+	}
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		CallbackQuery: &telegram.CallbackQuery{
+			ID:   "cb_stg",
+			From: telegram.User{ID: 10001},
+			Data: "approve:" + stgAprID,
+		},
+	}); err != nil {
+		t.Fatalf("approve staging promotion: %v", err)
+	}
+	if len(bld.deployed) != 1 || bld.deployed[0] != "staging/t1-001@staging.example.com" {
+		t.Fatalf("expected staging deploy executed after approval, got %v", bld.deployed)
 	}
 }

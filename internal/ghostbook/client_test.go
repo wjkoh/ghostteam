@@ -27,4 +27,11 @@ func TestGhostbookMCPClient(t *testing.T) {
 	if out == "" {
 		t.Fatal("expected non-empty MCP response")
 	}
+	ch, err := cli.ReadChapter(context.Background(), "board")
+	if err != nil || ch == "" {
+		t.Fatalf("ReadChapter failed: ch=%q err=%v", ch, err)
+	}
+	if err := cli.PatchChapter(context.Background(), "board", "sync", "# Board"); err != nil {
+		t.Fatalf("PatchChapter failed: %v", err)
+	}
 }

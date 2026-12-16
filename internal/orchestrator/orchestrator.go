@@ -2,17 +2,25 @@ package orchestrator
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/wjkoh/ghostdesk/internal/builder"
 	"github.com/wjkoh/ghostdesk/internal/config"
 	"github.com/wjkoh/ghostdesk/internal/email"
 	"github.com/wjkoh/ghostdesk/internal/ghostbook"
 	"github.com/wjkoh/ghostdesk/internal/policy"
+	"github.com/wjkoh/ghostdesk/internal/scout"
 	"github.com/wjkoh/ghostdesk/internal/store"
 	"github.com/wjkoh/ghostdesk/internal/telegram"
 )
@@ -74,16 +82,19 @@ func (TemplateSynthesizer) TranscribeVoice(_ context.Context, audio []byte, mime
 }
 
 type Orchestrator struct {
-	wl     *config.Whitelist
-	store  *store.Store
-	policy *policy.Engine
-	tg     telegram.Sender
-	voice  telegram.FileDownloader
-	mail   email.Sender
-	book   ghostbook.BookClient
-	gate   DecisionGate
-	synth  Synthesizer
-	log    *slog.Logger
+	wl      *config.Whitelist
+	store   *store.Store
+	policy  *policy.Engine
+	tg      telegram.Sender
+	voice   telegram.FileDownloader
+	mail    email.Sender
+	book    ghostbook.BookClient
+	scout   *scout.Scout
+	builder builder.StagingWorker
+	gate    DecisionGate
+	synth   Synthesizer
+	otpGen  func() (string, error)
+	log     *slog.Logger
 }
 
 type Dependencies struct {
@@ -94,8 +105,11 @@ type Dependencies struct {
 	VoiceDownloader telegram.FileDownloader
 	Email           email.Sender
 	Ghostbook       ghostbook.BookClient
+	Scout           *scout.Scout
+	Builder         builder.StagingWorker
 	Gate            DecisionGate
 	Synthesizer     Synthesizer
+	OTPGenerator    func() (string, error)
 	Logger          *slog.Logger
 }
 
@@ -118,17 +132,24 @@ func New(deps Dependencies) *Orchestrator {
 			voice = dl
 		}
 	}
+	otpGen := deps.OTPGenerator
+	if otpGen == nil {
+		otpGen = generateSixDigitOTP
+	}
 	return &Orchestrator{
-		wl:     deps.Whitelist,
-		store:  deps.Store,
-		policy: deps.Policy,
-		tg:     deps.Telegram,
-		voice:  voice,
-		mail:   deps.Email,
-		book:   deps.Ghostbook,
-		gate:   gate,
-		synth:  synth,
-		log:    lg,
+		wl:      deps.Whitelist,
+		store:   deps.Store,
+		policy:  deps.Policy,
+		tg:      deps.Telegram,
+		voice:   voice,
+		mail:    deps.Email,
+		book:    deps.Ghostbook,
+		scout:   deps.Scout,
+		builder: deps.Builder,
+		gate:    gate,
+		synth:   synth,
+		otpGen:  otpGen,
+		log:     lg,
 	}
 }
 
@@ -174,10 +195,9 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 	}
 
 	userID := senderID(msg)
-	user, ok := o.wl.LookupUser(userID)
+	user, ok := o.lookupUser(ctx, userID)
 	if !ok {
-		o.log.Warn("ignored telegram DM from unlisted user", "user_id", userID)
-		return nil
+		return o.handleUnlistedDM(ctx, msg)
 	}
 	raw, _ := json.Marshal(msg)
 	_, _ = o.store.RecordEvent(ctx, store.Event{
@@ -248,6 +268,30 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 			}, nil)
 			return err
 		}
+		if strings.HasPrefix(text, "/syncboard") {
+			if _, err := o.SyncBoard(ctx); err != nil {
+				return err
+			}
+			_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+				ChatID: user.TelegramID,
+				Kind:   policy.KindAdminControl,
+				Text:   "Synced /board to Ghostbook.",
+			}, nil)
+			return err
+		}
+	}
+
+	if strings.HasPrefix(text, "/board") {
+		summary, err := o.boardSummaryText(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: user.TelegramID,
+			Kind:   policy.KindDirectReply,
+			Text:   truncateRunes(summary, o.wl.MaxTelegramChars),
+		}, nil)
+		return err
 	}
 
 	// Flexible natural-language or command snooze (e.g., holiday pause).
@@ -306,7 +350,9 @@ func (o *Orchestrator) DispatchGapQuestion(ctx context.Context, ticketID string,
 	}
 
 	// Scout step: check Ghostbook first before asking a human.
-	if o.book != nil {
+	if o.scout != nil {
+		_, _ = o.scout.PrecheckAndEnrich(ctx, t.Title, nil)
+	} else if o.book != nil {
 		_, _ = o.book.Search(ctx, t.Title)
 	}
 
@@ -381,7 +427,7 @@ func (o *Orchestrator) HandleInboundEmail(ctx context.Context, msg email.Inbound
 }
 
 func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.CallbackQuery) error {
-	user, ok := o.wl.LookupUser(cb.From.ID)
+	user, ok := o.lookupUser(ctx, cb.From.ID)
 	if !ok {
 		return nil
 	}
@@ -395,15 +441,16 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 	}
 
 	if strings.HasPrefix(data, "approve:") || strings.HasPrefix(data, "reject:") {
-		if user.Tier != config.TierPilotAdmin {
-			_ = o.tg.AnswerCallback(ctx, cb.ID, "Admin only.")
-			return nil
-		}
 		parts := strings.SplitN(data, ":", 2)
 		action, aprID := parts[0], parts[1]
 		apr, err := o.store.GetApproval(ctx, aprID)
 		if err != nil {
 			return err
+		}
+		canDecide := user.Tier == config.TierPilotAdmin || (apr.Kind == "onboarding" && user.Tier == config.TierProactivePilot)
+		if !canDecide {
+			_ = o.tg.AnswerCallback(ctx, cb.ID, "Admin only.")
+			return nil
 		}
 		status := "rejected"
 		if action == "approve" {
@@ -419,7 +466,8 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 			AfterText: apr.Body,
 			Decision:  status,
 		})
-		if status == "approved" && apr.Kind == "proactive_dm" {
+		switch {
+		case status == "approved" && apr.Kind == "proactive_dm":
 			_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 				ChatID:          apr.TargetUserID,
 				Kind:            policy.KindProactiveQuestion,
@@ -431,6 +479,14 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 			}
 			if apr.TicketID != "" {
 				_ = o.store.UpdateTicketStatus(ctx, apr.TicketID, "awaiting_reply", "")
+			}
+		case apr.Kind == "onboarding":
+			if err := o.completeOnboardingApproval(ctx, apr, status, user.TelegramID); err != nil {
+				return err
+			}
+		case status == "approved" && apr.Kind == "staging_promotion":
+			if err := o.executeStagingPromotion(ctx, apr, user.TelegramID); err != nil {
+				return err
 			}
 		}
 		_ = o.tg.AnswerCallback(ctx, cb.ID, "Decision saved: "+status)
@@ -538,4 +594,392 @@ func truncateRunes(s string, max int) string {
 		return string(runes[:max])
 	}
 	return string(runes[:max-3]) + "..."
+}
+
+func (o *Orchestrator) lookupUser(ctx context.Context, telegramID int64) (config.User, bool) {
+	if u, ok := o.wl.LookupUser(telegramID); ok {
+		return u, true
+	}
+	if o.store == nil {
+		return config.User{}, false
+	}
+	du, found, err := o.store.GetDynamicUser(ctx, telegramID)
+	if err != nil || !found {
+		return config.User{}, false
+	}
+	return config.User{
+		TelegramID:  du.TelegramID,
+		Handle:      du.Handle,
+		DisplayName: du.DisplayName,
+		Emails:      []string{du.Email},
+		Tier:        config.Tier(du.Tier),
+		Timezone:    du.Timezone,
+	}, true
+}
+
+type onboardingMeta struct {
+	OnboardingID string `json:"onboarding_id"`
+	Email        string `json:"email"`
+	DisplayName  string `json:"display_name"`
+	Handle       string `json:"handle"`
+}
+
+func (o *Orchestrator) handleUnlistedDM(ctx context.Context, msg *telegram.Message) error {
+	userID := senderID(msg)
+	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		o.log.Warn("ignored telegram DM from unlisted user", "user_id", userID)
+		return nil
+	}
+
+	// Step 1 of 20-second colleague onboarding: corporate email submission -> 6-digit OTP email.
+	if addr, ok := extractCorporateEmail(text); ok {
+		if !o.wl.IsAllowedEmailDomain(addr) {
+			o.log.Warn("ignored onboarding email outside allowlisted domains", "user_id", userID)
+			return nil
+		}
+		if existing, found := o.wl.LookupEmail(addr); found && existing.Tier == config.TierNeverDM {
+			o.log.Warn("blocked onboarding for never_dm_observer_only email", "user_id", userID)
+			return nil
+		}
+		code, err := o.otpGen()
+		if err != nil {
+			return err
+		}
+		displayName := ""
+		handle := ""
+		if msg.From != nil {
+			displayName = strings.TrimSpace(msg.From.FirstName)
+			if msg.From.Username != "" {
+				handle = "@" + strings.TrimPrefix(msg.From.Username, "@")
+			}
+		}
+		if displayName == "" {
+			displayName = addr
+		}
+		if _, err := o.store.CreateOnboarding(ctx, store.OnboardingRequest{
+			TelegramID:  userID,
+			Handle:      handle,
+			DisplayName: displayName,
+			Email:       addr,
+			OTPHash:     hashOTP(code),
+			ExpiresAt:   time.Now().UTC().Add(10 * time.Minute),
+		}); err != nil {
+			return err
+		}
+		if o.mail == nil {
+			return errors.New("orchestrator: email sender not configured for onboarding OTP")
+		}
+		dec, err := o.mail.SendReply(ctx, policy.EmailRequest{
+			To:            addr,
+			Subject:       "GhostDesk Verification Code",
+			Body:          fmt.Sprintf("Your 6-digit GhostDesk verification code is: %s\nValid for 10 minutes.", code),
+			OnboardingOTP: true,
+		})
+		if err != nil {
+			return err
+		}
+		if !dec.Allow {
+			return nil
+		}
+		_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: userID,
+			Kind:   policy.KindOnboardingOTP,
+			Text:   truncateRunes(fmt.Sprintf("Sent a 6-digit code to %s. Reply with the code to verify.", addr), o.wl.MaxTelegramChars),
+		}, nil)
+		return err
+	}
+
+	// Step 2 of 20-second colleague onboarding: 6-digit OTP verification -> approver one-tap confirmation.
+	if code, ok := extractSixDigitOTP(text); ok {
+		req, err := o.store.GetLatestPendingOnboarding(ctx, userID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if time.Now().UTC().After(req.ExpiresAt) {
+			_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+				ChatID: userID,
+				Kind:   policy.KindOnboardingOTP,
+				Text:   "Verification code expired. Send your corporate email again.",
+			}, nil)
+			return err
+		}
+		providedHash := hashOTP(code)
+		if subtle.ConstantTimeCompare([]byte(providedHash), []byte(req.OTPHash)) != 1 {
+			_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+				ChatID: userID,
+				Kind:   policy.KindOnboardingOTP,
+				Text:   "Invalid 6-digit code. Please check your corporate email and retry.",
+			}, nil)
+			return err
+		}
+		if err := o.store.MarkOnboardingOTPVerified(ctx, req.ID); err != nil {
+			return err
+		}
+		metaBytes, _ := json.Marshal(onboardingMeta{
+			OnboardingID: req.ID,
+			Email:        req.Email,
+			DisplayName:  req.DisplayName,
+			Handle:       req.Handle,
+		})
+		aprID, err := o.store.CreateApproval(ctx, store.Approval{
+			Kind:         "onboarding",
+			TargetUserID: req.TelegramID,
+			TargetEmail:  req.Email,
+			Body:         fmt.Sprintf("Colleague OTP verified: %s (%s)", req.DisplayName, req.Email),
+			MetadataJSON: string(metaBytes),
+		})
+		if err != nil {
+			return err
+		}
+		o.notifyAdminsApproval(ctx, aprID, "Colleague Onboarding", fmt.Sprintf("%s (%s) verified corporate email OTP.", req.DisplayName, req.Email))
+		_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: userID,
+			Kind:   policy.KindOnboardingOTP,
+			Text:   "Email verified. Waiting for one-tap team confirmation.",
+		}, nil)
+		return err
+	}
+
+	o.log.Warn("ignored telegram DM from unlisted user", "user_id", userID)
+	return nil
+}
+
+func (o *Orchestrator) completeOnboardingApproval(ctx context.Context, apr store.Approval, status string, approverID int64) error {
+	var meta onboardingMeta
+	_ = json.Unmarshal([]byte(apr.MetadataJSON), &meta)
+	if meta.OnboardingID != "" {
+		_ = o.store.CompleteOnboarding(ctx, meta.OnboardingID, status, approverID)
+	}
+	if status != "approved" {
+		return nil
+	}
+	if err := o.store.UpsertDynamicUser(ctx, store.DynamicUser{
+		TelegramID:  apr.TargetUserID,
+		Handle:      meta.Handle,
+		DisplayName: meta.DisplayName,
+		Email:       meta.Email,
+		Tier:        string(config.TierVerifiedIn),
+		Timezone:    "UTC",
+		ApprovedBy:  approverID,
+	}); err != nil {
+		return err
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:   approverID,
+		EventType: "colleague_onboarded",
+		AfterText: meta.Email,
+		Decision:  "verified_inbound",
+	})
+	_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+		ChatID: apr.TargetUserID,
+		Kind:   policy.KindDirectReply,
+		Text:   truncateRunes("Approved. You are now verified to DM and forward emails.", o.wl.MaxTelegramChars),
+	}, nil)
+	return err
+}
+
+// RunScoutEnrichment executes Scout Ghostbook pre-check plus public registry enrichment under the daily spend cap.
+func (o *Orchestrator) RunScoutEnrichment(ctx context.Context, ticketID string, providers []string) (scout.Dossier, error) {
+	if o.scout == nil {
+		return scout.Dossier{}, errors.New("orchestrator: scout worker not configured")
+	}
+	t, err := o.store.GetTicket(ctx, ticketID)
+	if err != nil {
+		return scout.Dossier{}, err
+	}
+	dossier, err := o.scout.PrecheckAndEnrich(ctx, t.Title, providers)
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		TicketID:  t.ID,
+		EventType: "scout_enrichment",
+		AfterText: fmt.Sprintf("findings=%d spend=$%.2f", len(dossier.Findings), dossier.DailySpendUSD),
+		Decision:  fmt.Sprintf("budget_exhausted=%v", dossier.BudgetExhausted),
+	})
+	return dossier, err
+}
+
+// SyncBoard renders all gap tickets into a Markdown /board chapter and writes it to Ghostbook.
+func (o *Orchestrator) SyncBoard(ctx context.Context) (string, error) {
+	tickets, err := o.store.ListAllTickets(ctx)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString("# Gap Tracker Board\n\n")
+	b.WriteString("| Ticket | Chapter | Status | Resolution |\n")
+	b.WriteString("| :--- | :--- | :--- | :--- |\n")
+	for _, t := range tickets {
+		res := strings.ReplaceAll(strings.TrimSpace(t.Resolution), "\n", " ")
+		if res == "" {
+			res = "-"
+		}
+		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n", t.ID, t.Chapter, t.Status, res)
+	}
+	md := b.String()
+	if o.book != nil {
+		if err := o.book.PatchChapter(ctx, "board", "ghostdesk: sync /board gap tracker", md); err != nil {
+			return md, err
+		}
+	}
+	return md, nil
+}
+
+// ApplyCitedPatch checks invariants via DecisionGate first, halting on conflict, before patching Ghostbook and syncing /board.
+func (o *Orchestrator) ApplyCitedPatch(ctx context.Context, user config.User, ticketID, chapter, citation, proposedContent string) (string, error) {
+	check, err := o.gate.CheckContradiction(ctx, chapter, proposedContent)
+	if err != nil {
+		return "", err
+	}
+	if check.Conflict {
+		if err := o.escalateConflict(ctx, user, ticketID, proposedContent, check.Reason); err != nil {
+			return "", err
+		}
+		return "conflict_halted", nil
+	}
+
+	body := fmt.Sprintf("%s\n\nSource: %s (%s)", strings.TrimSpace(proposedContent), strings.TrimSpace(citation), time.Now().UTC().Format("2006-01-02"))
+	commitMsg := fmt.Sprintf("ghostdesk: update %s (%s)", strings.TrimSpace(chapter), strings.TrimSpace(ticketID))
+	if o.book != nil {
+		if err := o.book.PatchChapter(ctx, chapter, commitMsg, body); err != nil {
+			return "", err
+		}
+	}
+	if ticketID != "" {
+		_ = o.store.UpdateTicketStatus(ctx, ticketID, "resolved", strings.TrimSpace(citation))
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		TicketID:  ticketID,
+		ActorID:   user.TelegramID,
+		EventType: "chapter_patched",
+		AfterText: body,
+		Decision:  "patched:" + chapter,
+	})
+	_, _ = o.SyncBoard(ctx)
+	return "patched", nil
+}
+
+type stagingPromotionMeta struct {
+	BranchName string `json:"branch_name"`
+	TargetHost string `json:"target_host"`
+}
+
+// PrepareStagingProposal runs the Builder verification gates and queues a pilot_admin staging promotion approval.
+func (o *Orchestrator) PrepareStagingProposal(ctx context.Context, req builder.ProposalRequest) (string, builder.ProposalResult, error) {
+	if o.builder == nil {
+		return "", builder.ProposalResult{}, builder.ErrNotConfigured
+	}
+	res, err := o.builder.PrepareStagingBranch(ctx, req)
+	if err != nil {
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			TicketID:  req.TicketID,
+			EventType: "staging_gate_failed",
+			AfterText: fmt.Sprintf("branch=%s failed_gate=%s", req.BranchName, res.FailedGate),
+			Decision:  "blocked",
+		})
+		return "blocked", res, err
+	}
+	metaBytes, _ := json.Marshal(stagingPromotionMeta{
+		BranchName: res.BranchName,
+		TargetHost: res.TargetHost,
+	})
+	aprID, err := o.store.CreateApproval(ctx, store.Approval{
+		Kind:         "staging_promotion",
+		TicketID:     res.TicketID,
+		Body:         fmt.Sprintf("Deploy verified branch %s to %s (%d gates passed)", res.BranchName, res.TargetHost, len(res.GateResults)),
+		MetadataJSON: string(metaBytes),
+	})
+	if err != nil {
+		return "", res, err
+	}
+	o.notifyAdminsApproval(ctx, aprID, "Staging Promotion", fmt.Sprintf("%s -> %s (%d/4 gates passed)", res.BranchName, res.TargetHost, len(res.GateResults)))
+	return "queued_approval:" + aprID, res, nil
+}
+
+func (o *Orchestrator) executeStagingPromotion(ctx context.Context, apr store.Approval, adminID int64) error {
+	if o.builder == nil {
+		return builder.ErrNotConfigured
+	}
+	var meta stagingPromotionMeta
+	if err := json.Unmarshal([]byte(apr.MetadataJSON), &meta); err != nil {
+		return err
+	}
+	if err := o.builder.DeployStaging(ctx, meta.BranchName, meta.TargetHost); err != nil {
+		return err
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		TicketID:  apr.TicketID,
+		ActorID:   adminID,
+		EventType: "staging_deployed",
+		AfterText: fmt.Sprintf("%s -> %s", meta.BranchName, meta.TargetHost),
+		Decision:  "deployed",
+	})
+	return nil
+}
+
+func (o *Orchestrator) boardSummaryText(ctx context.Context) (string, error) {
+	tickets, err := o.store.ListAllTickets(ctx)
+	if err != nil {
+		return "", err
+	}
+	var openCnt, resolvedCnt, conflictCnt int
+	for _, t := range tickets {
+		switch t.Status {
+		case "resolved":
+			resolvedCnt++
+		case "conflict_halted":
+			conflictCnt++
+		default:
+			openCnt++
+		}
+	}
+	return fmt.Sprintf("Board: %d open, %d resolved, %d halted. Full view: %s", openCnt, resolvedCnt, conflictCnt, o.wl.GhostbookURL), nil
+}
+
+func generateSixDigitOTP() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
+}
+
+func hashOTP(code string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(code)))
+	return hex.EncodeToString(sum[:])
+}
+
+func extractCorporateEmail(text string) (string, bool) {
+	fields := strings.Fields(strings.TrimSpace(text))
+	for _, f := range fields {
+		clean := strings.Trim(f, "<>,.;:")
+		if strings.Count(clean, "@") == 1 && !strings.HasPrefix(clean, "@") && !strings.HasSuffix(clean, "@") {
+			parts := strings.SplitN(clean, "@", 2)
+			if strings.Contains(parts[1], ".") {
+				return strings.ToLower(clean), true
+			}
+		}
+	}
+	return "", false
+}
+
+func extractSixDigitOTP(text string) (string, bool) {
+	fields := strings.Fields(strings.TrimSpace(text))
+	for _, f := range fields {
+		if len(f) == 6 {
+			allDigits := true
+			for i := 0; i < 6; i++ {
+				if f[i] < '0' || f[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return f, true
+			}
+		}
+	}
+	return "", false
 }

@@ -89,4 +89,52 @@ func TestStoreLifecycle(t *testing.T) {
 	if !m.Paused || m.OpenTickets != 1 || m.Trajectories != 1 || m.PendingApprovals != 0 {
 		t.Fatalf("unexpected metrics: %+v", m)
 	}
+
+	// Enrichment spend enforces hard $15/day budget atomically.
+	ok, total, err := st.ReserveEnrichmentSpend(ctx, "brightdata", "acme fund", 10.0, 15.0, "2026-12-16")
+	if err != nil || !ok || total != 10.0 {
+		t.Fatalf("first spend reserve failed: ok=%v total=%v err=%v", ok, total, err)
+	}
+	ok, total, err = st.ReserveEnrichmentSpend(ctx, "brightdata", "acme second", 5.01, 15.0, "2026-12-16")
+	if err != nil || ok || total != 10.0 {
+		t.Fatalf("expected budget ceiling rejection, got ok=%v total=%v err=%v", ok, total, err)
+	}
+	ok, total, err = st.ReserveEnrichmentSpend(ctx, "sec", "form d", 5.0, 15.0, "2026-12-16")
+	if err != nil || !ok || total != 15.0 {
+		t.Fatalf("expected exact $15.00 spend allowed, got ok=%v total=%v err=%v", ok, total, err)
+	}
+
+	// Onboarding and dynamic user lifecycle.
+	onbID, err := st.CreateOnboarding(ctx, OnboardingRequest{
+		TelegramID:  20001,
+		Handle:      "@new_colleague",
+		DisplayName: "New Colleague",
+		Email:       "new@example.com",
+		OTPHash:     "hash123",
+		ExpiresAt:   time.Now().UTC().Add(10 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateOnboarding: %v", err)
+	}
+	if err := st.MarkOnboardingOTPVerified(ctx, onbID); err != nil {
+		t.Fatalf("MarkOnboardingOTPVerified: %v", err)
+	}
+	if err := st.CompleteOnboarding(ctx, onbID, "approved", 10001); err != nil {
+		t.Fatalf("CompleteOnboarding: %v", err)
+	}
+	if err := st.UpsertDynamicUser(ctx, DynamicUser{
+		TelegramID:  20001,
+		Handle:      "@new_colleague",
+		DisplayName: "New Colleague",
+		Email:       "new@example.com",
+		Tier:        "verified_inbound",
+		Timezone:    "America/Los_Angeles",
+		ApprovedBy:  10001,
+	}); err != nil {
+		t.Fatalf("UpsertDynamicUser: %v", err)
+	}
+	du, found, err := st.GetDynamicUser(ctx, 20001)
+	if err != nil || !found || du.Email != "new@example.com" {
+		t.Fatalf("GetDynamicUser: du=%+v found=%v err=%v", du, found, err)
+	}
 }

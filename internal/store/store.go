@@ -73,7 +73,34 @@ type Metrics struct {
 	ResolvedTickets  int
 	PendingApprovals int
 	Trajectories     int
+	DynamicUsers     int
 	Paused           bool
+}
+
+type OnboardingRequest struct {
+	ID          string
+	TelegramID  int64
+	Handle      string
+	DisplayName string
+	Email       string
+	OTPHash     string
+	ExpiresAt   time.Time
+	OTPVerified bool
+	Status      string
+	ApprovedBy  int64
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+type DynamicUser struct {
+	TelegramID  int64
+	Handle      string
+	DisplayName string
+	Email       string
+	Tier        string
+	Timezone    string
+	ApprovedBy  int64
+	CreatedAt   time.Time
 }
 
 const schemaSQL = `
@@ -151,6 +178,44 @@ CREATE TABLE IF NOT EXISTS trajectories (
 	decision TEXT NOT NULL,
 	created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS onboarding_requests (
+	id TEXT PRIMARY KEY,
+	telegram_id INTEGER NOT NULL,
+	handle TEXT NOT NULL DEFAULT '',
+	display_name TEXT NOT NULL DEFAULT '',
+	email TEXT NOT NULL,
+	otp_hash TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	otp_verified INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL,
+	approved_by INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_onboarding_tg ON onboarding_requests(telegram_id, status);
+
+CREATE TABLE IF NOT EXISTS dynamic_users (
+	telegram_id INTEGER PRIMARY KEY,
+	handle TEXT NOT NULL DEFAULT '',
+	display_name TEXT NOT NULL DEFAULT '',
+	email TEXT NOT NULL,
+	tier TEXT NOT NULL,
+	timezone TEXT NOT NULL DEFAULT 'UTC',
+	approved_by INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dynamic_users_email ON dynamic_users(email);
+
+CREATE TABLE IF NOT EXISTS enrichment_spend (
+	id TEXT PRIMARY KEY,
+	provider TEXT NOT NULL,
+	query TEXT NOT NULL,
+	cost_usd REAL NOT NULL,
+	day_key TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_enrichment_spend_day ON enrichment_spend(day_key);
 `
 
 func Open(path string) (*Store, error) {
@@ -304,6 +369,30 @@ func (s *Store) ListTicketsByStatus(ctx context.Context, status string) ([]Ticke
 	return out, rows.Err()
 }
 
+func (s *Store) ListAllTickets(ctx context.Context) ([]Ticket, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, title, chapter, owners_json, question, status, resolution, created_at, updated_at
+		FROM tickets ORDER BY id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Ticket
+	for rows.Next() {
+		var t Ticket
+		var ownersRaw, createdRaw, updatedRaw string
+		if err := rows.Scan(&t.ID, &t.Title, &t.Chapter, &ownersRaw, &t.Question, &t.Status, &t.Resolution, &createdRaw, &updatedRaw); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(ownersRaw), &t.Owners)
+		t.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+		t.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) CreateApproval(ctx context.Context, a Approval) (string, error) {
 	if a.ID == "" {
 		a.ID = "apr_" + uuid.NewString()[:8]
@@ -428,5 +517,192 @@ func (s *Store) Metrics(ctx context.Context) (Metrics, error) {
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tickets WHERE status='resolved'`).Scan(&m.ResolvedTickets)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approvals WHERE status='pending'`).Scan(&m.PendingApprovals)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM trajectories`).Scan(&m.Trajectories)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dynamic_users`).Scan(&m.DynamicUsers)
 	return m, nil
+}
+
+func (s *Store) CreateOnboarding(ctx context.Context, req OnboardingRequest) (string, error) {
+	if req.ID == "" {
+		req.ID = "onb_" + uuid.NewString()[:8]
+	}
+	if req.Status == "" {
+		req.Status = "pending_otp"
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO onboarding_requests(id, telegram_id, handle, display_name, email, otp_hash, expires_at, otp_verified, status, approved_by, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?)
+	`, req.ID, req.TelegramID, req.Handle, req.DisplayName, req.Email, req.OTPHash, req.ExpiresAt.UTC().Format(time.RFC3339), req.Status, now, now)
+	return req.ID, err
+}
+
+func (s *Store) GetLatestPendingOnboarding(ctx context.Context, telegramID int64) (OnboardingRequest, error) {
+	var r OnboardingRequest
+	var expRaw, createdRaw, updatedRaw string
+	var verified int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, telegram_id, handle, display_name, email, otp_hash, expires_at, otp_verified, status, approved_by, created_at, updated_at
+		FROM onboarding_requests
+		WHERE telegram_id=? AND status='pending_otp'
+		ORDER BY created_at DESC LIMIT 1
+	`, telegramID).Scan(&r.ID, &r.TelegramID, &r.Handle, &r.DisplayName, &r.Email, &r.OTPHash, &expRaw, &verified, &r.Status, &r.ApprovedBy, &createdRaw, &updatedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OnboardingRequest{}, ErrNotFound
+	}
+	if err != nil {
+		return OnboardingRequest{}, err
+	}
+	r.OTPVerified = verified == 1
+	r.ExpiresAt, _ = time.Parse(time.RFC3339, expRaw)
+	r.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+	r.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+	return r, nil
+}
+
+func (s *Store) GetOnboarding(ctx context.Context, id string) (OnboardingRequest, error) {
+	var r OnboardingRequest
+	var expRaw, createdRaw, updatedRaw string
+	var verified int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, telegram_id, handle, display_name, email, otp_hash, expires_at, otp_verified, status, approved_by, created_at, updated_at
+		FROM onboarding_requests WHERE id=?
+	`, id).Scan(&r.ID, &r.TelegramID, &r.Handle, &r.DisplayName, &r.Email, &r.OTPHash, &expRaw, &verified, &r.Status, &r.ApprovedBy, &createdRaw, &updatedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OnboardingRequest{}, ErrNotFound
+	}
+	if err != nil {
+		return OnboardingRequest{}, err
+	}
+	r.OTPVerified = verified == 1
+	r.ExpiresAt, _ = time.Parse(time.RFC3339, expRaw)
+	r.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+	r.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+	return r, nil
+}
+
+func (s *Store) MarkOnboardingOTPVerified(ctx context.Context, id string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE onboarding_requests SET otp_verified=1, status='awaiting_approval', updated_at=?
+		WHERE id=? AND status='pending_otp'
+	`, now, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CompleteOnboarding(ctx context.Context, id, status string, approvedBy int64) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE onboarding_requests SET status=?, approved_by=?, updated_at=?
+		WHERE id=?
+	`, status, approvedBy, now, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpsertDynamicUser(ctx context.Context, u DynamicUser) error {
+	if u.Timezone == "" {
+		u.Timezone = "UTC"
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO dynamic_users(telegram_id, handle, display_name, email, tier, timezone, approved_by, created_at)
+		VALUES(?, ?, ?, lower(trim(?)), ?, ?, ?, ?)
+		ON CONFLICT(telegram_id) DO UPDATE SET
+			handle=excluded.handle,
+			display_name=excluded.display_name,
+			email=excluded.email,
+			tier=excluded.tier,
+			timezone=excluded.timezone,
+			approved_by=excluded.approved_by
+	`, u.TelegramID, u.Handle, u.DisplayName, u.Email, u.Tier, u.Timezone, u.ApprovedBy, now)
+	return err
+}
+
+func (s *Store) GetDynamicUser(ctx context.Context, telegramID int64) (DynamicUser, bool, error) {
+	var u DynamicUser
+	var createdRaw string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT telegram_id, handle, display_name, email, tier, timezone, approved_by, created_at
+		FROM dynamic_users WHERE telegram_id=?
+	`, telegramID).Scan(&u.TelegramID, &u.Handle, &u.DisplayName, &u.Email, &u.Tier, &u.Timezone, &u.ApprovedBy, &createdRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DynamicUser{}, false, nil
+	}
+	if err != nil {
+		return DynamicUser{}, false, err
+	}
+	u.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+	return u, true, nil
+}
+
+func (s *Store) GetDynamicUserByEmail(ctx context.Context, email string) (DynamicUser, bool, error) {
+	var u DynamicUser
+	var createdRaw string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT telegram_id, handle, display_name, email, tier, timezone, approved_by, created_at
+		FROM dynamic_users WHERE email=lower(trim(?)) LIMIT 1
+	`, email).Scan(&u.TelegramID, &u.Handle, &u.DisplayName, &u.Email, &u.Tier, &u.Timezone, &u.ApprovedBy, &createdRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DynamicUser{}, false, nil
+	}
+	if err != nil {
+		return DynamicUser{}, false, err
+	}
+	u.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+	return u, true, nil
+}
+
+func (s *Store) SpendForDay(ctx context.Context, dayKey string) (float64, error) {
+	var total float64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(cost_usd), 0) FROM enrichment_spend WHERE day_key=?
+	`, dayKey).Scan(&total)
+	return total, err
+}
+
+// ReserveEnrichmentSpend atomically verifies that adding costUSD stays within budgetUSD for dayKey
+// before recording the spend row. Returns (allowed, newTotal, err).
+func (s *Store) ReserveEnrichmentSpend(ctx context.Context, provider, query string, costUSD, budgetUSD float64, dayKey string) (bool, float64, error) {
+	if costUSD < 0 {
+		return false, 0, errors.New("store: negative enrichment cost")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var current float64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(cost_usd), 0) FROM enrichment_spend WHERE day_key=?
+	`, dayKey).Scan(&current); err != nil {
+		return false, 0, err
+	}
+	if current+costUSD > budgetUSD+1e-9 {
+		return false, current, nil
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO enrichment_spend(id, provider, query, cost_usd, day_key, created_at)
+		VALUES(?, ?, ?, ?, ?, ?)
+	`, uuid.NewString(), provider, query, costUSD, dayKey, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return false, current, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, current, err
+	}
+	return true, current + costUSD, nil
 }

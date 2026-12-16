@@ -13,11 +13,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wjkoh/ghostdesk/internal/builder"
 	"github.com/wjkoh/ghostdesk/internal/config"
 	"github.com/wjkoh/ghostdesk/internal/email"
 	"github.com/wjkoh/ghostdesk/internal/ghostbook"
 	"github.com/wjkoh/ghostdesk/internal/orchestrator"
 	"github.com/wjkoh/ghostdesk/internal/policy"
+	"github.com/wjkoh/ghostdesk/internal/scout"
 	"github.com/wjkoh/ghostdesk/internal/store"
 	"github.com/wjkoh/ghostdesk/internal/telegram"
 	"github.com/wjkoh/ghostdesk/internal/vertex"
@@ -141,6 +143,21 @@ func runServe(args []string) error {
 	tgClient := telegram.NewClient(tgToken, pol, st)
 	mailClient := email.NewResendClient(resendKey, wl.EmailAddress, webhookSecret, pol, st)
 	bookClient := ghostbook.NewClient(wl.GhostbookURL, bookToken)
+	scoutWorker := scout.New(bookClient, st, scout.Config{
+		DailyBudgetUSD:   wl.DailyEnrichmentBudget,
+		BrightDataAPIKey: os.Getenv("BRIGHTDATA_API_KEY"),
+		BrightDataZone:   os.Getenv("BRIGHTDATA_ZONE"),
+	})
+
+	var builderWorker builder.StagingWorker
+	bCfg := builder.Config{
+		RepoPath:      os.Getenv("BUILDER_REPO_PATH"),
+		StagingTarget: os.Getenv("BUILDER_STAGING_TARGET"),
+	}
+	if bCfg.Enabled() {
+		builderWorker = builder.New(bCfg, nil)
+		logger.Info("builder staging worker enabled", "staging_target", bCfg.StagingTarget)
+	}
 
 	var gate orchestrator.DecisionGate
 	var synth orchestrator.Synthesizer
@@ -167,6 +184,8 @@ func runServe(args []string) error {
 		VoiceDownloader: tgClient,
 		Email:           mailClient,
 		Ghostbook:       bookClient,
+		Scout:           scoutWorker,
+		Builder:         builderWorker,
 		Gate:            gate,
 		Synthesizer:     synth,
 		Logger:          logger,

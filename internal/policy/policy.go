@@ -28,6 +28,7 @@ const (
 	KindProactiveQuestion OutboundKind = "proactive_question"
 	KindDirectReply       OutboundKind = "direct_reply"
 	KindAdminControl      OutboundKind = "admin_control"
+	KindOnboardingOTP     OutboundKind = "onboarding_otp"
 )
 
 type TelegramRequest struct {
@@ -39,10 +40,11 @@ type TelegramRequest struct {
 }
 
 type EmailRequest struct {
-	To      string
-	Subject string
-	Body    string
-	Summary bool
+	To            string
+	Subject       string
+	Body          string
+	Summary       bool
+	OnboardingOTP bool
 }
 
 type Decision struct {
@@ -68,7 +70,35 @@ func (e *Engine) CheckTelegramSend(ctx context.Context, req TelegramRequest) (De
 	}
 
 	user, ok := e.wl.LookupUser(req.ChatID)
+	if !ok && e.store != nil {
+		if du, found, err := e.store.GetDynamicUser(ctx, req.ChatID); err != nil {
+			return Decision{}, fmt.Errorf("lookup dynamic user: %w", err)
+		} else if found {
+			user = config.User{
+				TelegramID:  du.TelegramID,
+				Handle:      du.Handle,
+				DisplayName: du.DisplayName,
+				Emails:      []string{du.Email},
+				Tier:        config.Tier(du.Tier),
+				Timezone:    du.Timezone,
+			}
+			ok = true
+		}
+	}
 	if !ok {
+		if req.Kind == KindOnboardingOTP {
+			paused, err := e.store.IsPaused(ctx)
+			if err != nil {
+				return Decision{}, fmt.Errorf("check paused: %w", err)
+			}
+			if paused {
+				return Decision{Reason: "paused"}, ErrSystemPaused
+			}
+			if utf8.RuneCountInString(req.Text) > e.wl.MaxTelegramChars {
+				return Decision{Reason: "telegram_char_limit"}, ErrMessageTooLong
+			}
+			return Decision{Allow: true, Reason: "onboarding_otp_reply"}, nil
+		}
 		return Decision{Reason: "unknown_user"}, ErrUnknownRecipient
 	}
 	if user.Tier == config.TierNeverDM {
@@ -148,7 +178,23 @@ func (e *Engine) CheckEmailSend(ctx context.Context, req EmailRequest) (Decision
 		}, nil
 	}
 	user, ok := e.wl.LookupEmail(req.To)
+	if !ok && e.store != nil {
+		if du, found, err := e.store.GetDynamicUserByEmail(ctx, req.To); err != nil {
+			return Decision{}, fmt.Errorf("lookup dynamic email: %w", err)
+		} else if found {
+			user = config.User{
+				TelegramID:  du.TelegramID,
+				DisplayName: du.DisplayName,
+				Emails:      []string{du.Email},
+				Tier:        config.Tier(du.Tier),
+			}
+			ok = true
+		}
+	}
 	if !ok {
+		if req.OnboardingOTP {
+			return Decision{Allow: true, Reason: "onboarding_otp_email"}, nil
+		}
 		return Decision{
 			Allow:           false,
 			RequireApproval: true,

@@ -178,4 +178,75 @@ func TestEmailExternalDraftOnly(t *testing.T) {
 	if err != nil || !dec.Allow {
 		t.Fatalf("expected allowlisted internal email allowed, got dec=%+v err=%v", dec, err)
 	}
+
+	// Onboarding OTP email is allowed for allowlisted corporate domain, blocked (draft-only) for external domain.
+	dec, err = eng.CheckEmailSend(ctx, EmailRequest{
+		To:            "new.colleague@example.com",
+		Subject:       "Verification Code",
+		Body:          "Your 6-digit code is 123456.",
+		OnboardingOTP: true,
+	})
+	if err != nil || !dec.Allow {
+		t.Fatalf("expected corporate OTP email allowed, got dec=%+v err=%v", dec, err)
+	}
+	dec, err = eng.CheckEmailSend(ctx, EmailRequest{
+		To:            "stranger@outside.org",
+		Subject:       "Verification Code",
+		Body:          "Your 6-digit code is 123456.",
+		OnboardingOTP: true,
+	})
+	if err != nil || dec.Allow || !dec.DraftOnly {
+		t.Fatalf("expected external OTP email downgraded to draft_only, got dec=%+v err=%v", dec, err)
+	}
+}
+
+func TestDynamicUserRespectsVerifiedInboundTierAndNeverDMInvariant(t *testing.T) {
+	eng, st := setupPolicyTest(t)
+	ctx := context.Background()
+
+	if err := st.UpsertDynamicUser(ctx, store.DynamicUser{
+		TelegramID:  20099,
+		DisplayName: "Dana New",
+		Email:       "dana@example.com",
+		Tier:        string(config.TierVerifiedIn),
+		Timezone:    "UTC",
+		ApprovedBy:  10001,
+	}); err != nil {
+		t.Fatalf("UpsertDynamicUser: %v", err)
+	}
+
+	// Direct replies work for dynamically onboarded colleagues.
+	dec, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: 20099,
+		Kind:   KindDirectReply,
+		Text:   "Welcome aboard.",
+	})
+	if err != nil || !dec.Allow {
+		t.Fatalf("expected dynamic verified_inbound direct reply allowed, got dec=%+v err=%v", dec, err)
+	}
+
+	// Cold proactive questions remain blocked for verified_inbound.
+	_, err = eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: 20099,
+		Kind:   KindProactiveQuestion,
+		Text:   "Cold outreach?",
+	})
+	if !errors.Is(err, ErrProactiveNotPermitted) {
+		t.Fatalf("expected ErrProactiveNotPermitted for dynamic verified_inbound, got %v", err)
+	}
+
+	// Static never_dm_observer_only user (10004) can NEVER be overridden by dynamic_users.
+	_ = st.UpsertDynamicUser(ctx, store.DynamicUser{
+		TelegramID: 10004,
+		Email:      "exec@example.com",
+		Tier:       string(config.TierProactivePilot),
+	})
+	_, err = eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: 10004,
+		Kind:   KindDirectReply,
+		Text:   "Must stay blocked",
+	})
+	if !errors.Is(err, ErrUserNeverDM) {
+		t.Fatalf("expected static ErrUserNeverDM to win over dynamic_users, got %v", err)
+	}
 }

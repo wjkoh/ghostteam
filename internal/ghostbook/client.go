@@ -13,6 +13,7 @@ import (
 
 type BookClient interface {
 	Search(ctx context.Context, query string) (string, error)
+	ReadChapter(ctx context.Context, slug string) (string, error)
 	PatchChapter(ctx context.Context, slug, message, content string) error
 }
 
@@ -43,6 +44,27 @@ func (c *Client) Search(ctx context.Context, query string) (string, error) {
 			"arguments": map[string]any{
 				"query": query,
 				"limit": 5,
+			},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return c.postMCP(ctx, payload)
+}
+
+func (c *Client) ReadChapter(ctx context.Context, slug string) (string, error) {
+	if c.baseURL == "" {
+		return "", nil
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "read_chapter",
+			"arguments": map[string]any{
+				"slug": slug,
 			},
 		},
 	})
