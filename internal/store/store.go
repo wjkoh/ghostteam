@@ -254,6 +254,11 @@ CREATE TABLE IF NOT EXISTS meetings (
 	updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_start ON meetings(start_utc);
+
+CREATE TABLE IF NOT EXISTS processed_emails (
+	email_id TEXT PRIMARY KEY,
+	processed_at TEXT NOT NULL
+);
 `
 
 func Open(path string) (*Store, error) {
@@ -849,4 +854,22 @@ func (s *Store) ListMeetings(ctx context.Context, statusFilter string) ([]Meetin
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// MarkEmailProcessed records a Resend email_id atomically and returns true if this is the first time seeing it.
+func (s *Store) MarkEmailProcessed(ctx context.Context, emailID string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO processed_emails(email_id, processed_at) VALUES(?, ?)
+	`, emailID, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// UnmarkEmailProcessed deletes a Resend email_id mark when processing fails transiently so the next poll retries.
+func (s *Store) UnmarkEmailProcessed(ctx context.Context, emailID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM processed_emails WHERE email_id=?`, emailID)
+	return err
 }

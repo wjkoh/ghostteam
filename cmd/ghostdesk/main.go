@@ -311,6 +311,11 @@ func runServe(args []string) error {
 		logger.Info("TELEGRAM_BOT_TOKEN unset; running HTTP/webhook mode only")
 	}
 
+	if resendKey != "" && webhookSecret == "" {
+		go pollResend(ctx, mailClient, orch, logger)
+		logger.Info("resend receiving poller enabled (10s interval; set RESEND_WEBHOOK_SECRET to switch to push webhooks)", "address", wl.EmailAddress)
+	}
+
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -347,6 +352,26 @@ func pollTelegram(ctx context.Context, cli *telegram.Client, orch *orchestrator.
 			if err := orch.HandleTelegramUpdate(ctx, upd); err != nil {
 				log.Warn("handle telegram update error", "update_id", upd.UpdateID, "err", err)
 			}
+		}
+	}
+}
+
+func pollResend(ctx context.Context, cli *email.ResendClient, orch *orchestrator.Orchestrator, log *slog.Logger) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		if n, err := cli.PollReceivedOnce(ctx, orch.HandleInboundEmail); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Warn("resend receiving poll error", "err", err)
+		} else if n > 0 {
+			log.Info("resend receiving poll processed emails", "count", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
 	}
 }

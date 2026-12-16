@@ -404,6 +404,119 @@ func (c *ResendClient) fetchReceivedAttachment(ctx context.Context, emailID, att
 	return raw, nil
 }
 
+// PollReceivedOnce fetches recent Resend received emails, filters strictly for this client's configured
+// fromAddress, deduplicates via SQLite processed_emails, hydrates body and attachments, and invokes onInbound.
+func (c *ResendClient) PollReceivedOnce(ctx context.Context, onInbound InboundHandler) (int, error) {
+	if c.apiKey == "" {
+		return 0, errors.New("email: RESEND_API_KEY not configured")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiBase+"/emails/receiving?limit=20", nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("resend list receiving status %d", resp.StatusCode)
+	}
+	var listed struct {
+		Data []struct {
+			ID          string   `json:"id"`
+			From        string   `json:"from"`
+			To          []string `json:"to"`
+			Subject     string   `json:"subject"`
+			MessageID   string   `json:"message_id"`
+			Attachments []struct {
+				ID          string `json:"id"`
+				Filename    string `json:"filename"`
+				ContentType string `json:"content_type"`
+			} `json:"attachments"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&listed); err != nil {
+		return 0, err
+	}
+
+	target := strings.ToLower(strings.TrimSpace(c.fromAddress))
+	processed := 0
+	for i := len(listed.Data) - 1; i >= 0; i-- {
+		item := listed.Data[i]
+		if !matchesRecipient(item.To, target) {
+			continue
+		}
+		if c.store != nil {
+			fresh, err := c.store.MarkEmailProcessed(ctx, item.ID)
+			if err != nil {
+				return processed, err
+			}
+			if !fresh {
+				continue
+			}
+		}
+
+		msg := InboundEmail{
+			From:      strings.TrimSpace(item.From),
+			To:        item.To,
+			Subject:   strings.TrimSpace(item.Subject),
+			MessageID: strings.TrimSpace(item.MessageID),
+		}
+		if body, subj, err := c.fetchReceivedEmailBody(ctx, item.ID); err == nil {
+			msg.Text = body
+			if msg.Subject == "" {
+				msg.Subject = subj
+			}
+		}
+		for _, a := range item.Attachments {
+			att := Attachment{
+				Filename:    a.Filename,
+				ContentType: a.ContentType,
+			}
+			if a.ID != "" {
+				if fetched, err := c.fetchReceivedAttachment(ctx, item.ID, a.ID); err == nil && len(fetched) > 0 {
+					att.Content = base64.StdEncoding.EncodeToString(fetched)
+					att.SizeBytes = len(fetched)
+				}
+			}
+			msg.Attachments = append(msg.Attachments, att)
+		}
+		if onInbound != nil {
+			if err := onInbound(ctx, msg); err != nil {
+				if c.store != nil {
+					_ = c.store.UnmarkEmailProcessed(ctx, item.ID)
+				}
+				return processed, err
+			}
+		}
+		processed++
+	}
+	return processed, nil
+}
+
+func matchesRecipient(recipients []string, target string) bool {
+	if target == "" {
+		return true
+	}
+	for _, r := range recipients {
+		addr := strings.ToLower(strings.TrimSpace(r))
+		if idx := strings.IndexByte(addr, '<'); idx >= 0 {
+			if end := strings.IndexByte(addr[idx:], '>'); end > 0 {
+				addr = strings.TrimSpace(addr[idx+1 : idx+end])
+			}
+		}
+		if addr == target {
+			return true
+		}
+	}
+	return false
+}
+
 func ComputeSignature(payload []byte, secret string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write(payload)

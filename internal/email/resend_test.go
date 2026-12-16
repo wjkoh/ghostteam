@@ -161,3 +161,63 @@ func TestResendProductionSvixWebhookAndHydration(t *testing.T) {
 		t.Fatalf("expected 401 on Svix replay, got %d", recRep.Code)
 	}
 }
+
+func TestResendPollReceivedFiltersTargetAndDeduplicates(t *testing.T) {
+	var apiURL string
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/emails/receiving":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[
+				{"id":"em_match_1","from":"alice@example.com","to":["desk@example.com"],"subject":"For Desk","attachments":[{"id":"att_1","filename":"invite.ics","content_type":"text/calendar"}]},
+				{"id":"em_other_2","from":"bob@example.com","to":["other@ingest.example.com"],"subject":"Ignore Me"}
+			]}`))
+		case r.URL.Path == "/emails/receiving/em_match_1":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"subject":"For Desk","text":"Hydrated body text."}`))
+		case r.URL.Path == "/emails/receiving/em_match_1/attachments/att_1":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"download_url":"` + apiURL + `/cdn/att_1.ics"}`))
+		case r.URL.Path == "/cdn/att_1.ics":
+			_, _ = w.Write([]byte("BEGIN:VCALENDAR\r\nEND:VCALENDAR"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+	apiURL = apiSrv.URL
+
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "poll.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cli := NewResendClient("re_poll_test", "desk@example.com", "", policy.New(wl, st), st)
+	cli.SetAPIBase(apiSrv.URL)
+
+	var seen []InboundEmail
+	n, err := cli.PollReceivedOnce(context.Background(), func(_ context.Context, msg InboundEmail) error {
+		seen = append(seen, msg)
+		return nil
+	})
+	if err != nil || n != 1 || len(seen) != 1 {
+		t.Fatalf("expected 1 matching email processed, got n=%d len=%d err=%v", n, len(seen), err)
+	}
+	if seen[0].From != "alice@example.com" || seen[0].Text != "Hydrated body text." || len(seen[0].Attachments) != 1 {
+		t.Fatalf("unexpected hydrated email: %+v", seen[0])
+	}
+
+	// Second poll must deduplicate via SQLite processed_emails and process 0 emails.
+	n2, err := cli.PollReceivedOnce(context.Background(), func(_ context.Context, msg InboundEmail) error {
+		seen = append(seen, msg)
+		return nil
+	})
+	if err != nil || n2 != 0 || len(seen) != 1 {
+		t.Fatalf("expected 0 emails on duplicate poll, got n2=%d len=%d err=%v", n2, len(seen), err)
+	}
+}
