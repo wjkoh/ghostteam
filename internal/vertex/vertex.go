@@ -21,7 +21,7 @@ import (
 
 const (
 	defaultLocation      = "global"
-	defaultDecisionModel = "gemini-decision-2"
+	defaultDecisionModel = "gemini-4-hydrogen"
 	defaultNeonModel     = "gemini-4-neon"
 	defaultMetadataURL   = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
 	maxResponseBytes     = 2 << 20

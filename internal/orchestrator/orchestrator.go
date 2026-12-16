@@ -285,6 +285,19 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 			}, nil)
 			return err
 		}
+		if strings.HasPrefix(text, "/ask") {
+			return o.handleAskCommand(ctx, user, text)
+		}
+	}
+
+	if strings.HasPrefix(text, "/start") || strings.HasPrefix(text, "/help") {
+		welcome := fmt.Sprintf("Ready. Use /board for gaps, /snooze to pause 7d, or email %s.", o.wl.EmailAddress)
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: user.TelegramID,
+			Kind:   policy.KindDirectReply,
+			Text:   truncateRunes(welcome, o.wl.MaxTelegramChars),
+		}, nil)
+		return err
 	}
 
 	if strings.HasPrefix(text, "/board") {
@@ -1229,6 +1242,50 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 type meetingJoinMeta struct {
 	MeetingURL  string `json:"meeting_url"`
 	RequestedBy int64  `json:"requested_by"`
+}
+
+func (o *Orchestrator) handleAskCommand(ctx context.Context, admin config.User, text string) error {
+	parts := strings.Fields(strings.TrimSpace(text))
+	if len(parts) < 2 {
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   "Usage: /ask <ticket_id>",
+		}, nil)
+		return err
+	}
+	t, err := o.store.GetTicket(ctx, parts[1])
+	if err != nil {
+		_, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   fmt.Sprintf("Ticket %s not found.", parts[1]),
+		}, nil)
+		return sErr
+	}
+	if len(t.Owners) == 0 {
+		_, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   fmt.Sprintf("Ticket %s has no configured owner.", t.ID),
+		}, nil)
+		return sErr
+	}
+	status, err := o.DispatchGapQuestion(ctx, t.ID, t.Owners[0])
+	if err != nil {
+		_, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   fmt.Sprintf("Dispatch %s blocked: %v", t.ID, err),
+		}, nil)
+		return sErr
+	}
+	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+		ChatID: admin.TelegramID,
+		Kind:   policy.KindAdminControl,
+		Text:   fmt.Sprintf("Dispatched %s -> %s", t.ID, status),
+	}, nil)
+	return err
 }
 
 func (o *Orchestrator) handleJoinMeetingCommand(ctx context.Context, user config.User, text string) error {

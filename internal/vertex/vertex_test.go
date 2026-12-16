@@ -72,7 +72,7 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 		}
 
 		switch {
-		case strings.Contains(r.URL.Path, "/models/gemini-decision-2:generateContent"):
+		case strings.Contains(r.URL.Path, "/models/gemini-4-hydrogen:generateContent"):
 			// Confirm decision model does not inject thinkingConfig.
 			if gc, ok := body["generationConfig"].(map[string]any); ok {
 				if _, hasThinking := gc["thinkingConfig"]; hasThinking {
