@@ -12,6 +12,7 @@ import (
 	"github.com/wjkoh/ghostdesk/internal/config"
 	"github.com/wjkoh/ghostdesk/internal/email"
 	"github.com/wjkoh/ghostdesk/internal/policy"
+	"github.com/wjkoh/ghostdesk/internal/recall"
 	"github.com/wjkoh/ghostdesk/internal/store"
 	"github.com/wjkoh/ghostdesk/internal/telegram"
 )
@@ -632,5 +633,126 @@ func TestIMIPCalendarInviteAutoRSVPExternalHoldAndCancel(t *testing.T) {
 	feedAfter, _ := orch.RenderCalendarFeed(ctx)
 	if strings.Contains(feedAfter, "mtg-internal-001@example.com") {
 		t.Fatalf("cancelled meeting must not appear in scheduled feed: %q", feedAfter)
+	}
+}
+
+type fakeRecallClient struct {
+	created []recall.BotRequest
+}
+
+func (f *fakeRecallClient) CreateBot(_ context.Context, req recall.BotRequest) (recall.Bot, error) {
+	f.created = append(f.created, req)
+	return recall.Bot{ID: "bot_test_001"}, nil
+}
+
+func (f *fakeRecallClient) FetchTranscript(_ context.Context, _ string) (string, map[string]string, error) {
+	return "", nil, nil
+}
+
+func TestRecallJoinCommandCalendarAutoScheduleAndTranscriptWebhook(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "recall_orch.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	mail := &fakeMail{pol: pol}
+	rc := &fakeRecallClient{}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		Email:     mail,
+		Recall:    rc,
+	})
+	ctx := context.Background()
+
+	// 1. Non-admin /join queues pilot_admin approval first.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			Chat: telegram.Chat{ID: 10002, Type: "private"},
+			From: &telegram.User{ID: 10002},
+			Text: "/join https://meet.google.com/abc-defg-hij",
+		},
+	}); err != nil {
+		t.Fatalf("non-admin /join: %v", err)
+	}
+	if len(rc.created) != 0 {
+		t.Fatalf("non-admin /join must wait for admin approval, created=%d", len(rc.created))
+	}
+
+	// Find approval ID sent to admin (10001) and approve it.
+	var aprID string
+	for _, m := range tg.sent {
+		if m.ChatID == 10001 && strings.Contains(m.Text, "[Approval apr_") {
+			start := strings.Index(m.Text, "apr_")
+			end := strings.Index(m.Text[start:], "]")
+			aprID = m.Text[start : start+end]
+		}
+	}
+	if aprID == "" {
+		t.Fatal("expected meeting_join approval request sent to pilot_admin")
+	}
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		CallbackQuery: &telegram.CallbackQuery{
+			ID:   "cb_join",
+			From: telegram.User{ID: 10001},
+			Data: "approve:" + aprID,
+		},
+	}); err != nil {
+		t.Fatalf("approve meeting_join: %v", err)
+	}
+	if len(rc.created) != 1 || rc.created[0].MeetingURL != "https://meet.google.com/abc-defg-hij" {
+		t.Fatalf("expected Recall bot launched after approval, got %+v", rc.created)
+	}
+
+	// 2. Accepted internal .ics invite with Meet URL schedules a Recall bot with join_at.
+	futureICS := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"VERSION:2.0",
+		"METHOD:REQUEST",
+		"BEGIN:VEVENT",
+		"UID:mtg-recall-sched@example.com",
+		"SEQUENCE:0",
+		"DTSTART:20991218T180000Z",
+		"DTEND:20991218T183000Z",
+		"SUMMARY:Scheduled Sync",
+		"DESCRIPTION:Join https://meet.google.com/aaa-bbbb-ccc",
+		"ORGANIZER:mailto:alice@example.com",
+		"ATTENDEE:mailto:desk@example.com",
+		"END:VEVENT",
+		"END:VCALENDAR",
+	}, "\r\n")
+	if err := orch.HandleInboundEmail(ctx, email.InboundEmail{
+		From:    "alice@example.com",
+		Subject: "Scheduled Sync",
+		Text:    futureICS,
+	}); err != nil {
+		t.Fatalf("HandleInboundEmail scheduled ICS: %v", err)
+	}
+	if len(rc.created) != 2 || rc.created[1].JoinAt == nil {
+		t.Fatalf("expected Recall bot scheduled with join_at from ICS invite, got %+v", rc.created)
+	}
+
+	// 3. Transcript webhook with contradiction halts and escalates to admin approval queue.
+	if err := orch.HandleRecallWebhook(ctx, recall.WebhookEvent{
+		Event:      "transcript.done",
+		BotID:      "bot_test_001",
+		Transcript: "Speaker: custody required before any wire.",
+		RawPayload: `{"event":"transcript.done"}`,
+	}); err != nil {
+		t.Fatalf("HandleRecallWebhook conflict: %v", err)
+	}
+	m, _ := st.Metrics(ctx)
+	if m.PendingApprovals != 1 {
+		t.Fatalf("expected 1 pending conflict escalation approval from meeting transcript, got %d", m.PendingApprovals)
 	}
 }

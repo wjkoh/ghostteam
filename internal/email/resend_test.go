@@ -3,11 +3,15 @@ package email
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wjkoh/ghostdesk/internal/config"
 	"github.com/wjkoh/ghostdesk/internal/policy"
@@ -79,5 +83,81 @@ func TestResendExternalBecomesDraftAndWebhookVerifiesHMAC(t *testing.T) {
 	}
 	if received.From != "alice@example.com" {
 		t.Fatalf("unexpected inbound sender: %q", received.From)
+	}
+}
+
+func TestResendProductionSvixWebhookAndHydration(t *testing.T) {
+	var apiURL string
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/emails/receiving/em_rcv_1":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"subject":"Calendar Invite","text":"See attached invite."}`))
+		case "/emails/receiving/em_rcv_1/attachments/att_ics_1":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"download_url":"` + apiURL + `/cdn/invite.ics"}`))
+		case "/cdn/invite.ics":
+			_, _ = w.Write([]byte("BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u1\r\nEND:VEVENT\r\nEND:VCALENDAR"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer apiSrv.Close()
+	apiURL = apiSrv.URL
+
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "svix.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	rawKey := []byte("resend-svix-signing-key-32-bytes")
+	whsec := "whsec_" + base64.StdEncoding.EncodeToString(rawKey)
+	now := time.Date(2026, 12, 16, 23, 35, 0, 0, time.UTC)
+
+	cli := NewResendClient("re_live_test", "desk@example.com", whsec, policy.New(wl, st), st)
+	cli.SetAPIBase(apiSrv.URL)
+	cli.SetClock(func() time.Time { return now })
+
+	var got InboundEmail
+	h := cli.WebhookHandler(func(_ context.Context, msg InboundEmail) error {
+		got = msg
+		return nil
+	})
+
+	payload := []byte(`{"type":"email.received","data":{"email_id":"em_rcv_1","from":"alice@example.com","to":["desk@example.com"],"subject":"Calendar Invite","attachments":[{"id":"att_ics_1","filename":"invite.ics","content_type":"text/calendar"}]}}`)
+	ts := strconv.FormatInt(now.Unix(), 10)
+	sig := "v1," + ComputeSvixSignature("msg_svix_1", ts, payload, rawKey)
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/resend", bytes.NewReader(payload))
+	req.Header.Set("svix-id", "msg_svix_1")
+	req.Header.Set("svix-timestamp", ts)
+	req.Header.Set("svix-signature", sig)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for valid Svix webhook, got %d", rec.Code)
+	}
+	if got.Text != "See attached invite." || len(got.Attachments) != 1 || got.Attachments[0].Content == "" {
+		t.Fatalf("expected hydrated body and attachment, got %+v", got)
+	}
+	decodedICS, _ := base64.StdEncoding.DecodeString(got.Attachments[0].Content)
+	if !strings.Contains(string(decodedICS), "BEGIN:VCALENDAR") {
+		t.Fatalf("expected hydrated .ics content, got %q", string(decodedICS))
+	}
+
+	// Replay with same svix-id fails closed with 401.
+	reqRep := httptest.NewRequest(http.MethodPost, "/webhooks/resend", bytes.NewReader(payload))
+	reqRep.Header.Set("svix-id", "msg_svix_1")
+	reqRep.Header.Set("svix-timestamp", ts)
+	reqRep.Header.Set("svix-signature", sig)
+	recRep := httptest.NewRecorder()
+	h.ServeHTTP(recRep, reqRep)
+	if recRep.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on Svix replay, got %d", recRep.Code)
 	}
 }

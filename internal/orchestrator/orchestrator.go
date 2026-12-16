@@ -22,6 +22,7 @@ import (
 	"github.com/wjkoh/ghostdesk/internal/email"
 	"github.com/wjkoh/ghostdesk/internal/ghostbook"
 	"github.com/wjkoh/ghostdesk/internal/policy"
+	"github.com/wjkoh/ghostdesk/internal/recall"
 	"github.com/wjkoh/ghostdesk/internal/scout"
 	"github.com/wjkoh/ghostdesk/internal/store"
 	"github.com/wjkoh/ghostdesk/internal/telegram"
@@ -93,6 +94,7 @@ type Orchestrator struct {
 	book    ghostbook.BookClient
 	scout   *scout.Scout
 	builder builder.StagingWorker
+	recall  recall.MeetingClient
 	gate    DecisionGate
 	synth   Synthesizer
 	otpGen  func() (string, error)
@@ -109,6 +111,7 @@ type Dependencies struct {
 	Ghostbook       ghostbook.BookClient
 	Scout           *scout.Scout
 	Builder         builder.StagingWorker
+	Recall          recall.MeetingClient
 	Gate            DecisionGate
 	Synthesizer     Synthesizer
 	OTPGenerator    func() (string, error)
@@ -148,6 +151,7 @@ func New(deps Dependencies) *Orchestrator {
 		book:    deps.Ghostbook,
 		scout:   deps.Scout,
 		builder: deps.Builder,
+		recall:  deps.Recall,
 		gate:    gate,
 		synth:   synth,
 		otpGen:  otpGen,
@@ -294,6 +298,10 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 			Text:   truncateRunes(summary, o.wl.MaxTelegramChars),
 		}, nil)
 		return err
+	}
+
+	if strings.HasPrefix(text, "/join") {
+		return o.handleJoinMeetingCommand(ctx, user, text)
 	}
 
 	// Flexible natural-language or command snooze (e.g., holiday pause).
@@ -493,6 +501,10 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 			}
 		case status == "approved" && apr.Kind == "staging_promotion":
 			if err := o.executeStagingPromotion(ctx, apr, user.TelegramID); err != nil {
+				return err
+			}
+		case status == "approved" && apr.Kind == "meeting_join":
+			if err := o.executeMeetingJoinApproval(ctx, apr, user.TelegramID); err != nil {
 				return err
 			}
 		}
@@ -1182,6 +1194,184 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 		AfterText: fmt.Sprintf("%s (%s) url=%s", ev.Summary, ev.UID, ev.MeetingURL),
 		Decision:  "accepted",
 	})
+
+	// Schedule a silent Recall.ai notetaker bot automatically using join_at when configured and not paused.
+	if o.recall != nil && ev.MeetingURL != "" {
+		if paused, pErr := o.store.IsPaused(ctx); pErr == nil && !paused {
+			var joinAt *time.Time
+			if !ev.StartUTC.IsZero() && ev.StartUTC.After(time.Now().UTC().Add(time.Minute)) {
+				tCopy := ev.StartUTC.UTC()
+				joinAt = &tCopy
+			}
+			bot, bErr := o.recall.CreateBot(ctx, recall.BotRequest{
+				MeetingURL: ev.MeetingURL,
+				JoinAt:     joinAt,
+				Metadata: map[string]string{
+					"team_id":     o.wl.TeamID,
+					"meeting_uid": ev.UID,
+					"organizer":   organizer,
+				},
+			})
+			if bErr == nil {
+				_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+					EventType: "meeting_bot_scheduled",
+					AfterText: fmt.Sprintf("bot_id=%s uid=%s url=%s", bot.ID, ev.UID, ev.MeetingURL),
+					Decision:  "scheduled",
+				})
+			} else {
+				o.log.Warn("failed to schedule recall bot from calendar invite", "uid", ev.UID, "err", bErr)
+			}
+		}
+	}
+	return nil
+}
+
+type meetingJoinMeta struct {
+	MeetingURL  string `json:"meeting_url"`
+	RequestedBy int64  `json:"requested_by"`
+}
+
+func (o *Orchestrator) handleJoinMeetingCommand(ctx context.Context, user config.User, text string) error {
+	if o.recall == nil {
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: user.TelegramID,
+			Kind:   policy.KindDirectReply,
+			Text:   "Meeting bot integration is not configured.",
+		}, nil)
+		return err
+	}
+	parts := strings.Fields(strings.TrimSpace(text))
+	if len(parts) < 2 {
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: user.TelegramID,
+			Kind:   policy.KindDirectReply,
+			Text:   "Usage: /join https://meet.google.com/...",
+		}, nil)
+		return err
+	}
+	meetingURL, err := recall.ValidateMeetingURL(parts[1])
+	if err != nil {
+		_, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: user.TelegramID,
+			Kind:   policy.KindDirectReply,
+			Text:   "Unsupported meeting URL. Use a Google Meet, Zoom, or Teams HTTPS link.",
+		}, nil)
+		return sErr
+	}
+	if paused, err := o.store.IsPaused(ctx); err != nil {
+		return err
+	} else if paused {
+		return policy.ErrSystemPaused
+	}
+
+	if user.Tier != config.TierPilotAdmin {
+		metaBytes, _ := json.Marshal(meetingJoinMeta{
+			MeetingURL:  meetingURL,
+			RequestedBy: user.TelegramID,
+		})
+		aprID, err := o.store.CreateApproval(ctx, store.Approval{
+			Kind:         "meeting_join",
+			TargetUserID: user.TelegramID,
+			Body:         fmt.Sprintf("%s requested silent bot join: %s", user.DisplayName, meetingURL),
+			MetadataJSON: string(metaBytes),
+		})
+		if err != nil {
+			return err
+		}
+		o.notifyAdminsApproval(ctx, aprID, "Meeting Bot Join", fmt.Sprintf("%s -> %s", user.DisplayName, meetingURL))
+		_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: user.TelegramID,
+			Kind:   policy.KindDirectReply,
+			Text:   "Queued for pilot admin approval before joining the meeting.",
+		}, nil)
+		return err
+	}
+
+	bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
+		MeetingURL: meetingURL,
+		Metadata: map[string]string{
+			"team_id":      o.wl.TeamID,
+			"requested_by": fmt.Sprintf("%d", user.TelegramID),
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:   user.TelegramID,
+		EventType: "meeting_bot_launched",
+		AfterText: fmt.Sprintf("bot_id=%s url=%s", bot.ID, meetingURL),
+		Decision:  "launched",
+	})
+	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+		ChatID: user.TelegramID,
+		Kind:   policy.KindAdminControl,
+		Text:   truncateRunes(fmt.Sprintf("Silent meeting bot launched (id=%s).", bot.ID), o.wl.MaxTelegramChars),
+	}, nil)
+	return err
+}
+
+func (o *Orchestrator) executeMeetingJoinApproval(ctx context.Context, apr store.Approval, adminID int64) error {
+	if o.recall == nil {
+		return recall.ErrNotConfigured
+	}
+	var meta meetingJoinMeta
+	if err := json.Unmarshal([]byte(apr.MetadataJSON), &meta); err != nil {
+		return err
+	}
+	bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
+		MeetingURL: meta.MeetingURL,
+		Metadata: map[string]string{
+			"team_id":      o.wl.TeamID,
+			"requested_by": fmt.Sprintf("%d", meta.RequestedBy),
+			"approved_by":  fmt.Sprintf("%d", adminID),
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:   adminID,
+		EventType: "meeting_bot_launched",
+		AfterText: fmt.Sprintf("bot_id=%s url=%s", bot.ID, meta.MeetingURL),
+		Decision:  "approved_and_launched",
+	})
+	if meta.RequestedBy > 0 {
+		_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: meta.RequestedBy,
+			Kind:   policy.KindDirectReply,
+			Text:   truncateRunes(fmt.Sprintf("Approved. Silent meeting bot joining (id=%s).", bot.ID), o.wl.MaxTelegramChars),
+		}, nil)
+	}
+	return nil
+}
+
+// HandleRecallWebhook processes verified Recall.ai status and completed transcript webhooks.
+func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.WebhookEvent) error {
+	_, _ = o.store.RecordEvent(ctx, store.Event{
+		Channel:     "recall",
+		Direction:   "inbound",
+		PayloadJSON: ev.RawPayload,
+	})
+	if strings.TrimSpace(ev.Transcript) == "" {
+		return nil
+	}
+
+	check, err := o.gate.CheckContradiction(ctx, "", ev.Transcript)
+	if err != nil {
+		return err
+	}
+	if check.Conflict {
+		return o.escalateConflict(ctx, config.User{DisplayName: "Meeting Transcript (" + ev.BotID + ")"}, "", ev.Transcript, check.Reason)
+	}
+
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		EventType:  "meeting_transcript_captured",
+		BeforeText: fmt.Sprintf("bot_id=%s event=%s", ev.BotID, ev.Event),
+		AfterText:  truncateRunes(ev.Transcript, 2000),
+		Decision:   "captured",
+	})
+	o.notifyAdminsInfo(ctx, fmt.Sprintf("[Meeting Transcript Ready] bot=%s captured and checked cleanly. Review: %s", ev.BotID, o.wl.GhostbookURL))
 	return nil
 }
 

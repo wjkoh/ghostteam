@@ -21,6 +21,7 @@ import (
 	"github.com/wjkoh/ghostdesk/internal/ghostbook"
 	"github.com/wjkoh/ghostdesk/internal/orchestrator"
 	"github.com/wjkoh/ghostdesk/internal/policy"
+	"github.com/wjkoh/ghostdesk/internal/recall"
 	"github.com/wjkoh/ghostdesk/internal/scout"
 	"github.com/wjkoh/ghostdesk/internal/store"
 	"github.com/wjkoh/ghostdesk/internal/telegram"
@@ -207,6 +208,23 @@ func runServe(args []string) error {
 		logger.Info("VERTEX_PROJECT and GEMINI_API_KEY unset; using deterministic offline gate and synthesizer")
 	}
 
+	var recallClient *recall.Client
+	rCfg := recall.Config{
+		APIKey:        os.Getenv("RECALL_API_KEY"),
+		Region:        os.Getenv("RECALL_REGION"),
+		WebhookSecret: os.Getenv("RECALL_WEBHOOK_SECRET"),
+		BotName:       os.Getenv("RECALL_BOT_NAME"),
+	}
+	if rCfg.Enabled() {
+		recallClient = recall.NewClient(rCfg)
+		logger.Info("recall meeting bot integration enabled", "region", rCfg.Region)
+	}
+
+	var recallPort recall.MeetingClient
+	if recallClient != nil {
+		recallPort = recallClient
+	}
+
 	orch := orchestrator.New(orchestrator.Dependencies{
 		Whitelist:       wl,
 		Store:           st,
@@ -217,6 +235,7 @@ func runServe(args []string) error {
 		Ghostbook:       bookClient,
 		Scout:           scoutWorker,
 		Builder:         builderWorker,
+		Recall:          recallPort,
 		Gate:            gate,
 		Synthesizer:     synth,
 		Logger:          logger,
@@ -248,6 +267,9 @@ func runServe(args []string) error {
 		_ = json.NewEncoder(w).Encode(m)
 	})
 	mux.Handle("/webhooks/resend", mailClient.WebhookHandler(orch.HandleInboundEmail))
+	if recallClient != nil {
+		mux.Handle("/webhooks/recall", recallClient.WebhookHandler(orch.HandleRecallWebhook))
+	}
 
 	calFeedToken := strings.TrimSpace(os.Getenv("CALENDAR_FEED_TOKEN"))
 	mux.HandleFunc("/calendar.ics", func(w http.ResponseWriter, r *http.Request) {
