@@ -1,0 +1,76 @@
+{
+  "team_id": "acme-product-pilot",
+  "bot_handle": "@acme_desk_bot",
+  "email_address": "desk@example.com",
+  "ghostbook_url": "https://book.example.com",
+  "allowed_email_domains": [
+    "example.com"
+  ],
+  "max_proactive_dm_per_user_per_day": 1,
+  "max_telegram_chars": 200,
+  "max_email_summary_chars": 300,
+  "daily_enrichment_budget_usd": 15.0,
+  "silent_group_chats": [
+    {
+      "chat_id": -1001000001,
+      "name": "Product Leadership",
+      "mode": "silent_observer_only"
+    },
+    {
+      "chat_id": -1001000002,
+      "name": "Engineering Working Group",
+      "mode": "silent_observer_only"
+    }
+  ],
+  "users": [
+    {
+      "telegram_id": 10001,
+      "handle": "@alice_admin",
+      "display_name": "Alice Smith",
+      "honorific": "Alice",
+      "emails": ["alice@example.com"],
+      "tier": "pilot_admin",
+      "timezone": "America/Los_Angeles",
+      "require_admin_approval": false
+    },
+    {
+      "telegram_id": 10002,
+      "handle": "@bob_pm",
+      "display_name": "Bob Jones",
+      "honorific": "Bob",
+      "emails": ["bob@example.com"],
+      "tier": "proactive_pilot",
+      "timezone": "America/Los_Angeles",
+      "require_admin_approval": true
+    },
+    {
+      "telegram_id": 10003,
+      "handle": "@carol_ops",
+      "display_name": "Carol Lee",
+      "honorific": "Carol",
+      "emails": ["carol@example.com"],
+      "tier": "verified_inbound",
+      "timezone": "America/New_York",
+      "require_admin_approval": false
+    },
+    {
+      "telegram_id": 10004,
+      "handle": "",
+      "display_name": "Executive Observer",
+      "honorific": "",
+      "emails": [],
+      "tier": "never_dm_observer_only",
+      "timezone": "UTC",
+      "require_admin_approval": true
+    }
+  ],
+  "initial_gaps": [
+    {
+      "id": "T1-001",
+      "title": "Confirm settlement bank registration rule",
+      "chapter": "04-rails",
+      "owners": [10002],
+      "question": "Does the settlement bank allow direct wire transfers without pre-registration?"
+    }
+  ]
+}

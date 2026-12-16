@@ -1,0 +1,432 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
+)
+
+var ErrNotFound = errors.New("not found")
+
+type Store struct {
+	db *sql.DB
+}
+
+type Event struct {
+	ID          string
+	Channel     string
+	Direction   string
+	ChatID      int64
+	UserID      int64
+	SenderEmail string
+	PayloadJSON string
+	CreatedAt   time.Time
+}
+
+type Ticket struct {
+	ID         string
+	Title      string
+	Chapter    string
+	Owners     []int64
+	Question   string
+	Status     string
+	Resolution string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+type Approval struct {
+	ID           string
+	Kind         string
+	TargetUserID int64
+	TargetEmail  string
+	TicketID     string
+	Body         string
+	MetadataJSON string
+	Status       string
+	DecidedBy    int64
+	CreatedAt    time.Time
+	DecidedAt    *time.Time
+}
+
+type Trajectory struct {
+	ID         string
+	TicketID   string
+	ActorID    int64
+	EventType  string
+	BeforeText string
+	AfterText  string
+	Decision   string
+	CreatedAt  time.Time
+}
+
+type Metrics struct {
+	EventsTotal      int
+	OpenTickets      int
+	ConflictTickets  int
+	ResolvedTickets  int
+	PendingApprovals int
+	Trajectories     int
+	Paused           bool
+}
+
+const schemaSQL = `
+PRAGMA journal_mode=WAL;
+PRAGMA busy_timeout=5000;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS runtime_state (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+	id TEXT PRIMARY KEY,
+	channel TEXT NOT NULL,
+	direction TEXT NOT NULL,
+	chat_id INTEGER NOT NULL DEFAULT 0,
+	user_id INTEGER NOT NULL DEFAULT 0,
+	sender_email TEXT NOT NULL DEFAULT '',
+	payload_json TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tickets (
+	id TEXT PRIMARY KEY,
+	title TEXT NOT NULL,
+	chapter TEXT NOT NULL,
+	owners_json TEXT NOT NULL,
+	question TEXT NOT NULL,
+	status TEXT NOT NULL,
+	resolution TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+	id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL,
+	target_user_id INTEGER NOT NULL DEFAULT 0,
+	target_email TEXT NOT NULL DEFAULT '',
+	ticket_id TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL,
+	metadata_json TEXT NOT NULL DEFAULT '{}',
+	status TEXT NOT NULL,
+	decided_by INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	decided_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS outbound_log (
+	id TEXT PRIMARY KEY,
+	user_id INTEGER NOT NULL,
+	channel TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	day_key TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbound_user_day ON outbound_log(user_id, kind, day_key);
+
+CREATE TABLE IF NOT EXISTS user_snoozes (
+	user_id INTEGER PRIMARY KEY,
+	until_utc TEXT NOT NULL,
+	reason TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trajectories (
+	id TEXT PRIMARY KEY,
+	ticket_id TEXT NOT NULL DEFAULT '',
+	actor_id INTEGER NOT NULL DEFAULT 0,
+	event_type TEXT NOT NULL,
+	before_text TEXT NOT NULL DEFAULT '',
+	after_text TEXT NOT NULL DEFAULT '',
+	decision TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+`
+
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", path, err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) SetPaused(ctx context.Context, paused bool, reason string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	val := "false"
+	if paused {
+		val = "true"
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO runtime_state(key, value, updated_at) VALUES('paused', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+	`, val, now)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO runtime_state(key, value, updated_at) VALUES('pause_reason', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+	`, reason, now)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) IsPaused(ctx context.Context) (bool, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM runtime_state WHERE key='paused'`).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return val == "true", nil
+}
+
+func (s *Store) RecordEvent(ctx context.Context, ev Event) (string, error) {
+	if ev.ID == "" {
+		ev.ID = uuid.NewString()
+	}
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO events(id, channel, direction, chat_id, user_id, sender_email, payload_json, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+	`, ev.ID, ev.Channel, ev.Direction, ev.ChatID, ev.UserID, ev.SenderEmail, ev.PayloadJSON, ev.CreatedAt.UTC().Format(time.RFC3339))
+	return ev.ID, err
+}
+
+func (s *Store) UpsertTicket(ctx context.Context, t Ticket) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	if t.Status == "" {
+		t.Status = "open"
+	}
+	ownersJSON, err := json.Marshal(t.Owners)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO tickets(id, title, chapter, owners_json, question, status, resolution, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			title=excluded.title,
+			chapter=excluded.chapter,
+			owners_json=excluded.owners_json,
+			question=excluded.question,
+			updated_at=excluded.updated_at
+	`, t.ID, t.Title, t.Chapter, string(ownersJSON), t.Question, t.Status, t.Resolution, now, now)
+	return err
+}
+
+func (s *Store) UpdateTicketStatus(ctx context.Context, id, status, resolution string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE tickets SET status=?, resolution=?, updated_at=? WHERE id=?
+	`, status, resolution, now, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) GetTicket(ctx context.Context, id string) (Ticket, error) {
+	var t Ticket
+	var ownersRaw, createdRaw, updatedRaw string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, title, chapter, owners_json, question, status, resolution, created_at, updated_at
+		FROM tickets WHERE id=?
+	`, id).Scan(&t.ID, &t.Title, &t.Chapter, &ownersRaw, &t.Question, &t.Status, &t.Resolution, &createdRaw, &updatedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Ticket{}, ErrNotFound
+	}
+	if err != nil {
+		return Ticket{}, err
+	}
+	_ = json.Unmarshal([]byte(ownersRaw), &t.Owners)
+	t.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+	t.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+	return t, nil
+}
+
+func (s *Store) ListTicketsByStatus(ctx context.Context, status string) ([]Ticket, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, title, chapter, owners_json, question, status, resolution, created_at, updated_at
+		FROM tickets WHERE status=? ORDER BY id ASC
+	`, status)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Ticket
+	for rows.Next() {
+		var t Ticket
+		var ownersRaw, createdRaw, updatedRaw string
+		if err := rows.Scan(&t.ID, &t.Title, &t.Chapter, &ownersRaw, &t.Question, &t.Status, &t.Resolution, &createdRaw, &updatedRaw); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(ownersRaw), &t.Owners)
+		t.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+		t.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateApproval(ctx context.Context, a Approval) (string, error) {
+	if a.ID == "" {
+		a.ID = "apr_" + uuid.NewString()[:8]
+	}
+	if a.Status == "" {
+		a.Status = "pending"
+	}
+	if a.MetadataJSON == "" {
+		a.MetadataJSON = "{}"
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO approvals(id, kind, target_user_id, target_email, ticket_id, body, metadata_json, status, decided_by, created_at, decided_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+	`, a.ID, a.Kind, a.TargetUserID, a.TargetEmail, a.TicketID, a.Body, a.MetadataJSON, a.Status, a.DecidedBy, now)
+	return a.ID, err
+}
+
+func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
+	var a Approval
+	var createdRaw, decidedRaw string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, kind, target_user_id, target_email, ticket_id, body, metadata_json, status, decided_by, created_at, decided_at
+		FROM approvals WHERE id=?
+	`, id).Scan(&a.ID, &a.Kind, &a.TargetUserID, &a.TargetEmail, &a.TicketID, &a.Body, &a.MetadataJSON, &a.Status, &a.DecidedBy, &createdRaw, &decidedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Approval{}, ErrNotFound
+	}
+	if err != nil {
+		return Approval{}, err
+	}
+	a.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+	if decidedRaw != "" {
+		t, err := time.Parse(time.RFC3339, decidedRaw)
+		if err == nil {
+			a.DecidedAt = &t
+		}
+	}
+	return a, nil
+}
+
+func (s *Store) DecideApproval(ctx context.Context, id, status string, decidedBy int64) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE approvals SET status=?, decided_by=?, decided_at=? WHERE id=? AND status='pending'
+	`, status, decidedBy, now, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) RecordOutbound(ctx context.Context, userID int64, channel, kind, dayKey string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO outbound_log(id, user_id, channel, kind, day_key, created_at)
+		VALUES(?, ?, ?, ?, ?, ?)
+	`, uuid.NewString(), userID, channel, kind, dayKey, time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *Store) CountOutboundForDay(ctx context.Context, userID int64, kind, dayKey string) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM outbound_log WHERE user_id=? AND kind=? AND day_key=?
+	`, userID, kind, dayKey).Scan(&count)
+	return count, err
+}
+
+func (s *Store) SetSnooze(ctx context.Context, userID int64, until time.Time, reason string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO user_snoozes(user_id, until_utc, reason, updated_at)
+		VALUES(?, ?, ?, ?)
+		ON CONFLICT(user_id) DO UPDATE SET until_utc=excluded.until_utc, reason=excluded.reason, updated_at=excluded.updated_at
+	`, userID, until.UTC().Format(time.RFC3339), reason, now)
+	return err
+}
+
+func (s *Store) SnoozeUntil(ctx context.Context, userID int64) (time.Time, bool, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT until_utc FROM user_snoozes WHERE user_id=?`, userID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return t, true, nil
+}
+
+func (s *Store) RecordTrajectory(ctx context.Context, tr Trajectory) (string, error) {
+	if tr.ID == "" {
+		tr.ID = uuid.NewString()
+	}
+	if tr.CreatedAt.IsZero() {
+		tr.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO trajectories(id, ticket_id, actor_id, event_type, before_text, after_text, decision, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+	`, tr.ID, tr.TicketID, tr.ActorID, tr.EventType, tr.BeforeText, tr.AfterText, tr.Decision, tr.CreatedAt.UTC().Format(time.RFC3339))
+	return tr.ID, err
+}
+
+func (s *Store) Metrics(ctx context.Context) (Metrics, error) {
+	var m Metrics
+	var err error
+	if m.Paused, err = s.IsPaused(ctx); err != nil {
+		return m, err
+	}
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&m.EventsTotal)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tickets WHERE status IN ('open','awaiting_reply')`).Scan(&m.OpenTickets)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tickets WHERE status='conflict_halted'`).Scan(&m.ConflictTickets)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tickets WHERE status='resolved'`).Scan(&m.ResolvedTickets)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approvals WHERE status='pending'`).Scan(&m.PendingApprovals)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM trajectories`).Scan(&m.Trajectories)
+	return m, nil
+}

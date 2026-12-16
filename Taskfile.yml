@@ -1,0 +1,77 @@
+version: '3'
+
+vars:
+  GCP_PROJECT: '{{.GCP_PROJECT | default "my-gcp-project"}}'
+  GCP_ZONE: '{{.GCP_ZONE | default "us-west1-a"}}'
+  GCP_VM: '{{.GCP_VM | default "ghostdesk-vm"}}'
+
+tasks:
+  fmt:
+    desc: Format all Go files
+    cmds:
+      - gofmt -s -w .
+
+  lint:
+    desc: Run gofmt check and go vet
+    cmds:
+      - test -z "$(gofmt -l .)"
+      - go vet ./...
+
+  test:
+    desc: Run all Go tests with race detector
+    cmds:
+      - go test -race -count=1 ./...
+
+  check:coverage:
+    desc: Enforce minimum Go test coverage
+    cmds:
+      - |
+        set -euo pipefail
+        COV_FILE=$(mktemp)
+        trap 'rm -f "$COV_FILE"' EXIT
+        go test -race -count=1 -coverprofile="$COV_FILE" ./internal/... > /dev/null
+        go tool cover -func="$COV_FILE" | tail -n 1
+
+  build:
+    desc: Build native ghostdesk binary
+    cmds:
+      - mkdir -p bin
+      - CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.BuildVersion=v0.1.0 -X main.GitRevision=$(git rev-parse --short HEAD 2>/dev/null || echo dev)" -o bin/ghostdesk ./cmd/ghostdesk
+
+  build:linux:
+    desc: Cross-compile static Linux amd64 binary
+    cmds:
+      - mkdir -p bin
+      - CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.BuildVersion=v0.1.0 -X main.GitRevision=$(git rev-parse --short HEAD 2>/dev/null || echo dev)" -o bin/ghostdesk-linux-amd64 ./cmd/ghostdesk
+
+  validate:
+    desc: Validate a local whitelist JSON file
+    cmds:
+      - go run ./cmd/ghostdesk validate-config --whitelist "{{.WHITELIST | default "examples/whitelist.example.json"}}"
+
+  deploy:vm:
+    desc: Atomic binary rollout to GCE VM over IAP SSH
+    deps: [build:linux]
+    cmds:
+      - |
+        set -euo pipefail
+        LOCAL_SHA=$(shasum -a 256 bin/ghostdesk-linux-amd64 | awk '{print $1}')
+        echo "Uploading bin/ghostdesk-linux-amd64 to {{.GCP_VM}} (sha256=$LOCAL_SHA)..."
+        gzip -1 -c bin/ghostdesk-linux-amd64 | command gcloud compute ssh --project="{{.GCP_PROJECT}}" --zone="{{.GCP_ZONE}}" --tunnel-through-iap "{{.GCP_VM}}" --command="
+          set -euo pipefail
+          gunzip > /tmp/ghostdesk.upload
+          sudo install -o root -g root -m 0755 /tmp/ghostdesk.upload /usr/local/bin/ghostdesk.new
+          rm -f /tmp/ghostdesk.upload
+          REMOTE_SHA=\$(sha256sum /usr/local/bin/ghostdesk.new | awk '{print \$1}')
+          if [ \"\$REMOTE_SHA\" != \"$LOCAL_SHA\" ]; then
+            echo 'SHA-256 mismatch' >&2
+            sudo rm -f /usr/local/bin/ghostdesk.new
+            exit 1
+          fi
+          if [ -f /usr/local/bin/ghostdesk ]; then
+            sudo cp -a /usr/local/bin/ghostdesk /usr/local/bin/ghostdesk.prev
+          fi
+          sudo mv /usr/local/bin/ghostdesk.new /usr/local/bin/ghostdesk
+          sudo systemctl restart ghostdesk.service
+          sudo systemctl is-active --quiet ghostdesk.service
+        "

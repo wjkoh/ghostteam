@@ -1,0 +1,218 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+)
+
+type Tier string
+
+const (
+	TierPilotAdmin     Tier = "pilot_admin"
+	TierProactivePilot Tier = "proactive_pilot"
+	TierVerifiedIn     Tier = "verified_inbound"
+	TierSponsorOnly    Tier = "sponsor_only"
+	TierNeverDM        Tier = "never_dm_observer_only"
+)
+
+const ModeSilentObserverOnly = "silent_observer_only"
+
+type Whitelist struct {
+	TeamID                string            `json:"team_id"`
+	BotHandle             string            `json:"bot_handle"`
+	EmailAddress          string            `json:"email_address"`
+	GhostbookURL          string            `json:"ghostbook_url"`
+	AllowedEmailDomains   []string          `json:"allowed_email_domains"`
+	MaxProactiveDMPerDay  int               `json:"max_proactive_dm_per_user_per_day"`
+	MaxTelegramChars      int               `json:"max_telegram_chars"`
+	MaxEmailSummaryChars  int               `json:"max_email_summary_chars"`
+	DailyEnrichmentBudget float64           `json:"daily_enrichment_budget_usd"`
+	SilentGroupChats      []SilentGroupChat `json:"silent_group_chats"`
+	Users                 []User            `json:"users"`
+	InitialGaps           []GapSeed         `json:"initial_gaps"`
+	usersByTelegramID     map[int64]User
+	usersByEmail          map[string]User
+	silentChatsByID       map[int64]SilentGroupChat
+	allowedDomainsIndex   map[string]struct{}
+}
+
+type SilentGroupChat struct {
+	ChatID int64  `json:"chat_id"`
+	Name   string `json:"name"`
+	Mode   string `json:"mode"`
+}
+
+type User struct {
+	TelegramID           int64    `json:"telegram_id"`
+	Handle               string   `json:"handle"`
+	DisplayName          string   `json:"display_name"`
+	Honorific            string   `json:"honorific"`
+	Emails               []string `json:"emails"`
+	Tier                 Tier     `json:"tier"`
+	Timezone             string   `json:"timezone"`
+	RequireAdminApproval bool     `json:"require_admin_approval"`
+	Notes                string   `json:"notes,omitempty"`
+}
+
+type GapSeed struct {
+	ID       string  `json:"id"`
+	Title    string  `json:"title"`
+	Chapter  string  `json:"chapter"`
+	Owners   []int64 `json:"owners"`
+	Question string  `json:"question"`
+}
+
+func LoadWhitelist(path string) (*Whitelist, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read whitelist %q: %w", path, err)
+	}
+	var w Whitelist
+	if err := json.Unmarshal(data, &w); err != nil {
+		return nil, fmt.Errorf("parse whitelist %q: %w", path, err)
+	}
+	if err := w.Validate(); err != nil {
+		return nil, err
+	}
+	return &w, nil
+}
+
+func (w *Whitelist) Validate() error {
+	if strings.TrimSpace(w.TeamID) == "" {
+		return errors.New("whitelist: team_id is required")
+	}
+	if strings.TrimSpace(w.BotHandle) == "" {
+		return errors.New("whitelist: bot_handle is required")
+	}
+	if strings.TrimSpace(w.EmailAddress) == "" {
+		return errors.New("whitelist: email_address is required")
+	}
+	if strings.TrimSpace(w.GhostbookURL) == "" {
+		return errors.New("whitelist: ghostbook_url is required")
+	}
+	if w.MaxProactiveDMPerDay <= 0 {
+		w.MaxProactiveDMPerDay = 1
+	}
+	if w.MaxTelegramChars <= 0 {
+		w.MaxTelegramChars = 200
+	}
+	if w.MaxEmailSummaryChars <= 0 {
+		w.MaxEmailSummaryChars = 300
+	}
+	if w.DailyEnrichmentBudget <= 0 {
+		w.DailyEnrichmentBudget = 15.0
+	}
+
+	w.allowedDomainsIndex = make(map[string]struct{}, len(w.AllowedEmailDomains))
+	for _, d := range w.AllowedEmailDomains {
+		norm := strings.ToLower(strings.TrimSpace(d))
+		if norm == "" {
+			continue
+		}
+		w.allowedDomainsIndex[norm] = struct{}{}
+	}
+	if len(w.allowedDomainsIndex) == 0 {
+		return errors.New("whitelist: at least one allowed_email_domains entry is required")
+	}
+
+	w.silentChatsByID = make(map[int64]SilentGroupChat, len(w.SilentGroupChats))
+	for _, g := range w.SilentGroupChats {
+		if g.ChatID >= 0 {
+			return fmt.Errorf("whitelist: silent group chat %q must have negative chat_id, got %d", g.Name, g.ChatID)
+		}
+		if g.Mode != ModeSilentObserverOnly {
+			return fmt.Errorf("whitelist: silent group chat %d must have mode %q, got %q", g.ChatID, ModeSilentObserverOnly, g.Mode)
+		}
+		if _, dup := w.silentChatsByID[g.ChatID]; dup {
+			return fmt.Errorf("whitelist: duplicate silent group chat_id %d", g.ChatID)
+		}
+		w.silentChatsByID[g.ChatID] = g
+	}
+
+	w.usersByTelegramID = make(map[int64]User, len(w.Users))
+	w.usersByEmail = make(map[string]User)
+	adminCount := 0
+	for _, u := range w.Users {
+		if u.TelegramID <= 0 {
+			return fmt.Errorf("whitelist: user %q must have positive telegram_id", u.DisplayName)
+		}
+		if _, dup := w.usersByTelegramID[u.TelegramID]; dup {
+			return fmt.Errorf("whitelist: duplicate telegram_id %d", u.TelegramID)
+		}
+		switch u.Tier {
+		case TierPilotAdmin:
+			adminCount++
+		case TierProactivePilot, TierVerifiedIn, TierSponsorOnly, TierNeverDM:
+		default:
+			return fmt.Errorf("whitelist: user %d has invalid tier %q", u.TelegramID, u.Tier)
+		}
+		tz := u.Timezone
+		if tz == "" {
+			tz = "UTC"
+		}
+		if _, err := time.LoadLocation(tz); err != nil {
+			return fmt.Errorf("whitelist: user %d invalid timezone %q: %w", u.TelegramID, tz, err)
+		}
+		u.Timezone = tz
+		w.usersByTelegramID[u.TelegramID] = u
+		for _, em := range u.Emails {
+			norm := strings.ToLower(strings.TrimSpace(em))
+			if norm != "" {
+				w.usersByEmail[norm] = u
+			}
+		}
+	}
+	if adminCount == 0 {
+		return errors.New("whitelist: at least one pilot_admin user is required")
+	}
+
+	seenGaps := make(map[string]struct{}, len(w.InitialGaps))
+	for _, gap := range w.InitialGaps {
+		if strings.TrimSpace(gap.ID) == "" {
+			return errors.New("whitelist: initial_gaps entry missing id")
+		}
+		if _, dup := seenGaps[gap.ID]; dup {
+			return fmt.Errorf("whitelist: duplicate initial_gap id %q", gap.ID)
+		}
+		seenGaps[gap.ID] = struct{}{}
+	}
+	return nil
+}
+
+func (w *Whitelist) LookupUser(telegramID int64) (User, bool) {
+	u, ok := w.usersByTelegramID[telegramID]
+	return u, ok
+}
+
+func (w *Whitelist) LookupEmail(email string) (User, bool) {
+	u, ok := w.usersByEmail[strings.ToLower(strings.TrimSpace(email))]
+	return u, ok
+}
+
+func (w *Whitelist) IsSilentGroup(chatID int64) bool {
+	_, ok := w.silentChatsByID[chatID]
+	return ok
+}
+
+func (w *Whitelist) IsAllowedEmailDomain(email string) bool {
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(email)), "@")
+	if len(parts) != 2 || parts[1] == "" {
+		return false
+	}
+	_, ok := w.allowedDomainsIndex[parts[1]]
+	return ok
+}
+
+func (w *Whitelist) AdminUsers() []User {
+	var admins []User
+	for _, u := range w.Users {
+		if u.Tier == TierPilotAdmin {
+			admins = append(admins, u)
+		}
+	}
+	return admins
+}

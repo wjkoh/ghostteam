@@ -1,0 +1,27 @@
+[Unit]
+Description=GhostDesk Internal AI Agent Workforce Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ghostdesk
+Group=ghostdesk
+EnvironmentFile=/etc/ghostdesk/env
+ExecStart=/usr/local/bin/ghostdesk serve \
+  --whitelist /etc/ghostdesk/whitelist.json \
+  --db /var/lib/ghostdesk/ghostdesk.db \
+  --listen 127.0.0.1:8090
+Restart=on-failure
+RestartSec=5
+MemoryMax=512M
+Environment=GOMEMLIMIT=384MiB
+CPUQuota=50%
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ghostdesk
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

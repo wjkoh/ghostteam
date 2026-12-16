@@ -1,0 +1,181 @@
+package policy
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wjkoh/ghostdesk/internal/config"
+	"github.com/wjkoh/ghostdesk/internal/store"
+)
+
+func setupPolicyTest(t *testing.T) (*Engine, *store.Store) {
+	t.Helper()
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "policy.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return New(wl, st), st
+}
+
+func TestTelegramSilentGroupAndNeverDMBlocked(t *testing.T) {
+	eng, _ := setupPolicyTest(t)
+	ctx := context.Background()
+
+	_, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: -1001000001,
+		Kind:   KindDirectReply,
+		Text:   "hello group",
+	})
+	if !errors.Is(err, ErrSilentGroupWriteBlocked) {
+		t.Fatalf("expected ErrSilentGroupWriteBlocked, got %v", err)
+	}
+
+	_, err = eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: 10004,
+		Kind:   KindDirectReply,
+		Text:   "hello exec",
+	})
+	if !errors.Is(err, ErrUserNeverDM) {
+		t.Fatalf("expected ErrUserNeverDM, got %v", err)
+	}
+}
+
+func TestProactiveApprovalRateLimitAndSnooze(t *testing.T) {
+	eng, st := setupPolicyTest(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 16, 20, 0, 0, 0, time.UTC)
+
+	// Verified inbound user cannot receive proactive questions.
+	_, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: 10003,
+		Kind:   KindProactiveQuestion,
+		Text:   "Quick question?",
+		Now:    now,
+	})
+	if !errors.Is(err, ErrProactiveNotPermitted) {
+		t.Fatalf("expected ErrProactiveNotPermitted, got %v", err)
+	}
+
+	// Executive user with require_admin_approval queues approval first.
+	dec, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: 10002,
+		Kind:   KindProactiveQuestion,
+		Text:   "Quick question?",
+		Now:    now,
+	})
+	if err != nil || dec.Allow || !dec.RequireApproval {
+		t.Fatalf("expected RequireApproval=true, got dec=%+v err=%v", dec, err)
+	}
+
+	// Once admin pre-approves, dispatch is allowed.
+	dec, err = eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:          10002,
+		Kind:            KindProactiveQuestion,
+		Text:            "Quick question?",
+		AdminPreApprove: true,
+		Now:             now,
+	})
+	if err != nil || !dec.Allow {
+		t.Fatalf("expected Allow=true, got dec=%+v err=%v", dec, err)
+	}
+
+	// After 1 outbound proactive DM today, second is rate-limited.
+	if err := st.RecordOutbound(ctx, 10002, "telegram", string(KindProactiveQuestion), dec.DayKey); err != nil {
+		t.Fatalf("RecordOutbound: %v", err)
+	}
+	_, err = eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:          10002,
+		Kind:            KindProactiveQuestion,
+		Text:            "Second question?",
+		AdminPreApprove: true,
+		Now:             now,
+	})
+	if !errors.Is(err, ErrDailyRateLimitExceeded) {
+		t.Fatalf("expected ErrDailyRateLimitExceeded, got %v", err)
+	}
+
+	// Snooze blocks next day's proactive DM.
+	if err := st.SetSnooze(ctx, 10002, now.Add(72*time.Hour), "holiday"); err != nil {
+		t.Fatalf("SetSnooze: %v", err)
+	}
+	_, err = eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:          10002,
+		Kind:            KindProactiveQuestion,
+		Text:            "Tomorrow question?",
+		AdminPreApprove: true,
+		Now:             now.Add(24 * time.Hour),
+	})
+	if !errors.Is(err, ErrUserSnoozed) {
+		t.Fatalf("expected ErrUserSnoozed, got %v", err)
+	}
+}
+
+func TestPauseKillSwitchAndCharCaps(t *testing.T) {
+	eng, st := setupPolicyTest(t)
+	ctx := context.Background()
+
+	// Exceeding 200 chars fails closed.
+	_, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: 10001,
+		Kind:   KindDirectReply,
+		Text:   strings.Repeat("a", 201),
+	})
+	if !errors.Is(err, ErrMessageTooLong) {
+		t.Fatalf("expected ErrMessageTooLong, got %v", err)
+	}
+
+	// Global pause blocks normal replies but allows pilot_admin control ack.
+	if err := st.SetPaused(ctx, true, "admin_stop"); err != nil {
+		t.Fatalf("SetPaused: %v", err)
+	}
+	_, err = eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: 10002,
+		Kind:   KindDirectReply,
+		Text:   "reply",
+	})
+	if !errors.Is(err, ErrSystemPaused) {
+		t.Fatalf("expected ErrSystemPaused, got %v", err)
+	}
+	dec, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: 10001,
+		Kind:   KindAdminControl,
+		Text:   "Paused.",
+	})
+	if err != nil || !dec.Allow {
+		t.Fatalf("expected admin control ack allowed while paused, got dec=%+v err=%v", dec, err)
+	}
+}
+
+func TestEmailExternalDraftOnly(t *testing.T) {
+	eng, _ := setupPolicyTest(t)
+	ctx := context.Background()
+
+	dec, err := eng.CheckEmailSend(ctx, EmailRequest{
+		To:      "partner@external-counsel.org",
+		Subject: "Question",
+		Body:    "Short summary",
+		Summary: true,
+	})
+	if err != nil || dec.Allow || !dec.DraftOnly {
+		t.Fatalf("expected external recipient DraftOnly=true, got dec=%+v err=%v", dec, err)
+	}
+
+	dec, err = eng.CheckEmailSend(ctx, EmailRequest{
+		To:      "alice@example.com",
+		Subject: "Summary",
+		Body:    "Three-line summary.",
+		Summary: true,
+	})
+	if err != nil || !dec.Allow {
+		t.Fatalf("expected allowlisted internal email allowed, got dec=%+v err=%v", dec, err)
+	}
+}

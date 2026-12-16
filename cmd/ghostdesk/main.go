@@ -1,0 +1,234 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/wjkoh/ghostdesk/internal/config"
+	"github.com/wjkoh/ghostdesk/internal/email"
+	"github.com/wjkoh/ghostdesk/internal/ghostbook"
+	"github.com/wjkoh/ghostdesk/internal/orchestrator"
+	"github.com/wjkoh/ghostdesk/internal/policy"
+	"github.com/wjkoh/ghostdesk/internal/store"
+	"github.com/wjkoh/ghostdesk/internal/telegram"
+)
+
+var (
+	BuildVersion = "v0.1.0-dev"
+	GitRevision  = "local"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "version":
+		fmt.Printf("ghostdesk %s (%s)\n", BuildVersion, GitRevision)
+	case "validate-config":
+		if err := runValidate(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case "seed-gaps":
+		if err := runSeedGaps(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case "serve":
+		if err := runServe(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	default:
+		usage()
+		os.Exit(2)
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "Usage: ghostdesk <serve|validate-config|seed-gaps|version> [flags]")
+}
+
+func runValidate(args []string) error {
+	fs := flag.NewFlagSet("validate-config", flag.ContinueOnError)
+	wlPath := fs.String("whitelist", "", "Path to static whitelist JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *wlPath == "" {
+		return errors.New("--whitelist is required")
+	}
+	wl, err := config.LoadWhitelist(*wlPath)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("OK team=%s bot=%s silent_groups=%d users=%d initial_gaps=%d\n",
+		wl.TeamID, wl.BotHandle, len(wl.SilentGroupChats), len(wl.Users), len(wl.InitialGaps))
+	return nil
+}
+
+func runSeedGaps(args []string) error {
+	fs := flag.NewFlagSet("seed-gaps", flag.ContinueOnError)
+	wlPath := fs.String("whitelist", "", "Path to static whitelist JSON")
+	dbPath := fs.String("db", "./ghostdesk.db", "SQLite database path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	wl, err := config.LoadWhitelist(*wlPath)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    policy.New(wl, st),
+	})
+	n, err := orch.SeedInitialGaps(context.Background())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Seeded %d initial gaps into %s\n", n, *dbPath)
+	return nil
+}
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	wlPath := fs.String("whitelist", "", "Path to static whitelist JSON")
+	dbPath := fs.String("db", "./ghostdesk.db", "SQLite database path")
+	listen := fs.String("listen", "127.0.0.1:8090", "HTTP listen address")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *wlPath == "" {
+		return errors.New("--whitelist is required")
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	wl, err := config.LoadWhitelist(*wlPath)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(*dbPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	pol := policy.New(wl, st)
+	tgToken := os.Getenv("TELEGRAM_BOT_TOKEN")
+	resendKey := os.Getenv("RESEND_API_KEY")
+	webhookSecret := os.Getenv("RESEND_WEBHOOK_SECRET")
+	bookToken := os.Getenv("GHOSTBOOK_BEARER_TOKEN")
+
+	tgClient := telegram.NewClient(tgToken, pol, st)
+	mailClient := email.NewResendClient(resendKey, wl.EmailAddress, webhookSecret, pol, st)
+	bookClient := ghostbook.NewClient(wl.GhostbookURL, bookToken)
+
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tgClient,
+		Email:     mailClient,
+		Ghostbook: bookClient,
+		Logger:    logger,
+	})
+	if n, err := orch.SeedInitialGaps(context.Background()); err == nil {
+		logger.Info("seeded initial gaps", "count", n, "team_id", wl.TeamID)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if _, err := st.IsPaused(r.Context()); err != nil {
+			http.Error(w, "db not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ready"))
+	})
+	mux.HandleFunc("/internal/metrics", func(w http.ResponseWriter, r *http.Request) {
+		m, err := st.Metrics(r.Context())
+		if err != nil {
+			http.Error(w, "metrics error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(m)
+	})
+	mux.Handle("/webhooks/resend", mailClient.WebhookHandler(orch.HandleInboundEmail))
+
+	srv := &http.Server{
+		Addr:              *listen,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if tgToken != "" {
+		go pollTelegram(ctx, tgClient, orch, logger)
+	} else {
+		logger.Info("TELEGRAM_BOT_TOKEN unset; running HTTP/webhook mode only")
+	}
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	logger.Info("ghostdesk listening", "addr", *listen, "team_id", wl.TeamID, "version", BuildVersion)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+func pollTelegram(ctx context.Context, cli *telegram.Client, orch *orchestrator.Orchestrator, log *slog.Logger) {
+	var offset int64
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		updates, err := cli.GetUpdates(ctx, offset, 25)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Warn("telegram getUpdates error", "err", err)
+			time.Sleep(3 * time.Second)
+			continue
+		}
+		for _, upd := range updates {
+			if upd.UpdateID >= offset {
+				offset = upd.UpdateID + 1
+			}
+			if err := orch.HandleTelegramUpdate(ctx, upd); err != nil {
+				log.Warn("handle telegram update error", "update_id", upd.UpdateID, "err", err)
+			}
+		}
+	}
+}
