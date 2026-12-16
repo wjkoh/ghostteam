@@ -35,6 +35,7 @@ type TelegramRequest struct {
 	ChatID          int64
 	Kind            OutboundKind
 	Text            string
+	ParseMode       string
 	AdminPreApprove bool
 	Now             time.Time
 }
@@ -121,8 +122,14 @@ func (e *Engine) CheckTelegramSend(ctx context.Context, req TelegramRequest) (De
 		return Decision{Reason: "paused"}, ErrSystemPaused
 	}
 
-	if req.Kind != KindAdminControl && utf8.RuneCountInString(req.Text) > e.wl.MaxTelegramChars {
-		return Decision{Reason: "telegram_char_limit"}, ErrMessageTooLong
+	if req.Kind != KindAdminControl {
+		limit := e.wl.MaxTelegramChars
+		if req.Kind == KindDirectReply && e.wl.MaxDirectReplyChars > 0 {
+			limit = e.wl.MaxDirectReplyChars
+		}
+		if utf8.RuneCountInString(req.Text) > limit {
+			return Decision{Reason: "telegram_char_limit"}, ErrMessageTooLong
+		}
 	}
 
 	now := req.Now

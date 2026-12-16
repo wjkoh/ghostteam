@@ -29,6 +29,7 @@ type Whitelist struct {
 	AllowedEmailDomains   []string          `json:"allowed_email_domains"`
 	MaxProactiveDMPerDay  int               `json:"max_proactive_dm_per_user_per_day"`
 	MaxTelegramChars      int               `json:"max_telegram_chars"`
+	MaxDirectReplyChars   int               `json:"max_direct_reply_chars,omitempty"`
 	MaxEmailSummaryChars  int               `json:"max_email_summary_chars"`
 	DailyEnrichmentBudget float64           `json:"daily_enrichment_budget_usd"`
 	SilentGroupChats      []SilentGroupChat `json:"silent_group_chats"`
@@ -99,6 +100,9 @@ func (w *Whitelist) Validate() error {
 	}
 	if w.MaxTelegramChars <= 0 {
 		w.MaxTelegramChars = 200
+	}
+	if w.MaxDirectReplyChars <= 0 {
+		w.MaxDirectReplyChars = 1200
 	}
 	if w.MaxEmailSummaryChars <= 0 {
 		w.MaxEmailSummaryChars = 300

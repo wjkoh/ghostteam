@@ -122,6 +122,10 @@ func (c *Client) SendMessage(ctx context.Context, req policy.TelegramRequest, ma
 		"chat_id": req.ChatID,
 		"text":    req.Text,
 	}
+	if req.ParseMode != "" {
+		payload["parse_mode"] = req.ParseMode
+		payload["disable_web_page_preview"] = true
+	}
 	if markup != nil {
 		payload["reply_markup"] = markup
 	}
@@ -143,9 +147,26 @@ func (c *Client) SendMessage(ctx context.Context, req policy.TelegramRequest, ma
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		// If Telegram rejects HTML formatting, retry once as plain text so replies never drop.
+		if resp.StatusCode == http.StatusBadRequest && req.ParseMode != "" {
+			delete(payload, "parse_mode")
+			if plainBody, mErr := json.Marshal(payload); mErr == nil {
+				if retryReq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(plainBody)); rErr == nil {
+					retryReq.Header.Set("Content-Type", "application/json")
+					if retryResp, dErr := c.http.Do(retryReq); dErr == nil {
+						defer func() { _ = retryResp.Body.Close() }()
+						if retryResp.StatusCode >= 200 && retryResp.StatusCode < 300 {
+							body = plainBody
+							goto recordSent
+						}
+					}
+				}
+			}
+		}
 		return dec, fmt.Errorf("telegram sendMessage status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 
+recordSent:
 	if req.Kind == policy.KindProactiveQuestion && dec.DayKey != "" {
 		_ = c.store.RecordOutbound(ctx, req.ChatID, "telegram", string(req.Kind), dec.DayKey)
 	}

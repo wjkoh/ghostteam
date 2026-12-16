@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"math/big"
 	"strings"
@@ -325,9 +326,10 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 			return err
 		}
 		_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
-			ChatID: user.TelegramID,
-			Kind:   policy.KindDirectReply,
-			Text:   truncateRunes(summary, o.wl.MaxTelegramChars),
+			ChatID:    user.TelegramID,
+			Kind:      policy.KindDirectReply,
+			Text:      truncateRunes(summary, o.directReplyLimit()),
+			ParseMode: "HTML",
 		}, nil)
 		return err
 	}
@@ -374,11 +376,19 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 	})
 	reply := o.buildGroundedDMReply(ctx, user, text)
 	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
-		ChatID: user.TelegramID,
-		Kind:   policy.KindDirectReply,
-		Text:   truncateRunes(reply, o.wl.MaxTelegramChars),
+		ChatID:    user.TelegramID,
+		Kind:      policy.KindDirectReply,
+		Text:      truncateRunes(reply, o.directReplyLimit()),
+		ParseMode: "HTML",
 	}, nil)
 	return err
+}
+
+func (o *Orchestrator) directReplyLimit() int {
+	if o.wl.MaxDirectReplyChars > 0 {
+		return o.wl.MaxDirectReplyChars
+	}
+	return o.wl.MaxTelegramChars
 }
 
 func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.User, text string) string {
@@ -415,7 +425,7 @@ func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.Use
 		MeetingsSummary:  mb.String(),
 		GhostbookContext: gb.String(),
 		GhostbookURL:     o.wl.GhostbookURL,
-	}, o.wl.MaxTelegramChars)
+	}, o.directReplyLimit())
 	if err != nil || strings.TrimSpace(reply) == "" {
 		o.log.Warn("grounded DM synthesis fallback", "err", err)
 		return fmt.Sprintf("Recorded. Full context log: %s", o.wl.GhostbookURL)
@@ -1097,7 +1107,16 @@ func (o *Orchestrator) boardSummaryText(ctx context.Context) (string, error) {
 			openCnt++
 		}
 	}
-	return fmt.Sprintf("Board: %d open, %d resolved, %d halted. Full view: %s", openCnt, resolvedCnt, conflictCnt, o.wl.GhostbookURL), nil
+	var b strings.Builder
+	fmt.Fprintf(&b, "<b>Gap Board</b> · %d open · %d resolved · %d halted\n\n", openCnt, resolvedCnt, conflictCnt)
+	for _, t := range tickets {
+		fmt.Fprintf(&b, "• <code>%s</code> [%s] %s\n", html.EscapeString(t.ID), html.EscapeString(t.Status), html.EscapeString(t.Title))
+	}
+	if o.wl.GhostbookURL != "" {
+		boardURL := strings.TrimRight(o.wl.GhostbookURL, "/") + "/board"
+		fmt.Fprintf(&b, "\n<a href=\"%s\">Open Master Book /board</a>", html.EscapeString(boardURL))
+	}
+	return strings.TrimSpace(b.String()), nil
 }
 
 func generateSixDigitOTP() (string, error) {

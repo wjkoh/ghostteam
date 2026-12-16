@@ -123,14 +123,24 @@ func TestPauseKillSwitchAndCharCaps(t *testing.T) {
 	eng, st := setupPolicyTest(t)
 	ctx := context.Background()
 
-	// Exceeding 200 chars fails closed.
+	// Exceeding 200 chars on proactive outreach fails closed.
 	_, err := eng.CheckTelegramSend(ctx, TelegramRequest{
 		ChatID: 10001,
-		Kind:   KindDirectReply,
+		Kind:   KindProactiveQuestion,
 		Text:   strings.Repeat("a", 201),
 	})
 	if !errors.Is(err, ErrMessageTooLong) {
-		t.Fatalf("expected ErrMessageTooLong, got %v", err)
+		t.Fatalf("expected ErrMessageTooLong for proactive >200, got %v", err)
+	}
+
+	// Exceeding 1200 chars on direct reply fails closed.
+	_, err = eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: 10001,
+		Kind:   KindDirectReply,
+		Text:   strings.Repeat("a", 1201),
+	})
+	if !errors.Is(err, ErrMessageTooLong) {
+		t.Fatalf("expected ErrMessageTooLong for direct reply >1200, got %v", err)
 	}
 
 	// Global pause blocks normal replies but allows pilot_admin control ack.

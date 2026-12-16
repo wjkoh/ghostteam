@@ -472,21 +472,23 @@ func (s *Synthesizer) SummarizeEmail(ctx context.Context, msg email.InboundEmail
 	return truncateRunes(strings.TrimSpace(out), maxChars), nil
 }
 
-// ReplyDM answers a teammate's Telegram DM directly in their language, grounded strictly in live
-// Ghostbook search results, open /board gap tickets, and scheduled meetings, bounded by maxChars runes.
+// ReplyDM answers a teammate's Telegram DM directly in their language using clean Telegram HTML formatting,
+// grounded strictly in live Ghostbook search results, open /board gap tickets, and scheduled meetings.
 func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyRequest, maxChars int) (string, error) {
 	if s.client == nil {
 		return "", ErrNotConfigured
 	}
 	if maxChars <= 0 {
-		maxChars = 200
+		maxChars = 1200
 	}
 	sysPrompt := fmt.Sprintf(
 		"You are an internal AI agent team replying to a teammate in Telegram DM. "+
-			"Reply in the exact same language as the user message (Korean or English) with concise, active prose. "+
-			"Answer questions directly using ONLY the provided open gap tickets, scheduled meetings, and Master Book excerpts. "+
-			"Never fabricate facts or numbers. If the user shared an update, acknowledge the specific fact recorded. "+
-			"Keep the entire reply strictly under %d characters with zero markdown syntax.",
+			"Reply in the exact same language as the user message (Korean or English) with crisp, scannable formatting. "+
+			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
+			"Use a short bold header line, then clean newline bullet lines starting with '• ', and end with a clickable Master Book link when relevant. "+
+			"Escape literal ampersands as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags. "+
+			"Answer using ONLY the provided open gap tickets, scheduled meetings, and Master Book context. Never fabricate facts. "+
+			"Keep the entire reply strictly under %d characters.",
 		maxChars,
 	)
 	var b strings.Builder
