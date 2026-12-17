@@ -21,7 +21,7 @@ import (
 
 const (
 	defaultLocation      = "global"
-	defaultDecisionModel = "gemini-4-hydrogen"
+	defaultDecisionModel = "gemini-decision-2"
 	defaultNeonModel     = "gemini-4-neon"
 	defaultMetadataURL   = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
 	maxResponseBytes     = 2 << 20
@@ -345,6 +345,106 @@ func (c *Client) GenerateWithThinking(
 	return text, nil
 }
 
+// DecisionAnswer holds a calibrated answer returned by the native Gemini Decisions API (/decisions, 0 output tokens).
+type DecisionAnswer struct {
+	Type       string  `json:"type"`
+	Noul       float64 `json:"noul"`
+	Choice     string  `json:"choice"`
+	Confidence float64 `json:"confidence"`
+}
+
+// Decide calls the native Gemini Decisions API (POST .../decisions) with zero output tokens and calibrated probabilities.
+func (c *Client) Decide(ctx context.Context, model, input string, questions map[string]any) (map[string]DecisionAnswer, error) {
+	cfg := c.cfg.Normalized()
+	if !cfg.Enabled() {
+		return nil, ErrNotConfigured
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		model = cfg.DecisionModel
+	}
+	payload, err := json.Marshal(map[string]any{
+		"model":     model,
+		"input":     input,
+		"questions": questions,
+	})
+	if err != nil {
+		return nil, err
+	}
+	endpoint, authHeader, apiKeyHeader, err := c.resolveDecisionsEndpoint(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	if apiKeyHeader != "" {
+		req.Header.Set("x-goog-api-key", apiKeyHeader)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUpstream, err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: decisions status %d: %s", ErrUpstream, resp.StatusCode, strings.TrimSpace(string(rawResp)))
+	}
+	var parsed struct {
+		Answers   map[string]DecisionAnswer `json:"answers"`
+		Decisions map[string]DecisionAnswer `json:"decisions"`
+	}
+	if err := json.Unmarshal(rawResp, &parsed); err != nil {
+		return nil, fmt.Errorf("vertex decisions parse: %w", err)
+	}
+	if len(parsed.Answers) > 0 {
+		return parsed.Answers, nil
+	}
+	if len(parsed.Decisions) > 0 {
+		return parsed.Decisions, nil
+	}
+	return nil, fmt.Errorf("%w: empty decisions response", ErrUpstream)
+}
+
+func (c *Client) resolveDecisionsEndpoint(ctx context.Context, cfg Config) (endpoint, authHeader, apiKeyHeader string, err error) {
+	if cfg.VertexProject != "" {
+		if c.tokens == nil {
+			return "", "", "", errors.New("vertex: token source not configured")
+		}
+		tok, err := c.tokens.Token(ctx)
+		if err != nil {
+			return "", "", "", fmt.Errorf("vertex auth: %w", err)
+		}
+		origin := cfg.BaseURL
+		if origin == "" {
+			if cfg.VertexLocation == "global" {
+				origin = "https://aiplatform.googleapis.com"
+			} else {
+				origin = fmt.Sprintf("https://%s-aiplatform.googleapis.com", cfg.VertexLocation)
+			}
+		}
+		endpoint = fmt.Sprintf("%s/v1/projects/%s/locations/%s/decisions", origin, cfg.VertexProject, cfg.VertexLocation)
+		return endpoint, "Bearer " + tok, "", nil
+	}
+	origin := cfg.BaseURL
+	if origin == "" {
+		origin = "https://generativelanguage.googleapis.com"
+	}
+	endpoint = fmt.Sprintf("%s/v1beta/decisions", origin)
+	return endpoint, "", cfg.APIKey, nil
+}
+
 func (c *Client) resolveEndpoint(ctx context.Context, cfg Config, model string) (endpoint, authHeader, apiKeyHeader string, err error) {
 	// Prefer keyless GCP Vertex AI workload identity whenever VertexProject is configured.
 	if cfg.VertexProject != "" {
@@ -388,7 +488,8 @@ func NewDecisionGate(client *Client) *DecisionGate {
 	return &DecisionGate{client: client}
 }
 
-// CheckContradiction evaluates deterministic guardrails first, then calls Gemini Decision 2.
+// CheckContradiction evaluates deterministic guardrails first, then calls native Gemini Decisions API
+// (gemini-decision-2, 0 output tokens, calibrated probabilities) or falls back to generateContent for non-decision models.
 // Deterministic conflict detections are monotonic and cannot be cleared by model output.
 func (g *DecisionGate) CheckContradiction(ctx context.Context, chapter, text string) (orchestrator.ContradictionCheck, error) {
 	if check, err := g.heuristic.CheckContradiction(ctx, chapter, text); err != nil {
@@ -403,10 +504,39 @@ func (g *DecisionGate) CheckContradiction(ctx context.Context, chapter, text str
 		return orchestrator.ContradictionCheck{}, ErrNotConfigured
 	}
 
+	userPrompt := fmt.Sprintf("Target chapter: %s\nMessage:\n%s", strings.TrimSpace(chapter), strings.TrimSpace(text))
+	if strings.Contains(strings.ToLower(g.client.cfg.DecisionModel), "decision") {
+		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, userPrompt, map[string]any{
+			"custody_conflict": map[string]any{
+				"type":         "noul",
+				"instructions": "Does this text contradict a zero-custody direct-wire architecture by requiring platform custody of client funds or mandatory private bank product registration that blocks external direct wires?",
+			},
+			"advisory_conflict": map[string]any{
+				"type":         "noul",
+				"instructions": "Does this text contradict non-advisory regulatory boundaries by proposing bespoke investment recommendations, licensed financial advice, or retail fund solicitation?",
+			},
+		})
+		if err != nil {
+			return orchestrator.ContradictionCheck{}, err
+		}
+		if a, ok := answers["custody_conflict"]; ok && a.Noul >= 0.70 {
+			return orchestrator.ContradictionCheck{
+				Conflict: true,
+				Reason:   fmt.Sprintf("zero-custody invariant conflict detected by %s (p=%.2f)", g.client.cfg.DecisionModel, a.Noul),
+			}, nil
+		}
+		if a, ok := answers["advisory_conflict"]; ok && a.Noul >= 0.70 {
+			return orchestrator.ContradictionCheck{
+				Conflict: true,
+				Reason:   fmt.Sprintf("non-advisory boundary conflict detected by %s (p=%.2f)", g.client.cfg.DecisionModel, a.Noul),
+			}, nil
+		}
+		return orchestrator.ContradictionCheck{Conflict: false}, nil
+	}
+
 	sysPrompt := "You are a strict compliance and specification invariant gate. " +
 		"Determine whether the input message contradicts zero-custody architecture, non-advisory regulatory boundaries, " +
 		"or direct settlement rail assumptions. Respond ONLY with JSON: {\"conflict\": boolean, \"reason\": string}."
-	userPrompt := fmt.Sprintf("Target chapter: %s\nMessage:\n%s", strings.TrimSpace(chapter), strings.TrimSpace(text))
 
 	raw, err := g.client.Generate(ctx, g.client.cfg.DecisionModel, sysPrompt, userPrompt, "", nil, true)
 	if err != nil {

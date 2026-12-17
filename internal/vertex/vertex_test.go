@@ -74,16 +74,13 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 		}
 
 		switch {
-		case strings.Contains(r.URL.Path, "/models/gemini-4-hydrogen:generateContent"):
-			// Confirm decision model does not inject thinkingConfig.
-			if gc, ok := body["generationConfig"].(map[string]any); ok {
-				if _, hasThinking := gc["thinkingConfig"]; hasThinking {
-					http.Error(w, "unexpected thinkingConfig on decision model", http.StatusBadRequest)
-					return
-				}
+		case strings.HasSuffix(r.URL.Path, "/decisions"):
+			if body["model"] != "gemini-decision-2" {
+				http.Error(w, "unexpected decision model", http.StatusBadRequest)
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"conflict\":true,\"reason\":\"contradicts non-advisory boundary\"}"}]}}]}`))
+			_, _ = w.Write([]byte(`{"answers":{"custody_conflict":{"type":"noul","noul":0.04,"confidence":0.96},"advisory_conflict":{"type":"noul","noul":0.93,"confidence":0.93}},"usage":{"total_output_tokens":0}}`))
 		case strings.Contains(r.URL.Path, "/models/gemini-4-neon:generateContent"):
 			// Check whether inlineData is present (voice note), HIGH thinking (compiler), or text-only (email summary).
 			rawBytes, _ := json.Marshal(body)
