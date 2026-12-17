@@ -52,6 +52,12 @@ func TestNormalizeRepoSlug(t *testing.T) {
 		{name: "query string on bare slug fails closed", raw: "acme/ghostteam?token=secret", want: ""},
 		{name: "path traversal owner fails closed", raw: "../ghostteam", want: ""},
 		{name: "path traversal repo fails closed", raw: "acme/..", want: ""},
+		{name: "malformed token credential prefix fails closed", raw: "x-access-token:tok_example_secret/acme/ghostteam", want: ""},
+		{name: "malformed user pass prefix fails closed", raw: "user:pass123/repo", want: ""},
+		{name: "host port without scheme fails closed", raw: "github.com:443/acme/ghostteam", want: ""},
+		{name: "scheme-less host path fails closed", raw: "github.com/acme/ghostteam", want: ""},
+		{name: "bare slug with extra segment fails closed", raw: "acme/ghostteam/extra", want: ""},
+		{name: "non-allowlisted ftp scheme fails closed", raw: "ftp://github.com/acme/ghostteam", want: ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

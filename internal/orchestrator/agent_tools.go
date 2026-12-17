@@ -524,23 +524,43 @@ func normalizeRepoSlug(raw string) string {
 		return ""
 	}
 	var pathPart string
+	exactTwo := false
 	if strings.Contains(s, "://") {
 		u, err := url.Parse(s)
 		if err != nil || u.Host == "" {
 			return ""
 		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "ssh", "git":
+		default:
+			return ""
+		}
 		pathPart = u.Path
 	} else if idx := strings.Index(s, ":"); idx > 0 && !strings.Contains(s[:idx], "/") {
+		prefix := s[:idx]
+		at := strings.Index(prefix, "@")
+		if at <= 0 {
+			return ""
+		}
+		host := prefix[at+1:]
+		if !strings.Contains(host, ".") || strings.Contains(host, "@") {
+			return ""
+		}
 		pathPart = s[idx+1:]
+		if strings.ContainsAny(pathPart, "@?#") {
+			return ""
+		}
+		exactTwo = true
 	} else {
 		if strings.ContainsAny(s, "@?#") {
 			return ""
 		}
 		pathPart = s
+		exactTwo = true
 	}
 	pathPart = strings.Trim(pathPart, "/")
 	parts := strings.Split(pathPart, "/")
-	if len(parts) < 2 {
+	if len(parts) < 2 || (exactTwo && len(parts) != 2) {
 		return ""
 	}
 	owner := parts[0]
