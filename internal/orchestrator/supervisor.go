@@ -13,6 +13,7 @@ import (
 	"github.com/wjkoh/ghostdesk/internal/config"
 	"github.com/wjkoh/ghostdesk/internal/ghostbook"
 	"github.com/wjkoh/ghostdesk/internal/policy"
+	"github.com/wjkoh/ghostdesk/internal/scout"
 	"github.com/wjkoh/ghostdesk/internal/store"
 )
 
@@ -664,10 +665,14 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 	notes := goal.Notes
 	var scoutText strings.Builder
 
-	// 1. Scout sub-agent: research Ghostbook and public registries under the daily USD cap.
+	// 1. Scout sub-agent: research Ghostbook and Bright Data open-web SERP under the daily USD cap.
 	if o.scout != nil {
 		query := strings.TrimSpace(goal.Title + " " + goal.Description)
-		dossier, err := o.scout.PrecheckAndEnrich(ctx, query, nil)
+		var providers []string
+		if o.scout.BrightDataEnabled() {
+			providers = []string{scout.ProviderBrightData}
+		}
+		dossier, err := o.scout.PrecheckAndEnrich(ctx, query, providers)
 		if err == nil {
 			for _, f := range dossier.Findings {
 				fmt.Fprintf(&scoutText, "[%s] %s: %s\n", f.Provider, f.SourceURL, truncateRunes(f.Summary, 400))

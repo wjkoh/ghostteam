@@ -102,17 +102,23 @@ func (c Config) normalized() Config {
 
 // Scout performs Ghostbook pre-checks and budget-capped public registry enrichment.
 type Scout struct {
-	book      ghostbook.BookClient
-	store     *store.Store
-	budgetUSD float64
-	fetchers  map[string]Fetcher
-	now       func() time.Time
+	book              ghostbook.BookClient
+	store             *store.Store
+	budgetUSD         float64
+	brightDataEnabled bool
+	fetchers          map[string]Fetcher
+	now               func() time.Time
 }
 
 // New constructs a Scout with default HTTP fetchers for SEC, MAS, ACRA, OFAC, and Bright Data.
 func New(book ghostbook.BookClient, st *store.Store, cfg Config) *Scout {
 	cfg = cfg.normalized()
-	hc := &http.Client{Timeout: 15 * time.Second}
+	hc := &http.Client{Timeout: 25 * time.Second}
+	bdKey := strings.TrimSpace(cfg.BrightDataAPIKey)
+	bdZone := strings.TrimSpace(cfg.BrightDataZone)
+	if bdZone == "" {
+		bdZone = "serp_api"
+	}
 	fetchers := map[string]Fetcher{
 		ProviderSEC:  &httpGetFetcher{provider: ProviderSEC, endpoint: cfg.SECEndpoint, queryParam: "q", userAgent: cfg.UserAgent, http: hc, costUSD: 0},
 		ProviderMAS:  &httpGetFetcher{provider: ProviderMAS, endpoint: cfg.MASEndpoint, queryParam: "search", userAgent: cfg.UserAgent, http: hc, costUSD: 0},
@@ -120,19 +126,25 @@ func New(book ghostbook.BookClient, st *store.Store, cfg Config) *Scout {
 		ProviderOFAC: &httpGetFetcher{provider: ProviderOFAC, endpoint: cfg.OFACEndpoint, queryParam: "q", userAgent: cfg.UserAgent, http: hc, costUSD: 0},
 		ProviderBrightData: &brightDataFetcher{
 			apiURL:  cfg.BrightDataURL,
-			apiKey:  strings.TrimSpace(cfg.BrightDataAPIKey),
-			zone:    strings.TrimSpace(cfg.BrightDataZone),
+			apiKey:  bdKey,
+			zone:    bdZone,
 			costUSD: cfg.BrightDataCostUSD,
 			http:    hc,
 		},
 	}
 	return &Scout{
-		book:      book,
-		store:     st,
-		budgetUSD: cfg.DailyBudgetUSD,
-		fetchers:  fetchers,
-		now:       time.Now,
+		book:              book,
+		store:             st,
+		budgetUSD:         cfg.DailyBudgetUSD,
+		brightDataEnabled: bdKey != "",
+		fetchers:          fetchers,
+		now:               time.Now,
 	}
+}
+
+// BrightDataEnabled reports whether a Bright Data API key is configured for open-web SERP research.
+func (s *Scout) BrightDataEnabled() bool {
+	return s != nil && s.brightDataEnabled
 }
 
 // RegisterFetcher replaces or registers a provider fetcher (primarily for hermetic tests).
@@ -285,7 +297,7 @@ func (f *brightDataFetcher) Fetch(ctx context.Context, query string) (Finding, e
 	}
 	payload, err := json.Marshal(map[string]any{
 		"zone":   f.zone,
-		"url":    "https://www.google.com/search?q=" + url.QueryEscape(query),
+		"url":    "https://www.google.com/search?q=" + url.QueryEscape(query) + "&brd_json=1",
 		"format": "raw",
 	})
 	if err != nil {
@@ -312,15 +324,47 @@ func (f *brightDataFetcher) Fetch(ctx context.Context, query string) (Finding, e
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return Finding{}, fmt.Errorf("brightdata status %d", resp.StatusCode)
 	}
-	snippet := strings.TrimSpace(string(raw))
-	if len(snippet) > 400 {
-		snippet = snippet[:400]
+	summary, topURL := summarizeBrightDataSERP(raw)
+	if topURL == "" {
+		topURL = f.apiURL
 	}
 	return Finding{
 		Provider:  ProviderBrightData,
 		Query:     query,
-		Summary:   snippet,
-		SourceURL: f.apiURL,
+		Summary:   summary,
+		SourceURL: topURL,
 		CostUSD:   f.costUSD,
 	}, nil
+}
+
+func summarizeBrightDataSERP(raw []byte) (summary, topURL string) {
+	var parsed struct {
+		Organic []struct {
+			Title       string `json:"title"`
+			Link        string `json:"link"`
+			Description string `json:"description"`
+		} `json:"organic"`
+	}
+	if json.Unmarshal(raw, &parsed) == nil && len(parsed.Organic) > 0 {
+		var b strings.Builder
+		for i, item := range parsed.Organic {
+			if i >= 5 {
+				break
+			}
+			if topURL == "" && strings.HasPrefix(item.Link, "http") {
+				topURL = item.Link
+			}
+			fmt.Fprintf(&b, "- %s (%s): %s\n", strings.TrimSpace(item.Title), strings.TrimSpace(item.Link), strings.TrimSpace(item.Description))
+		}
+		out := strings.TrimSpace(b.String())
+		if len(out) > 1600 {
+			out = out[:1600]
+		}
+		return out, topURL
+	}
+	snippet := strings.TrimSpace(string(raw))
+	if len(snippet) > 400 {
+		snippet = snippet[:400]
+	}
+	return snippet, ""
 }
