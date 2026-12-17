@@ -1157,19 +1157,19 @@ func TestHybridCompilerPrivateMemorySupervisorAndRecallReconciler(t *testing.T) 
 		t.Fatalf("expected 24h cooldown on empty-goal prompt, got %+v err=%v", supEmpty2, err)
 	}
 
-	// 4. Admin /goal command adds a new active goal and /pause halts supervisor fail-closed.
+	// 4. Natural-language reply right after the check-in captures a new active goal without requiring /goal.
 	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
 		Message: &telegram.Message{
 			Chat: telegram.Chat{ID: 10001, Type: "private"},
 			From: &telegram.User{ID: 10001},
-			Text: "/goal Prepare Acme follow-up memo",
+			Text: "Prepare Acme follow-up memo",
 		},
 	}); err != nil {
-		t.Fatalf("/goal command: %v", err)
+		t.Fatalf("natural goal reply: %v", err)
 	}
 	activeAfter, _ := st.ListGoals(ctx, "active")
 	if len(activeAfter) != 1 || !strings.Contains(activeAfter[0].Title, "Acme") {
-		t.Fatalf("expected 1 active goal from /goal command, got %+v", activeAfter)
+		t.Fatalf("expected 1 active goal from natural reply, got %+v", activeAfter)
 	}
 	_ = st.SetPaused(ctx, true, "test_pause")
 	if _, err := orch.RunSupervisorTick(ctx, now); !errors.Is(err, policy.ErrSystemPaused) {

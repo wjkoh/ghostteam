@@ -746,6 +746,20 @@ func (o *Orchestrator) maybePromptAdminForGoal(ctx context.Context, now time.Tim
 		return false
 	}
 	sentAny := false
+	var recentCtx strings.Builder
+	if arts, err := o.store.ListRecentMeetingArtifacts(ctx, 2); err == nil {
+		for _, a := range arts {
+			if a.Title != "" {
+				fmt.Fprintf(&recentCtx, "- %s\n", a.Title)
+			}
+		}
+	}
+	var bookTOC string
+	if o.book != nil {
+		if toc, err := o.book.TableOfContents(ctx); err == nil {
+			bookTOC = truncateRunes(strings.TrimSpace(toc), 1200)
+		}
+	}
 	for _, admin := range admins {
 		if !inDaytimeWindow(now, admin.Timezone, 9, 20) {
 			continue
@@ -753,12 +767,11 @@ func (o *Orchestrator) maybePromptAdminForGoal(ctx context.Context, now time.Tim
 		if until, snoozed, _ := o.store.SnoozeUntil(ctx, admin.TelegramID); snoozed && now.Before(until) {
 			continue
 		}
-		msg := "<b>Goal Queue Empty</b>\nAll tracked goals and /board gaps are resolved. Reply with <code>/goal &lt;objective&gt;</code> to assign the next priority for the agent team."
+		msg := o.composeNaturalGoalCheckIn(ctx, admin, recentCtx.String(), bookTOC)
 		dec, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
-			ChatID:    admin.TelegramID,
-			Kind:      policy.KindAdminControl,
-			Text:      msg,
-			ParseMode: "HTML",
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   msg,
 		}, nil)
 		if err == nil && dec.Allow {
 			sentAny = true
@@ -766,8 +779,79 @@ func (o *Orchestrator) maybePromptAdminForGoal(ctx context.Context, now time.Tim
 	}
 	if sentAny {
 		_ = o.store.SetRuntimeValue(ctx, "last_goal_prompt_utc", now.UTC().Format(time.RFC3339))
+		_ = o.store.SetRuntimeValue(ctx, "awaiting_goal_reply_until", now.Add(12*time.Hour).UTC().Format(time.RFC3339))
 	}
 	return sentAny
+}
+
+func (o *Orchestrator) composeNaturalGoalCheckIn(ctx context.Context, admin config.User, recentMeetings, bookTOC string) string {
+	greeting := strings.TrimSpace(admin.Honorific)
+	if greeting == "" {
+		greeting = strings.TrimSpace(admin.DisplayName)
+	}
+	fallback := fmt.Sprintf("안녕하세요, %s. 현재 잡혀 있던 우선 과제는 모두 정리되었습니다. 지금 가장 먼저 파고들고 싶은 핵심 이슈나 검증할 가설이 있으신가요? 편하게 텍스트나 음성으로 말씀 주시면 바로 움직이겠습니다.", greeting)
+	if o.synth == nil {
+		return fallback
+	}
+	// Offline TemplateSynthesizer returns "Recorded. Full context log: ..." — keep warm natural fallback instead.
+	if _, isTpl := o.synth.(TemplateSynthesizer); isTpl {
+		return fallback
+	}
+	draft, err := o.synth.DraftOutreach(ctx, OutreachDraftRequest{
+		RecipientName:    admin.DisplayName,
+		Honorific:        admin.Honorific,
+		SeniorityNote:    "project lead / admin",
+		TicketTitle:      "Next Core Priority Check-In",
+		TicketQuestion:   "All current active goals are wrapped up. Naturally and briefly ask what core blocker, hypothesis, or goal they have in mind next so the team can start researching right away. Do NOT mention slash commands or /goal or technical queue jargon.",
+		GhostbookContext: bookTOC,
+		RecentMeetings:   recentMeetings,
+	}, 260)
+	if err != nil || strings.TrimSpace(draft.Message) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(draft.Message)
+}
+
+func (o *Orchestrator) maybeCaptureNaturalGoalReply(ctx context.Context, user config.User, text string) (bool, error) {
+	if user.Tier != config.TierPilotAdmin || strings.TrimSpace(text) == "" || strings.HasPrefix(strings.TrimSpace(text), "/") {
+		return false, nil
+	}
+	rawUntil, ok, err := o.store.GetRuntimeValue(ctx, "awaiting_goal_reply_until")
+	if err != nil || !ok || strings.TrimSpace(rawUntil) == "" {
+		return false, nil
+	}
+	until, pErr := time.Parse(time.RFC3339, strings.TrimSpace(rawUntil))
+	if pErr != nil || time.Now().UTC().After(until) {
+		return false, nil
+	}
+	// Clear the awaiting window and capture their natural-language priority as an active goal.
+	_ = o.store.SetRuntimeValue(ctx, "awaiting_goal_reply_until", "")
+	clean := strings.TrimSpace(text)
+	id, err := o.store.UpsertGoal(ctx, store.Goal{
+		Title:       truncateRunes(clean, 200),
+		Description: clean,
+		Priority:    20,
+		Status:      "active",
+		OwnerUserID: user.TelegramID,
+	})
+	if err != nil {
+		return false, err
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:   user.TelegramID,
+		EventType: "natural_goal_captured",
+		AfterText: fmt.Sprintf("%s: %s", id, clean),
+		Decision:  "captured",
+	})
+	reply := fmt.Sprintf("알겠습니다. 말씀하신 방향을 새 핵심 목표(<code>%s</code>)로 잡았습니다.\n• %s\n\nScout와 Compiler가 바로 관련 자료 리서치와 정리를 시작하겠습니다.",
+		html.EscapeString(id), html.EscapeString(truncateRunes(clean, 240)))
+	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+		ChatID:    user.TelegramID,
+		Kind:      policy.KindDirectReply,
+		Text:      truncateRunes(reply, o.directReplyLimit()),
+		ParseMode: "HTML",
+	}, nil)
+	return true, err
 }
 
 func (o *Orchestrator) handleGoalCommand(ctx context.Context, admin config.User, text string) error {

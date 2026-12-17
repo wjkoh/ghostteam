@@ -472,6 +472,13 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 		return o.escalateConflict(ctx, user, "", text, check.Reason)
 	}
 
+	// If the agent recently asked the admin what goal they have in mind next, capture a natural-language reply directly.
+	if captured, gErr := o.maybeCaptureNaturalGoalReply(ctx, user, text); gErr != nil {
+		return gErr
+	} else if captured {
+		return nil
+	}
+
 	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 		ActorID:   user.TelegramID,
 		EventType: "dm_input",
