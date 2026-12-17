@@ -599,22 +599,30 @@ func (o *Orchestrator) runGoalWithAgentLoop(ctx context.Context, goal store.Goal
 
 // normalizeRepoSlug normalizes a Git repository URL or slug (for example
 // https://github.com/acme/demo.git or git@github.com:acme/demo.git) into a clean owner/repo label.
+// It fails closed and returns "" if the input is malformed or retains credential/scheme markers.
 func normalizeRepoSlug(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
 	if strings.Contains(s, "://") {
-		if u, err := url.Parse(s); err == nil && u.Host != "" {
-			s = u.Path
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" {
+			return ""
 		}
-	} else if strings.HasPrefix(s, "git@") {
-		if idx := strings.Index(s, ":"); idx >= 0 {
-			s = s[idx+1:]
+		s = u.Path
+	} else if _, hostPath, ok := strings.Cut(s, "@"); ok {
+		_, path, ok := strings.Cut(hostPath, ":")
+		if !ok {
+			return ""
 		}
+		s = path
 	}
 	s = strings.Trim(s, "/")
 	s = strings.TrimSuffix(s, ".git")
 	s = strings.Trim(s, "/")
+	if strings.ContainsAny(s, "@:") || strings.Contains(s, "://") {
+		return ""
+	}
 	return s
 }
