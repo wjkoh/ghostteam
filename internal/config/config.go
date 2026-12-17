@@ -70,6 +70,9 @@ type User struct {
 	Tier                 Tier     `json:"tier"`
 	Timezone             string   `json:"timezone"`
 	RequireAdminApproval bool     `json:"require_admin_approval"`
+	Role                 string   `json:"role,omitempty"`
+	Background           string   `json:"background,omitempty"`
+	LinkedInURL          string   `json:"linkedin_url,omitempty"`
 	Interests            []string `json:"interests,omitempty"`
 	Notes                string   `json:"notes,omitempty"`
 }

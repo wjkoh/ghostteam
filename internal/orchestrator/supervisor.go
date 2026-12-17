@@ -1016,11 +1016,22 @@ func (o *Orchestrator) NotifyInterestedTeammates(ctx context.Context, sourceKind
 
 func (o *Orchestrator) scoreRelevance(ctx context.Context, user config.User, eventSummary string) float64 {
 	if scorer, ok := o.gate.(RelevanceScorer); ok {
-		if p, err := scorer.ScoreInterestRelevance(ctx, user.DisplayName, user.Interests, eventSummary); err == nil {
+		if p, err := scorer.ScoreInterestRelevance(ctx, user.DisplayName, formatUserRoleProfile(user), user.Interests, eventSummary); err == nil {
 			return p
 		}
 	}
 	return scoreInterestHeuristic(user.Interests, eventSummary)
+}
+
+func formatUserRoleProfile(user config.User) string {
+	var parts []string
+	if r := strings.TrimSpace(user.Role); r != "" {
+		parts = append(parts, "Role: "+r)
+	}
+	if bg := strings.TrimSpace(user.Background); bg != "" {
+		parts = append(parts, "Background: "+bg)
+	}
+	return strings.Join(parts, " | ")
 }
 
 func scoreInterestHeuristic(interests []string, text string) float64 {
@@ -1092,10 +1103,15 @@ func (o *Orchestrator) draftInterestHeadsUp(ctx context.Context, user config.Use
 			Options:   defaultOpts,
 		}
 	}
+	roleNote := formatUserRoleProfile(user)
+	if roleNote != "" {
+		roleNote += " | "
+	}
+	roleNote += fmt.Sprintf("focus areas: %s", strings.Join(user.Interests, ", "))
 	draft, err := o.synth.DraftOutreach(ctx, OutreachDraftRequest{
 		RecipientName:      user.DisplayName,
 		Honorific:          user.Honorific,
-		SeniorityNote:      fmt.Sprintf("focus areas: %s", strings.Join(user.Interests, ", ")),
+		SeniorityNote:      roleNote,
 		TicketTitle:        title,
 		TicketQuestion:     fmt.Sprintf("Proactively share this %s update with a personalized rationale connecting concrete facts in the update to their exact focus areas.", sourceKind),
 		GhostbookContext:   truncateRunes(summary, 2200),

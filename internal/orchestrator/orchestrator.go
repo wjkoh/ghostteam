@@ -47,7 +47,7 @@ type DecisionGate interface {
 // RelevanceScorer is an optional extension of DecisionGate that computes calibrated 0..1 relevance
 // scores (e.g. via gemini-decision-2 with zero output tokens) for interest-matched team notifications.
 type RelevanceScorer interface {
-	ScoreInterestRelevance(ctx context.Context, userName string, interests []string, eventSummary string) (float64, error)
+	ScoreInterestRelevance(ctx context.Context, userName, roleProfile string, interests []string, eventSummary string) (float64, error)
 }
 
 type DMReplyRequest struct {

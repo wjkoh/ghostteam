@@ -1276,7 +1276,7 @@ type fakeRelevanceGate struct {
 	scores map[string]float64
 }
 
-func (f *fakeRelevanceGate) ScoreInterestRelevance(_ context.Context, userName string, _ []string, _ string) (float64, error) {
+func (f *fakeRelevanceGate) ScoreInterestRelevance(_ context.Context, userName, _ string, _ []string, _ string) (float64, error) {
 	if s, ok := f.scores[userName]; ok {
 		return s, nil
 	}

@@ -638,18 +638,23 @@ func (g *DecisionGate) CheckContradiction(ctx context.Context, chapter, text str
 }
 
 // ScoreInterestRelevance scores whether a Master Book change, meeting, or staging release directly matches
-// a teammate's configured interests using native gemini-decision-2 (0 output tokens, calibrated probability).
-func (g *DecisionGate) ScoreInterestRelevance(ctx context.Context, userName string, interests []string, eventSummary string) (float64, error) {
+// a teammate's actual job function, career background, and configured interests using native gemini-decision-2
+// (0 output tokens, calibrated probability).
+func (g *DecisionGate) ScoreInterestRelevance(ctx context.Context, userName, roleProfile string, interests []string, eventSummary string) (float64, error) {
 	if g.client == nil || len(interests) == 0 || strings.TrimSpace(eventSummary) == "" {
 		return 0, nil
 	}
-	input := fmt.Sprintf("Teammate: %s\nInterests: %s\n\nUpdate:\n%s",
-		strings.TrimSpace(userName), strings.Join(interests, ", "), truncateRunes(strings.TrimSpace(eventSummary), 3000))
+	var b strings.Builder
+	fmt.Fprintf(&b, "Teammate: %s\n", strings.TrimSpace(userName))
+	if strings.TrimSpace(roleProfile) != "" {
+		fmt.Fprintf(&b, "Profile: %s\n", strings.TrimSpace(roleProfile))
+	}
+	fmt.Fprintf(&b, "Interests: %s\n\nUpdate:\n%s", strings.Join(interests, ", "), truncateRunes(strings.TrimSpace(eventSummary), 3000))
 	if strings.Contains(strings.ToLower(g.client.cfg.DecisionModel), "decision") {
-		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, input, map[string]any{
+		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, b.String(), map[string]any{
 			"high_relevance": map[string]any{
 				"type":         "noul",
-				"instructions": "Does this update contain substantive, directly relevant news matching the teammate's stated interests that is worth sharing in a brief heads-up (not trivial housekeeping)?",
+				"instructions": "Does this update contain substantive, directly relevant news matching BOTH this teammate's actual job function/career background AND their stated interests? Score LOW (< 0.4) if the update's core substance is outside their discipline (for example, do not send raw financial product structuring or fund allocation calls to a UI/UX designer unless concrete UI/UX, interface, or design-system findings are central, and do not send trivial housekeeping).",
 			},
 		})
 		if err != nil {

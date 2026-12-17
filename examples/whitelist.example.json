@@ -42,6 +42,8 @@
       "tier": "proactive_pilot",
       "timezone": "America/Los_Angeles",
       "require_admin_approval": true,
+      "role": "Operations & Settlement Lead",
+      "background": "Fintech settlement operations and brokerage workflows",
       "interests": ["settlement rails", "staging releases", "onboarding UX"]
     },
     {

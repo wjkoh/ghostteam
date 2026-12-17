@@ -155,7 +155,7 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 	}
 
 	// 2b. Interest relevance scoring via native Gemini Decision 2 returns calibrated noul score.
-	relScore, err := gate.ScoreInterestRelevance(ctx, "Bob Jones", []string{"settlement rails", "staging releases"}, "Updated chapter 04-rails with direct wire rail confirmation.")
+	relScore, err := gate.ScoreInterestRelevance(ctx, "Bob Jones", "Role: Operations & Settlement Lead", []string{"settlement rails", "staging releases"}, "Updated chapter 04-rails with direct wire rail confirmation.")
 	if err != nil || relScore < 0.90 {
 		t.Fatalf("expected high_relevance >= 0.90, got score=%.2f err=%v", relScore, err)
 	}
