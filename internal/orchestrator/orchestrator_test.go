@@ -1821,3 +1821,156 @@ func TestAudioSliceFallback(t *testing.T) {
 		t.Fatalf("expected stitched sliced transcript, got %q", art.Transcript)
 	}
 }
+
+func TestEditorialHygieneLinterAndLatestBriefingExtraction(t *testing.T) {
+	in := "Budget is $2M with $0.01 error, already \\$5M safe, and `$100` in code.\n```\n$99 in fence\n```"
+	got := escapeLiteralDollars(in)
+	if !strings.Contains(got, `\$2M`) || !strings.Contains(got, `\$0.01`) {
+		t.Fatalf("expected currency dollars escaped, got: %s", got)
+	}
+	if strings.Contains(got, `\\$5M`) {
+		t.Fatalf("must not double-escape existing \\$5M, got: %s", got)
+	}
+	if !strings.Contains(got, "`$100`") || !strings.Contains(got, "$99 in fence") {
+		t.Fatalf("must not escape dollars inside code spans or fences, got: %s", got)
+	}
+
+	toc := `{"chapters":[{"slug":"briefing-2026-12-03-alpha"},{"slug":"briefing-2026-12-16-zeta"},{"slug":"briefing-2026-12-14-beta"}]}`
+	if latest := extractLatestBriefingSlug(toc); latest != "briefing-2026-12-16-zeta" {
+		t.Fatalf("expected newest briefing slug, got %q", latest)
+	}
+
+	cleaned := sanitizeMasterBookMarkdown("See [Briefing](/chapters/briefing-2026-12-16-acme) for $2M budget.\n\nSource: Meeting 123 (2026-12-16)", false)
+	if strings.Contains(cleaned, "Source:") || !strings.Contains(cleaned, `\$2M`) {
+		t.Fatalf("expected duplicate Source footer stripped and $2M escaped, got: %s", cleaned)
+	}
+}
+
+type fakeEditorialSurgicalBook struct {
+	fakeBookClient
+	tocStr        string
+	created       map[string]string
+	surgicalCalls []string
+}
+
+func (f *fakeEditorialSurgicalBook) TableOfContents(_ context.Context) (string, error) {
+	return f.tocStr, nil
+}
+
+func (f *fakeEditorialSurgicalBook) ReadChapter(_ context.Context, slug string) (string, error) {
+	if md, ok := f.patches[slug]; ok {
+		b, _ := json.Marshal(map[string]string{"content_markdown": md, "revision_sha": "sha_test_1"})
+		return string(b), nil
+	}
+	return "", errors.New("not found")
+}
+
+func (f *fakeEditorialSurgicalBook) CreateChapter(_ context.Context, slug, _, _, _, _, content string) error {
+	if f.created == nil {
+		f.created = make(map[string]string)
+	}
+	f.created[slug] = content
+	return nil
+}
+
+func (f *fakeEditorialSurgicalBook) PatchChapterSurgical(_ context.Context, slug, _, _, oldText, newText string) error {
+	f.surgicalCalls = append(f.surgicalCalls, slug)
+	cur := f.patches[slug]
+	if !strings.Contains(cur, oldText) {
+		return errors.New("old_text not found")
+	}
+	f.patches[slug] = strings.Replace(cur, oldText, newText, 1)
+	return nil
+}
+
+type fakeSurgicalCompiler struct {
+	gotRecentBriefing string
+}
+
+func (f *fakeSurgicalCompiler) CompileKnowledge(_ context.Context, req CompileKnowledgeRequest) (CompilationResult, error) {
+	f.gotRecentBriefing = req.RecentBriefing
+	return CompilationResult{
+		NewChapters: []ChapterCreateProposal{
+			{
+				Slug:       "briefing-2026-12-16-acme",
+				Title:      "Briefing: Dec 16 Acme",
+				ParentSlug: "appendix-g-alignment-and-archive-log",
+				Risk:       "low",
+				Content:    "# Briefing: Dec 16 Acme\n\nBudget is $2M.",
+			},
+		},
+		BookPatches: []ChapterPatchProposal{
+			{
+				Chapter: "03-gtm",
+				Risk:    "low",
+				Summary: "Fold Acme signal into GTM table",
+				NewText: "Acme requires $0.00 error bar.",
+			},
+		},
+	}, nil
+}
+
+func (f *fakeSurgicalCompiler) DraftSurgicalPatch(_ context.Context, _ EditorialDraftRequest) (SurgicalPatchResult, error) {
+	return SurgicalPatchResult{
+		OldText: "| **Parsing** | Manual |",
+		NewText: "| **Parsing** | Deterministic $0.00 bar per [Briefing: Dec 16 Acme](/chapters/briefing-2026-12-16-acme) |",
+	}, nil
+}
+
+func TestSurgicalInPlacePatchAndAppendixGLogSync(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.AutoPatchMasterBook = true
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	book := &fakeEditorialSurgicalBook{
+		tocStr: `{"chapters":[{"slug":"briefing-2026-12-15-prev"}]}`,
+		fakeBookClient: fakeBookClient{
+			patches: map[string]string{
+				"briefing-2026-12-15-prev":             "# Previous Leadership Briefing\nKey strategic guidance.",
+				"03-gtm":                               "# GTM\n| Area | Status |\n| :--- | :--- |\n| **Parsing** | Manual |",
+				"appendix-g-alignment-and-archive-log": "# Appendix G\n## 2. Active Rolling Briefings\n| Date | Briefing | People | Chapters |\n| :--- | :--- | :--- | :--- |\n| **2026-12-15** | [Prev](/chapters/briefing-2026-12-15-prev) | Alice | 03-gtm |\n\n## 3. Historical",
+			},
+		},
+	}
+	comp := &fakeSurgicalCompiler{}
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		Ghostbook: book,
+		Compiler:  comp,
+	})
+
+	res, err := orch.CompileAndApplyWithMeta(context.Background(), CompileMeta{
+		SourceKind:   "meeting",
+		SourceRef:    "bot_1",
+		Title:        "Acme Call",
+		EventTime:    time.Date(2026, 12, 17, 1, 0, 0, 0, time.UTC),
+		Participants: []string{"Alice", "Bob"},
+		RawContent:   "Acme needs zero error parsing.",
+	})
+	if err != nil || res.AutoPatched != 2 {
+		t.Fatalf("CompileAndApplyWithMeta failed: res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(comp.gotRecentBriefing, "Previous Leadership Briefing") {
+		t.Fatalf("expected latest Appendix G briefing fed into Pass 1, got %q", comp.gotRecentBriefing)
+	}
+	if !strings.Contains(book.created["briefing-2026-12-16-acme"], `\$2M`) {
+		t.Fatalf("expected created briefing dollars escaped, got %q", book.created["briefing-2026-12-16-acme"])
+	}
+	if !strings.Contains(book.patches["03-gtm"], `Deterministic \$0.00 bar`) {
+		t.Fatalf("expected surgical in-place table update on 03-gtm, got %q", book.patches["03-gtm"])
+	}
+	if !strings.Contains(book.patches["appendix-g-alignment-and-archive-log"], "/chapters/briefing-2026-12-16-acme") {
+		t.Fatalf("expected Appendix G log row appended, got %q", book.patches["appendix-g-alignment-and-archive-log"])
+	}
+}

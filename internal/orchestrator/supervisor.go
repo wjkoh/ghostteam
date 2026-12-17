@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +30,7 @@ type CompileKnowledgeRequest struct {
 	RawContent     string
 	BookTOC        string
 	StyleGuide     string
+	RecentBriefing string
 	TicketsSummary string
 	ExistingDrafts string
 	GhostbookURL   string
@@ -117,18 +120,32 @@ type CompilationResult struct {
 // EditorialDraftRequest asks Pass 2 of the editorial Compiler to write pure native Markdown (never JSON-escaped)
 // obeying STYLE_GUIDE and grounded in the full source material plus the live target chapter.
 type EditorialDraftRequest struct {
-	Mode            string // "new_chapter" | "chapter_patch"
+	Mode            string // "new_chapter" | "chapter_patch" | "surgical_patch"
 	Slug            string
 	Title           string
 	EventDate       string
 	Participants    []string
 	Summary         string
 	Citation        string
+	BookTOC         string
 	StyleGuide      string
+	RecentBriefing  string
 	ExistingChapter string
 	RawContent      string
 	DraftSeed       string
 	RelatedLinks    []string
+}
+
+// SurgicalPatchResult carries an in-place old_text -> new_text replacement grounded in a live chapter.
+type SurgicalPatchResult struct {
+	OldText string `json:"old_text"`
+	NewText string `json:"new_text"`
+}
+
+// SurgicalPatchWriter is an optional extension of EditorialWriter that integrates new facts directly into
+// existing tables or prose via exact old_text -> new_text replacements rather than stacking bottom subsections.
+type SurgicalPatchWriter interface {
+	DraftSurgicalPatch(ctx context.Context, req EditorialDraftRequest) (SurgicalPatchResult, error)
 }
 
 // EditorialWriter is an optional extension of KnowledgeCompiler that writes native Markdown in Pass 2
@@ -227,10 +244,15 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		return out, nil
 	}
 
-	var toc, styleGuide string
+	var toc, styleGuide, recentBriefing string
 	if o.book != nil {
 		if t, err := o.book.TableOfContents(ctx); err == nil {
 			toc = truncateRunes(strings.TrimSpace(t), 4500)
+			if latestBrief := extractLatestBriefingSlug(t); latestBrief != "" {
+				if rawB, bErr := o.book.ReadChapter(ctx, latestBrief); bErr == nil {
+					recentBriefing = fmt.Sprintf("Latest briefing (%s):\n%s", latestBrief, truncateRunes(extractChapterMarkdown(rawB), 4500))
+				}
+			}
 		}
 		if rawSG, err := o.book.ReadChapter(ctx, "STYLE_GUIDE"); err == nil {
 			styleGuide = truncateRunes(extractChapterMarkdown(rawSG), 6500)
@@ -256,6 +278,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		RawContent:     rawContent,
 		BookTOC:        toc,
 		StyleGuide:     styleGuide,
+		RecentBriefing: recentBriefing,
 		TicketsSummary: tb.String(),
 		ExistingDrafts: db.String(),
 		GhostbookURL:   o.wl.GhostbookURL,
@@ -346,7 +369,14 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 	}
 
 	writer, hasWriter := o.compiler.(EditorialWriter)
+	surgicalWriter, hasSurgical := o.compiler.(SurgicalPatchWriter)
 	creator, hasCreator := o.book.(ghostbook.BookCreator)
+	type createdBriefing struct {
+		slug       string
+		title      string
+		parentSlug string
+	}
+	var createdBriefings []createdBriefing
 
 	// Pass 2A: Create standalone chapters (e.g. dedicated Appendix G meeting briefings) with native Markdown obeying STYLE_GUIDE.
 	for _, nc := range res.NewChapters {
@@ -362,20 +392,23 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		body := strings.TrimSpace(nc.Content)
 		if hasWriter {
 			if drafted, wErr := writer.DraftChapterMarkdown(ctx, EditorialDraftRequest{
-				Mode:         "new_chapter",
-				Slug:         slug,
-				Title:        title,
-				EventDate:    eventDate,
-				Participants: meta.Participants,
-				Summary:      strings.TrimSpace(nc.Summary),
-				Citation:     citation,
-				StyleGuide:   styleGuide,
-				RawContent:   rawContent,
-				DraftSeed:    body,
+				Mode:           "new_chapter",
+				Slug:           slug,
+				Title:          title,
+				EventDate:      eventDate,
+				Participants:   meta.Participants,
+				Summary:        strings.TrimSpace(nc.Summary),
+				Citation:       citation,
+				BookTOC:        toc,
+				StyleGuide:     styleGuide,
+				RecentBriefing: recentBriefing,
+				RawContent:     rawContent,
+				DraftSeed:      body,
 			}); wErr == nil && strings.TrimSpace(drafted) != "" {
 				body = strings.TrimSpace(drafted)
 			}
 		}
+		body = sanitizeMasterBookMarkdown(body, true)
 		if body == "" {
 			continue
 		}
@@ -397,6 +430,11 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 				o.log.Warn("compiler create_chapter failed", "slug", slug, "err", cErr)
 				continue
 			}
+			createdBriefings = append(createdBriefings, createdBriefing{
+				slug:       slug,
+				title:      title,
+				parentSlug: strings.TrimSpace(nc.ParentSlug),
+			})
 			if strings.TrimSpace(nc.TicketID) != "" {
 				_ = o.store.UpdateTicketStatus(ctx, nc.TicketID, "resolved", citation)
 			}
@@ -420,7 +458,8 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		}
 	}
 
-	// Pass 2B: Apply surgical patches to existing thematic chapters (reading each target chapter + STYLE_GUIDE first).
+	var updatedThematic []string
+	// Pass 2B: Apply surgical patches to existing thematic chapters (preferring in-place old_text -> new_text updates).
 	for _, patch := range res.BookPatches {
 		chapter := strings.TrimSpace(patch.Chapter)
 		newText := strings.TrimSpace(patch.NewText)
@@ -432,30 +471,56 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			citation = fmt.Sprintf("%s %s", sourceKind, sourceRef)
 		}
 
-		if hasWriter && strings.TrimSpace(patch.OldText) == "" {
+		if (hasSurgical || hasWriter) && strings.TrimSpace(patch.OldText) == "" {
 			var existingMD string
 			if o.book != nil {
 				if rawCh, rErr := o.book.ReadChapter(ctx, chapter); rErr == nil {
-					existingMD = truncateRunes(extractChapterMarkdown(rawCh), 9000)
+					existingMD = extractChapterMarkdown(rawCh)
 				}
 			}
-			if drafted, wErr := writer.DraftChapterMarkdown(ctx, EditorialDraftRequest{
-				Mode:            "chapter_patch",
+			draftReq := EditorialDraftRequest{
+				Mode:            "surgical_patch",
 				Slug:            chapter,
 				Title:           title,
 				EventDate:       eventDate,
 				Participants:    meta.Participants,
 				Summary:         strings.TrimSpace(patch.Summary),
 				Citation:        citation,
+				BookTOC:         toc,
 				StyleGuide:      styleGuide,
-				ExistingChapter: existingMD,
+				RecentBriefing:  recentBriefing,
+				ExistingChapter: truncateRunes(existingMD, 18000),
 				RawContent:      rawContent,
 				DraftSeed:       newText,
 				RelatedLinks:    out.UpdatedLinks,
-			}); wErr == nil && strings.TrimSpace(drafted) != "" {
-				newText = strings.TrimSpace(drafted)
-				patch.NewText = newText
 			}
+			usedSurgical := false
+			if hasSurgical && existingMD != "" {
+				if sp, sErr := surgicalWriter.DraftSurgicalPatch(ctx, draftReq); sErr == nil && strings.TrimSpace(sp.NewText) != "" {
+					cleanNew := sanitizeMasterBookMarkdown(sp.NewText, false)
+					if oldTrim := strings.TrimSpace(sp.OldText); oldTrim != "" && strings.Contains(existingMD, oldTrim) {
+						patch.OldText = oldTrim
+						patch.NewText = cleanNew
+						newText = cleanNew
+						usedSurgical = true
+					} else if cleanNew != "" {
+						patch.NewText = cleanNew
+						newText = cleanNew
+						usedSurgical = true
+					}
+				}
+			}
+			if !usedSurgical && hasWriter {
+				draftReq.Mode = "chapter_patch"
+				draftReq.ExistingChapter = truncateRunes(existingMD, 9000)
+				if drafted, wErr := writer.DraftChapterMarkdown(ctx, draftReq); wErr == nil && strings.TrimSpace(drafted) != "" {
+					newText = sanitizeMasterBookMarkdown(drafted, false)
+					patch.NewText = newText
+				}
+			}
+		} else {
+			newText = sanitizeMasterBookMarkdown(newText, false)
+			patch.NewText = newText
 		}
 
 		// Fail-closed contradiction check before any Master Book write or approval proposal.
@@ -500,6 +565,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 				o.notifyAdminsHTML(ctx, msg)
 			}
 			out.UpdatedChapters = appendUniqueSlug(out.UpdatedChapters, chapter)
+			updatedThematic = appendUniqueSlug(updatedThematic, chapter)
 			out.UpdatedLinks = appendUniqueString(out.UpdatedLinks, sectionURL)
 			out.AutoPatched++
 			continue
@@ -509,6 +575,13 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			out.UpdatedChapters = appendUniqueSlug(out.UpdatedChapters, chapter)
 			out.UpdatedLinks = appendUniqueString(out.UpdatedLinks, sectionURL)
 			out.QueuedPatches++
+		}
+	}
+
+	// Pass 2C: Keep Appendix G active rolling briefing log table in sync whenever a new briefing chapter is created.
+	for _, cb := range createdBriefings {
+		if cb.parentSlug == "appendix-g-alignment-and-archive-log" {
+			o.appendBriefingToArchiveLog(ctx, cb.slug, cb.title, meta.EventTime, meta.Participants, updatedThematic)
 		}
 	}
 
@@ -725,9 +798,9 @@ func (o *Orchestrator) canAutoSendProactiveDM(user config.User) bool {
 
 func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterPatchProposal, citation string) error {
 	chapter := strings.TrimSpace(patch.Chapter)
-	citedNew := strings.TrimSpace(patch.NewText)
+	citedNew := sanitizeMasterBookMarkdown(patch.NewText, false)
 	lowerNew := strings.ToLower(citedNew)
-	alreadyCited := strings.Contains(lowerNew, "source:") || strings.Contains(lowerNew, "/chapters/briefing-") || strings.Contains(lowerNew, "meeting ")
+	alreadyCited := strings.TrimSpace(patch.OldText) != "" || strings.Contains(lowerNew, "source:") || strings.Contains(lowerNew, "/chapters/briefing-") || strings.Contains(lowerNew, "meeting ")
 	if !alreadyCited && strings.TrimSpace(citation) != "" {
 		citedNew = fmt.Sprintf("%s\n\nSource: %s · %s", citedNew, citation, time.Now().UTC().Format("2006-01-02"))
 	}
@@ -1905,3 +1978,180 @@ func inDaytimeWindow(now time.Time, timezone string, startHour, endHour int) boo
 }
 
 var ErrMissingCompiler = errors.New("orchestrator: knowledge compiler not configured")
+
+var briefingSlugRE = regexp.MustCompile(`briefing-\d{4}-\d{2}-\d{2}-[a-z0-9-]+`)
+
+// extractLatestBriefingSlug parses the Master Book TOC JSON or Markdown and returns the lexicographically
+// newest briefing-YYYY-MM-DD-* slug so Pass 1 can maintain continuity with the most recent session briefing.
+func extractLatestBriefingSlug(toc string) string {
+	var parsed struct {
+		Chapters []struct {
+			Slug string `json:"slug"`
+		} `json:"chapters"`
+	}
+	var slugs []string
+	if err := json.Unmarshal([]byte(toc), &parsed); err == nil && len(parsed.Chapters) > 0 {
+		for _, ch := range parsed.Chapters {
+			s := strings.TrimSpace(ch.Slug)
+			if briefingSlugRE.MatchString(s) {
+				slugs = append(slugs, s)
+			}
+		}
+	}
+	if len(slugs) == 0 {
+		slugs = briefingSlugRE.FindAllString(toc, -1)
+	}
+	if len(slugs) == 0 {
+		return ""
+	}
+	sort.Strings(slugs)
+	return slugs[len(slugs)-1]
+}
+
+// escapeLiteralDollars deterministically escapes bare currency dollar signs ($2M, $0.01) as \$ so KaTeX math
+// rendering never triggers on prose or Markdown tables, while leaving already-escaped \$ and code spans intact.
+func escapeLiteralDollars(md string) string {
+	if !strings.Contains(md, "$") {
+		return md
+	}
+	lines := strings.Split(md, "\n")
+	inFence := false
+	for li, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence || !strings.Contains(line, "$") {
+			continue
+		}
+		var out strings.Builder
+		out.Grow(len(line) + 4)
+		inCode := false
+		for i := 0; i < len(line); i++ {
+			ch := line[i]
+			if ch == '`' {
+				inCode = !inCode
+				out.WriteByte(ch)
+				continue
+			}
+			if !inCode && ch == '$' && i+1 < len(line) && line[i+1] >= '0' && line[i+1] <= '9' {
+				if i == 0 || line[i-1] != '\\' {
+					out.WriteByte('\\')
+				}
+			}
+			out.WriteByte(ch)
+		}
+		lines[li] = out.String()
+	}
+	return strings.Join(lines, "\n")
+}
+
+// sanitizeMasterBookMarkdown applies deterministic STYLE_GUIDE post-draft hygiene before committing to Ghostbook.
+func sanitizeMasterBookMarkdown(md string, isBriefing bool) string {
+	s := strings.ReplaceAll(strings.TrimSpace(md), "\r\n", "\n")
+	if strings.HasPrefix(s, "```") {
+		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+			s = s[idx+1:]
+		}
+		if idx := strings.LastIndex(s, "```"); idx >= 0 {
+			s = s[:idx]
+		}
+		s = strings.TrimSpace(s)
+	}
+	s = escapeLiteralDollars(s)
+	if !isBriefing && strings.Contains(strings.ToLower(s), "/chapters/briefing-") {
+		// Strip redundant trailing "Source: ..." footer line when prose already links the briefing chapter.
+		lines := strings.Split(s, "\n")
+		for len(lines) > 0 {
+			last := strings.TrimSpace(lines[len(lines)-1])
+			if last == "" {
+				lines = lines[:len(lines)-1]
+				continue
+			}
+			if strings.HasPrefix(strings.ToLower(last), "source:") {
+				lines = lines[:len(lines)-1]
+				continue
+			}
+			break
+		}
+		s = strings.TrimSpace(strings.Join(lines, "\n"))
+	}
+	return s
+}
+
+func (o *Orchestrator) appendBriefingToArchiveLog(ctx context.Context, slug, title string, eventTime time.Time, participants, updatedChapters []string) {
+	if o.book == nil || strings.TrimSpace(slug) == "" {
+		return
+	}
+	const archiveSlug = "appendix-g-alignment-and-archive-log"
+	raw, err := o.book.ReadChapter(ctx, archiveSlug)
+	if err != nil {
+		return
+	}
+	md := extractChapterMarkdown(raw)
+	if md == "" || strings.Contains(md, "/chapters/"+slug) {
+		return
+	}
+	sha := extractRevisionSHA(raw)
+
+	dateStr := time.Now().UTC().Format("2006-01-02")
+	if !eventTime.IsZero() {
+		if loc, err := time.LoadLocation("America/Los_Angeles"); err == nil {
+			dateStr = eventTime.In(loc).Format("2006-01-02")
+		} else {
+			dateStr = eventTime.In(time.FixedZone("PST", -8*3600)).Format("2006-01-02")
+		}
+	}
+	cleanTitle := strings.TrimPrefix(strings.TrimSpace(title), "Briefing:")
+	cleanTitle = strings.TrimSpace(cleanTitle)
+	if cleanTitle == "" {
+		cleanTitle = slug
+	}
+	partStr := "Team"
+	if len(participants) > 0 {
+		var cleanParts []string
+		for _, p := range participants {
+			p = strings.TrimSpace(p)
+			if p == "" || strings.Contains(strings.ToLower(p), "notetaker") {
+				continue
+			}
+			cleanParts = append(cleanParts, p)
+		}
+		if len(cleanParts) > 0 {
+			partStr = strings.Join(cleanParts, ", ")
+		}
+	}
+	chapStr := "Active briefing log"
+	if len(updatedChapters) > 0 {
+		var links []string
+		for _, ch := range updatedChapters {
+			links = append(links, fmt.Sprintf("[%s](/chapters/%s)", ch, ch))
+		}
+		chapStr = strings.Join(links, ", ")
+	}
+	newRow := fmt.Sprintf("| **%s** | [%s](/chapters/%s) | %s | %s |", dateStr, cleanTitle, slug, partStr, chapStr)
+
+	// Locate the last table row inside Section 2 (Active Rolling Briefings) right before "## 3."
+	idxSec2 := strings.Index(md, "## 2.")
+	idxSec3 := strings.Index(md, "## 3.")
+	if idxSec2 >= 0 && idxSec3 > idxSec2 {
+		sec2 := md[idxSec2:idxSec3]
+		lines := strings.Split(sec2, "\n")
+		lastRow := ""
+		for i := len(lines) - 1; i >= 0; i-- {
+			t := strings.TrimSpace(lines[i])
+			if strings.HasPrefix(t, "|") && strings.HasSuffix(t, "|") && !strings.Contains(t, ":---") {
+				lastRow = lines[i]
+				break
+			}
+		}
+		if lastRow != "" && sha != "" {
+			commitMsg := fmt.Sprintf("ghostteam(compiler): index %s in Appendix G log", slug)
+			if err := o.book.PatchChapterSurgical(ctx, archiveSlug, commitMsg, sha, lastRow, lastRow+"\n"+newRow); err == nil {
+				return
+			}
+		}
+	}
+	_ = o.book.PatchChapter(ctx, archiveSlug, fmt.Sprintf("ghostteam(compiler): index %s in Appendix G log", slug), newRow)
+}

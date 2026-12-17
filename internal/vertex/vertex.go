@@ -1100,7 +1100,10 @@ func NewCompiler(client *Client) *Compiler {
 	return &Compiler{client: client}
 }
 
-var _ orchestrator.EditorialWriter = (*Compiler)(nil)
+var (
+	_ orchestrator.EditorialWriter     = (*Compiler)(nil)
+	_ orchestrator.SurgicalPatchWriter = (*Compiler)(nil)
+)
 
 // CompileKnowledge analyzes raw meeting transcripts, chats, or Scout dossiers at HIGH thinking
 // and emits a structured editorial plan: standalone Appendix G briefings, surgical thematic chapter patches,
@@ -1116,12 +1119,13 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 		"Analyze the provided full meeting transcript, chat log, research dossier, or Master Book human commit diff against STYLE_GUIDE, the Master Book table of contents, and open /board gaps. " +
 		"Responsibilities: " +
 		"1) Standalone Meeting Briefings (new_chapters): For any substantive project discovery call, strategy sync, or partner review that belongs in the Master Book (skip solo tests or strictly confidential internal HR/HQ demos), propose ONE dedicated briefing chapter under parent_slug='appendix-g-alignment-and-archive-log' with slug 'briefing-YYYY-MM-DD-<short-topic>' and concise title 'Briefing: Mon DD <Topic>'. Put a brief structured outline in content (Pass 2 will expand it to full STYLE_GUIDE native Markdown). " +
-		"2) Thematic Chapter Patches (book_patches): Maintain Master Book neatness without rewriting human prose unprompted. Emit surgical book_patches ONLY for verified factual additions, cross-chapter consistency syncs, or answering open /board gaps. When a standalone briefing chapter is also created, keep thematic book_patches concise and cross-link the briefing. Tag risk='low' for routine factual notes/dates; risk='high' for architectural, regulatory, or commercial updates. " +
-		"3) Strictly follow STYLE_GUIDE prose standards: Strunk & White active voice, 12-20 word sentences, Markdown tables over nested bullets, zero inline parentheses, zero em dashes, zero scare quotes, zero backticks around prose/numbers/names. " +
-		"4) Keep immature, trivial, or strictly confidential internal organizational items OUT of new_chapters and book_patches; store them in private_notes. " +
-		"5) Opinion Conflicts (opinion_conflicts): If this source reveals a meaningful strategic, product, or GTM disagreement between two teammates or against an existing Master Book stance (even when neither violates hard compliance invariants), emit an opinion_conflicts entry with both positions, exact sources, stakeholder names, a neutral recommended synthesis, and a short clarifying question instead of silently overwriting either side. " +
-		"6) If the input definitively answers any open /board ticket ID, list that exact ticket ID in resolved_tickets. " +
-		"7) Promote ONLY concrete, high-leverage next tasks into promoted_tasks assigned to 'scout', 'builder', 'compiler', or 'coordinator'. " +
+		"2) Thematic Chapter Patches (book_patches): Maintain Master Book neatness by folding new verified facts cleanly INTO existing tables and narrative rather than stacking repetitive call addenda at the bottom. Emit surgical book_patches ONLY for verified factual additions, cross-chapter consistency syncs, or answering open /board gaps. When a standalone briefing chapter is also created, keep thematic book_patches concise and cross-link the briefing. Tag risk='low' for routine factual notes/dates; risk='high' for architectural, regulatory, or commercial updates. " +
+		"3) Cross-Briefing Continuity: Compare the new source against the provided latest Appendix G briefing. Explicitly connect follow-ups or surface meaningful strategic tensions in opinion_conflicts. " +
+		"4) Strictly follow STYLE_GUIDE prose standards: Strunk & White active voice, 12-20 word sentences, Markdown tables over nested bullets, zero inline parentheses, zero em dashes, zero scare quotes, zero backticks around prose/numbers/names. " +
+		"5) Keep immature, trivial, or strictly confidential internal organizational items OUT of new_chapters and book_patches; store them in private_notes. " +
+		"6) Opinion Conflicts (opinion_conflicts): If this source reveals a meaningful strategic, product, or GTM disagreement between two teammates or against an existing Master Book stance or the latest briefing (even when neither violates hard compliance invariants), emit an opinion_conflicts entry with both positions, exact sources, stakeholder names, a neutral recommended synthesis, and a short clarifying question instead of silently overwriting either side. " +
+		"7) If the input definitively answers any open /board ticket ID, list that exact ticket ID in resolved_tickets. " +
+		"8) Promote ONLY concrete, high-leverage next tasks into promoted_tasks assigned to 'scout', 'builder', 'compiler', or 'coordinator'. " +
 		"Respond ONLY with JSON matching: " +
 		"{\"new_chapters\":[{\"slug\":\"briefing-2026-12-16-topic\",\"title\":\"Briefing: Dec 16 Topic\",\"parent_slug\":\"appendix-g-alignment-and-archive-log\",\"part_title\":\"\",\"risk\":\"low|high\",\"citation\":\"string\",\"summary\":\"string\",\"content\":\"string\",\"ticket_id\":\"\"}]," +
 		"\"book_patches\":[{\"chapter\":\"slug\",\"risk\":\"low|high\",\"citation\":\"string\",\"old_text\":\"\",\"new_text\":\"string\",\"summary\":\"string\",\"ticket_id\":\"\"}]," +
@@ -1147,6 +1151,9 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 	}
 	if strings.TrimSpace(req.BookTOC) != "" {
 		fmt.Fprintf(&b, "\nMaster Book Table of Contents:\n%s\n", req.BookTOC)
+	}
+	if strings.TrimSpace(req.RecentBriefing) != "" {
+		fmt.Fprintf(&b, "\nMost Recent Appendix G Briefing (reconcile continuity and surface strategic tensions):\n%s\n", truncateRunes(strings.TrimSpace(req.RecentBriefing), 4500))
 	}
 	if strings.TrimSpace(req.TicketsSummary) != "" {
 		fmt.Fprintf(&b, "\nOpen /board gap tickets:\n%s\n", req.TicketsSummary)
@@ -1182,7 +1189,7 @@ func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.Ed
 			"bold lead-ins for bullets and first-column table labels only, " +
 			"ZERO inline parentheses (...), ZERO em dashes (—), ZERO scare quotes, ZERO inline backticks around prose, numbers, percentages, currencies, dates, or names, and ZERO body horizontal rules (---). " +
 			"Escape literal dollar signs in prose and tables as \\$ (for example \\$2M, \\$0.01) so KaTeX math rendering never triggers. " +
-			"Structure cleanly with: # Title, a single metadata line (Date, Source, Participants), ## 1. Executive Summary, structured analytical sections with Markdown tables, and a closing section on Strategic Implications and Action Items. " +
+			"Structure cleanly with: # Title, ONE single-line metadata header directly under the title (format: 'Weekday, Month DD, YYYY · Participants: Name 1, Name 2 · Author: Barbell AI Agent'; NEVER use a Call Overview metadata table), ## 1. Executive Summary, structured analytical sections with Markdown tables, outbound relative Markdown links (/chapters/<slug>) to relevant Master Book chapters from the TOC, explicit connection to the most recent briefing where relevant, and a closing section containing a Markdown Action Items table with columns | Action Item | Owner | Timing & Scope |. " +
 			"Ground EVERY number, name, and claim strictly in the provided source transcript. Output ONLY the finished Markdown with no code fence wrapper."
 	} else {
 		sysPrompt = "You are writing a concise, publication-grade Markdown section to append cleanly to an existing Master Book chapter. " +
@@ -1215,6 +1222,12 @@ func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.Ed
 	if strings.TrimSpace(req.StyleGuide) != "" {
 		fmt.Fprintf(&b, "\nMaster Book STYLE_GUIDE (obey every rule strictly):\n%s\n", truncateRunes(strings.TrimSpace(req.StyleGuide), 6000))
 	}
+	if strings.TrimSpace(req.BookTOC) != "" {
+		fmt.Fprintf(&b, "\nMaster Book Table of Contents (use valid /chapters/<slug> links):\n%s\n", truncateRunes(strings.TrimSpace(req.BookTOC), 3500))
+	}
+	if strings.TrimSpace(req.RecentBriefing) != "" {
+		fmt.Fprintf(&b, "\nMost Recent Appendix G Briefing (connect relevant strategic threads):\n%s\n", truncateRunes(strings.TrimSpace(req.RecentBriefing), 3500))
+	}
 	if strings.TrimSpace(req.ExistingChapter) != "" {
 		fmt.Fprintf(&b, "\nExisting target chapter excerpt (match style and avoid duplication):\n%s\n", truncateRunes(strings.TrimSpace(req.ExistingChapter), 9000))
 	}
@@ -1228,6 +1241,54 @@ func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.Ed
 		return "", err
 	}
 	return strings.TrimSpace(stripCodeFence(out)), nil
+}
+
+// DraftSurgicalPatch integrates newly verified facts directly into an existing Master Book chapter's live
+// tables or narrative via an exact verbatim old_text -> new_text replacement (only falling back to empty old_text
+// append when no existing section or table can absorb the update cleanly).
+func (c *Compiler) DraftSurgicalPatch(ctx context.Context, req orchestrator.EditorialDraftRequest) (orchestrator.SurgicalPatchResult, error) {
+	if c.client == nil {
+		return orchestrator.SurgicalPatchResult{}, ErrNotConfigured
+	}
+	sysPrompt := "You are a senior technical editor integrating newly verified field evidence into an existing Master Book chapter. " +
+		"PREFER surgical in-place integration over stacking a new subsection at the bottom: locate the exact existing table, bullet list, or narrative paragraph in ExistingChapter where the new evidence belongs, copy that verbatim contiguous block into old_text, and write the cleanly updated block (preserving existing verified facts while adding the new signal and relative /chapters/... cross-link) in new_text. " +
+		"Only leave old_text empty (appending a concise new ### section) if no existing section in the chapter fits the update. " +
+		"Strictly obey STYLE_GUIDE: Strunk & White active voice, 12-20 word sentences, bold lead-ins only, zero inline parentheses, zero em dashes, zero scare quotes, zero inline backticks around prose/numbers/names, escape literal dollar signs as \\$ (e.g. \\$2M), and no duplicate Source: footer. " +
+		"Respond ONLY with JSON: {\"old_text\":\"verbatim excerpt from ExistingChapter or empty string\",\"new_text\":\"updated Markdown replacement\"}."
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Target chapter slug: %s\nSource title: %s\n", strings.TrimSpace(req.Slug), strings.TrimSpace(req.Title))
+	if strings.TrimSpace(req.EventDate) != "" {
+		fmt.Fprintf(&b, "Exact event date: %s\n", strings.TrimSpace(req.EventDate))
+	}
+	if strings.TrimSpace(req.Summary) != "" {
+		fmt.Fprintf(&b, "Editorial intent: %s\n", strings.TrimSpace(req.Summary))
+	}
+	if len(req.RelatedLinks) > 0 {
+		fmt.Fprintf(&b, "Related Master Book URLs to cross-link: %s\n", strings.Join(req.RelatedLinks, ", "))
+	}
+	if strings.TrimSpace(req.StyleGuide) != "" {
+		fmt.Fprintf(&b, "\nSTYLE_GUIDE:\n%s\n", truncateRunes(strings.TrimSpace(req.StyleGuide), 4500))
+	}
+	if strings.TrimSpace(req.ExistingChapter) != "" {
+		fmt.Fprintf(&b, "\nExistingChapter (copy old_text verbatim from here when editing in place):\n%s\n", truncateRunes(strings.TrimSpace(req.ExistingChapter), 18000))
+	}
+	if strings.TrimSpace(req.DraftSeed) != "" {
+		fmt.Fprintf(&b, "\nPass-1 proposed update:\n%s\n", truncateRunes(strings.TrimSpace(req.DraftSeed), 3000))
+	}
+	fmt.Fprintf(&b, "\nVerified source material:\n%s", truncateRunes(strings.TrimSpace(req.RawContent), 80000))
+
+	raw, err := c.client.GenerateWithThinking(ctx, c.client.cfg.NeonModel, "HIGH", sysPrompt, b.String(), "", nil, true)
+	if err != nil {
+		return orchestrator.SurgicalPatchResult{}, err
+	}
+	var parsed orchestrator.SurgicalPatchResult
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return orchestrator.SurgicalPatchResult{}, fmt.Errorf("vertex surgical patch parse: %w", err)
+	}
+	parsed.OldText = strings.TrimSpace(parsed.OldText)
+	parsed.NewText = strings.TrimSpace(stripCodeFence(parsed.NewText))
+	return parsed, nil
 }
 
 func stripCodeFence(s string) string {
