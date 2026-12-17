@@ -64,6 +64,7 @@ func ParseICS(raw string) (Event, error) {
 	ev.RawICS = raw
 	ev.Method = MethodRequest
 	inEvent := false
+	inAlarm := false
 	seenCal := false
 	seenEvent := false
 	seenAtt := make(map[string]struct{})
@@ -80,6 +81,15 @@ func ParseICS(raw string) (Event, error) {
 			continue
 		case "END:VEVENT":
 			inEvent = false
+			continue
+		case "BEGIN:VALARM":
+			inAlarm = true
+			continue
+		case "END:VALARM":
+			inAlarm = false
+			continue
+		}
+		if inAlarm {
 			continue
 		}
 

@@ -24,6 +24,12 @@ func TestParseICSBuildReplyAndFeed(t *testing.T) {
 		"ORGANIZER;CN=Alice Smith:mailto:alice@example.com",
 		"ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:desk@example.com",
 		"ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.com",
+		"BEGIN:VALARM",
+		"ACTION:DISPLAY",
+		"DESCRIPTION:This is an event reminder",
+		"SUMMARY:Alarm notification",
+		"TRIGGER:-P0DT0H10M0S",
+		"END:VALARM",
 		"END:VEVENT",
 		"END:VCALENDAR",
 	}, "\r\n")

@@ -403,9 +403,15 @@ func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.Use
 	}
 
 	meetings, _ := o.store.ListMeetings(ctx, "scheduled")
+	loc := time.UTC
+	if user.Timezone != "" {
+		if loaded, err := time.LoadLocation(user.Timezone); err == nil {
+			loc = loaded
+		}
+	}
 	var mb strings.Builder
 	for _, m := range meetings {
-		fmt.Fprintf(&mb, "- %s at %s (%s)\n", m.Summary, m.StartUTC.UTC().Format("2006-01-02 15:04 UTC"), m.MeetingURL)
+		fmt.Fprintf(&mb, "- %s at %s (%s)\n", m.Summary, m.StartUTC.In(loc).Format("2006-01-02 3:04 PM MST"), m.MeetingURL)
 	}
 
 	var gb strings.Builder
