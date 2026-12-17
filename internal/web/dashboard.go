@@ -335,6 +335,13 @@ func (d *Dashboard) handleDecide(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		decided, err = d.orch.ReviewGroupPostApproval(r.Context(), aprID, action, editedBody, targetChatID, reason, adminID)
+	} else if rawDelivery := strings.TrimSpace(r.FormValue("delivery_chat_id")); rawDelivery != "" {
+		deliveryChatID, pErr := strconv.ParseInt(rawDelivery, 10, 64)
+		if pErr != nil {
+			http.Redirect(w, r, "/?err="+url.QueryEscape("Invalid delivery channel ID"), http.StatusSeeOther)
+			return
+		}
+		decided, err = d.orch.ReviewOutreachApproval(r.Context(), aprID, action, editedBody, editedOpts, deliveryChatID, reason, adminID)
 	} else {
 		decided, err = d.orch.ReviewApprovalWithOptions(r.Context(), aprID, action, editedBody, editedOpts, reason, adminID)
 	}
@@ -614,6 +621,15 @@ const dashboardHTML = `<!doctype html>
         <select name="target_chat_id" style="width:100%;padding:9px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;background:#fff;margin-bottom:8px">
           {{range $.ApprovalGroups}}
           <option value="{{.ChatID}}" {{if eq .ChatID $target}}selected{{end}}>{{.Name}}{{if .Audience}} — {{.Audience}}{{end}}</option>
+          {{end}}
+        </select>
+        {{end}}
+        {{if and .ShowOptions $.ApprovalGroups}}
+        <label>Delivery Channel (1:1 DM or Group with @mention and one-tap buttons)</label>
+        <select name="delivery_chat_id" style="width:100%;padding:9px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;background:#fff;margin-bottom:8px">
+          <option value="0" selected>1:1 Direct Message to {{.Recipient}}</option>
+          {{range $.ApprovalGroups}}
+          <option value="{{.ChatID}}">Group: {{.Name}} (@mention + buttons)</option>
           {{end}}
         </select>
         {{end}}

@@ -706,6 +706,27 @@ func (s *Store) DecideApprovalFull(ctx context.Context, id, status string, decid
 	return nil
 }
 
+// ReopenApproval rolls an approved item back to pending when downstream delivery fails
+// (for example, Telegram 400 chat not found) so undelivered drafts stay visible in the inbox.
+func (s *Store) ReopenApproval(ctx context.Context, id, reason string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE approvals SET
+			status='pending',
+			decided_by=0,
+			decision_reason=?,
+			decided_at=''
+		WHERE id=? AND status='approved'
+	`, reason, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) RecordOutbound(ctx context.Context, userID int64, channel, kind, dayKey string) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO outbound_log(id, user_id, channel, kind, day_key, created_at)

@@ -401,7 +401,7 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 	}
 	msg := upd.Message
 
-	// Silent group observation path: store only, strictly zero outbound replies.
+	// Silent group observation path: store only, strictly zero unsolicited outbound replies.
 	if msg.Chat.ID < 0 || o.wl.IsSilentGroup(msg.Chat.ID) {
 		raw, _ := json.Marshal(msg)
 		_, err := o.store.RecordEvent(ctx, store.Event{
@@ -412,6 +412,36 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 			PayloadJSON: string(raw),
 		})
 		o.log.Info("scout recorded silent group event", "chat_id", msg.Chat.ID)
+		// If a whitelisted teammate directly replies to one of our bot's group questions inside an approval-gated group,
+		// quietly capture their answer into working memory and Compiler without posting an unapproved group reply.
+		if _, isApprovalGroup := o.wl.LookupApprovalGroup(msg.Chat.ID); isApprovalGroup &&
+			msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil && msg.ReplyToMessage.From.IsBot {
+			if repUser, ok := o.lookupUser(ctx, senderID(msg)); ok {
+				replyText := strings.TrimSpace(msg.Text)
+				if replyText == "" {
+					replyText = strings.TrimSpace(msg.Caption)
+				}
+				if replyText != "" {
+					promptCtx := truncateRunes(strings.TrimSpace(msg.ReplyToMessage.Text), 300)
+					_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+						ActorID:    repUser.TelegramID,
+						EventType:  "group_reply_captured",
+						BeforeText: promptCtx,
+						AfterText:  replyText,
+						Decision:   "captured",
+					})
+					_, _ = o.store.CreatePrivateNote(ctx, store.PrivateNote{
+						OwnerUserID: repUser.TelegramID,
+						SourceKind:  "telegram_group_reply",
+						SourceRef:   fmt.Sprintf("chat:%d:msg:%d", msg.Chat.ID, msg.MessageID),
+						Sensitivity: "working_draft",
+						Content:     fmt.Sprintf("%s replied in group to bot prompt (%s): %s", repUser.DisplayName, promptCtx, replyText),
+					})
+					_, _ = o.CompileAndApply(ctx, "telegram_group_reply", fmt.Sprintf("chat:%d:msg:%d", msg.Chat.ID, msg.MessageID), repUser.TelegramID, "Group Reply", fmt.Sprintf("Prompt: %s\n%s replied: %s", promptCtx, repUser.DisplayName, replyText))
+					o.notifyAdminsInfo(ctx, fmt.Sprintf("[Group Reply] %s answered bot prompt: %s", repUser.DisplayName, truncateRunes(replyText, 180)))
+				}
+			}
+		}
 		return err
 	}
 
@@ -854,9 +884,13 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 			idx, idxErr := strconv.Atoi(idxStr)
 			if idxErr == nil && idx >= 0 {
 				var ticketID, promptBody, chosen string
+				var expectedOwnerID int64
 				if apr, aErr := o.store.GetApproval(ctx, refID); aErr == nil {
 					ticketID = apr.TicketID
 					promptBody = apr.Body
+					if apr.TargetUserID > 0 {
+						expectedOwnerID = apr.TargetUserID
+					}
 					opts := parseProactiveDMOptions(apr.MetadataJSON)
 					if idx < len(opts) {
 						chosen = opts[idx]
@@ -869,6 +903,36 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 					}
 				}
 				if chosen != "" {
+					inGroup := cb.Message != nil && cb.Message.Chat.ID < 0
+					isPeerInput := inGroup && expectedOwnerID > 0 && user.TelegramID != expectedOwnerID && user.Tier != config.TierPilotAdmin
+					if isPeerInput {
+						ownerName := fmt.Sprintf("#%d", expectedOwnerID)
+						if ownerUser, ok := o.lookupUser(ctx, expectedOwnerID); ok {
+							ownerName = ownerUser.Honorific
+							if ownerName == "" {
+								ownerName = ownerUser.DisplayName
+							}
+						}
+						_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+							TicketID:   ticketID,
+							ActorID:    user.TelegramID,
+							EventType:  "group_button_peer_input",
+							BeforeText: promptBody,
+							AfterText:  fmt.Sprintf("%s selected %q (intended owner: %s)", user.DisplayName, chosen, ownerName),
+							Decision:   "peer_note:" + chosen,
+						})
+						_, _ = o.store.CreatePrivateNote(ctx, store.PrivateNote{
+							OwnerUserID: user.TelegramID,
+							SourceKind:  "group_button_peer_input",
+							SourceRef:   refID,
+							Sensitivity: "working_draft",
+							ChapterHint: ticketID,
+							Content:     fmt.Sprintf("%s tapped %q on %s question: %s", user.DisplayName, chosen, ownerName, truncateRunes(promptBody, 220)),
+						})
+						o.notifyAdminsInfo(ctx, fmt.Sprintf("[Group Peer Input] %s tapped %q on %s's question (%s)", user.DisplayName, chosen, ownerName, ticketID))
+						_ = o.tg.AnswerCallback(ctx, cb.ID, fmt.Sprintf("%s 님 의견으로 기록했습니다. 최종 확인은 %s 님께 유지합니다.", user.DisplayName, ownerName))
+						return nil
+					}
 					_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 						TicketID:   ticketID,
 						ActorID:    user.TelegramID,
@@ -886,6 +950,7 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 						_ = o.store.UpdateTicketStatus(ctx, ticketID, "resolved", fmt.Sprintf("%s selected: %s", user.DisplayName, chosen))
 					}
 					_, _ = o.CompileAndApply(ctx, "telegram_option_reply", refID, user.TelegramID, ticketID, fmt.Sprintf("%s answered %q to question: %s", user.DisplayName, chosen, promptBody))
+					o.notifyAdminsInfo(ctx, fmt.Sprintf("[Button Reply] %s selected %q (%s)", user.DisplayName, chosen, ticketID))
 					_ = o.tg.AnswerCallback(ctx, cb.ID, "기록되었습니다: "+chosen)
 					return nil
 				}
@@ -947,6 +1012,13 @@ func (o *Orchestrator) ReviewApproval(ctx context.Context, aprID, action, edited
 // ReviewApprovalWithOptions approves or rejects a pending approval, updating both edited message body
 // and custom one-tap button options before dispatching approved proactive DMs.
 func (o *Orchestrator) ReviewApprovalWithOptions(ctx context.Context, aprID, action, editedBody string, editedOptions []string, reason string, actorID int64) (store.Approval, error) {
+	return o.ReviewOutreachApproval(ctx, aprID, action, editedBody, editedOptions, 0, reason, actorID)
+}
+
+// ReviewOutreachApproval approves or rejects a pending approval, optionally routing a proactive_dm into an
+// approval-gated Telegram group chat with @mention and inline one-tap buttons (preserving apr.TargetUserID
+// as the authoritative owner for hybrid callback attribution) and rolling back to pending if Telegram send fails.
+func (o *Orchestrator) ReviewOutreachApproval(ctx context.Context, aprID, action, editedBody string, editedOptions []string, deliveryChatID int64, reason string, actorID int64) (store.Approval, error) {
 	apr, err := o.store.GetApproval(ctx, aprID)
 	if err != nil {
 		return store.Approval{}, err
@@ -962,7 +1034,10 @@ func (o *Orchestrator) ReviewApprovalWithOptions(ctx context.Context, aprID, act
 	if apr.Kind == "proactive_dm" && len(editedOptions) > 0 {
 		cleanOpts := sanitizeOptions(editedOptions)
 		if len(cleanOpts) > 0 {
-			if b, mErr := json.Marshal(ProactiveDMMeta{Options: cleanOpts}); mErr == nil {
+			var existingMeta ProactiveDMMeta
+			_ = json.Unmarshal([]byte(apr.MetadataJSON), &existingMeta)
+			existingMeta.Options = cleanOpts
+			if b, mErr := json.Marshal(existingMeta); mErr == nil {
 				metaOverride = string(b)
 				apr.MetadataJSON = metaOverride
 			}
@@ -1003,27 +1078,65 @@ func (o *Orchestrator) ReviewApprovalWithOptions(ctx context.Context, aprID, act
 		})
 	}
 
+	rollbackPending := func(sendErr error) (store.Approval, error) {
+		_ = o.store.ReopenApproval(ctx, aprID, "Send failed: "+truncateRunes(sendErr.Error(), 200))
+		apr.Status = "pending"
+		return apr, sendErr
+	}
+
 	switch {
 	case status == "approved" && apr.Kind == "proactive_dm":
 		opts := parseProactiveDMOptions(apr.MetadataJSON)
-		markup := buildOutreachMarkup(apr.ID, opts)
-		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
-			ChatID:          apr.TargetUserID,
-			Kind:            policy.KindProactiveQuestion,
-			Text:            apr.Body,
-			AdminPreApprove: true,
-		}, markup)
-		if err != nil {
-			return apr, err
+		if deliveryChatID < 0 {
+			if _, ok := o.wl.LookupApprovalGroup(deliveryChatID); !ok {
+				return rollbackPending(policy.ErrSilentGroupWriteBlocked)
+			}
+			sendText := apr.Body
+			if targetUser, ok := o.lookupUser(ctx, apr.TargetUserID); ok && strings.TrimSpace(targetUser.Handle) != "" {
+				handle := strings.TrimSpace(targetUser.Handle)
+				if !strings.HasPrefix(handle, "@") {
+					handle = "@" + handle
+				}
+				if !strings.Contains(strings.ToLower(sendText), strings.ToLower(handle)) {
+					sendText = handle + " " + sendText
+				}
+			}
+			markup := buildGroupOutreachMarkup(apr.ID, opts)
+			dec, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+				ChatID:          deliveryChatID,
+				Kind:            policy.KindGroupRecap,
+				Text:            sendText,
+				AdminPreApprove: true,
+			}, markup)
+			if err != nil {
+				return rollbackPending(err)
+			}
+			if !dec.Allow {
+				return rollbackPending(fmt.Errorf("blocked by policy: %s", dec.Reason))
+			}
+		} else {
+			markup := buildOutreachMarkup(apr.ID, opts)
+			dec, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+				ChatID:          apr.TargetUserID,
+				Kind:            policy.KindProactiveQuestion,
+				Text:            apr.Body,
+				AdminPreApprove: true,
+			}, markup)
+			if err != nil {
+				return rollbackPending(err)
+			}
+			if !dec.Allow {
+				return rollbackPending(fmt.Errorf("blocked by policy: %s", dec.Reason))
+			}
 		}
 		if apr.TicketID != "" {
 			_ = o.store.UpdateTicketStatus(ctx, apr.TicketID, "awaiting_reply", "")
 		}
 	case status == "approved" && apr.Kind == "group_post":
 		if _, ok := o.wl.LookupApprovalGroup(apr.TargetUserID); !ok {
-			return apr, policy.ErrSilentGroupWriteBlocked
+			return rollbackPending(policy.ErrSilentGroupWriteBlocked)
 		}
-		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+		dec, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 			ChatID:          apr.TargetUserID,
 			Kind:            policy.KindGroupRecap,
 			Text:            apr.Body,
@@ -1031,7 +1144,10 @@ func (o *Orchestrator) ReviewApprovalWithOptions(ctx context.Context, aprID, act
 			AdminPreApprove: true,
 		}, nil)
 		if err != nil {
-			return apr, err
+			return rollbackPending(err)
+		}
+		if !dec.Allow {
+			return rollbackPending(fmt.Errorf("blocked by policy: %s", dec.Reason))
 		}
 	case apr.Kind == "onboarding":
 		if err := o.completeOnboardingApproval(ctx, apr, status, actorID); err != nil {
@@ -1300,6 +1416,20 @@ func buildOutreachMarkup(refID string, options []string) *telegram.InlineKeyboar
 	rows = append(rows, []telegram.InlineKeyboardButton{
 		{Text: "7일 알림 끄기", CallbackData: "mute7d"},
 	})
+	return &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func buildGroupOutreachMarkup(refID string, options []string) *telegram.InlineKeyboardMarkup {
+	opts := sanitizeOptions(options)
+	if len(opts) == 0 {
+		opts = []string{"확인 완료", "추가 확인 필요"}
+	}
+	rows := make([][]telegram.InlineKeyboardButton, 0, len(opts))
+	for i, label := range opts {
+		rows = append(rows, []telegram.InlineKeyboardButton{
+			{Text: label, CallbackData: fmt.Sprintf("opt:%s:%d", refID, i)},
+		})
+	}
 	return &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 

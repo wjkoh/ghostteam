@@ -34,13 +34,14 @@ type Update struct {
 }
 
 type Message struct {
-	MessageID int64  `json:"message_id"`
-	From      *User  `json:"from,omitempty"`
-	Chat      Chat   `json:"chat"`
-	Text      string `json:"text,omitempty"`
-	Caption   string `json:"caption,omitempty"`
-	Voice     *Voice `json:"voice,omitempty"`
-	Date      int64  `json:"date"`
+	MessageID      int64    `json:"message_id"`
+	From           *User    `json:"from,omitempty"`
+	Chat           Chat     `json:"chat"`
+	ReplyToMessage *Message `json:"reply_to_message,omitempty"`
+	Text           string   `json:"text,omitempty"`
+	Caption        string   `json:"caption,omitempty"`
+	Voice          *Voice   `json:"voice,omitempty"`
+	Date           int64    `json:"date"`
 }
 
 type Voice struct {
@@ -65,6 +66,7 @@ type CallbackQuery struct {
 
 type User struct {
 	ID        int64  `json:"id"`
+	IsBot     bool   `json:"is_bot,omitempty"`
 	Username  string `json:"username,omitempty"`
 	FirstName string `json:"first_name,omitempty"`
 }

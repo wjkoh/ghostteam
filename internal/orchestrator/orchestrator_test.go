@@ -23,11 +23,13 @@ import (
 )
 
 type fakeTG struct {
-	pol   *policy.Engine
-	store *store.Store
-	sent  []policy.TelegramRequest
-	acks  []string
-	files map[string][]byte
+	pol     *policy.Engine
+	store   *store.Store
+	sent    []policy.TelegramRequest
+	markups []*telegram.InlineKeyboardMarkup
+	acks    []string
+	files   map[string][]byte
+	sendErr error
 }
 
 func (f *fakeTG) DownloadFile(_ context.Context, fileID string) ([]byte, string, error) {
@@ -37,13 +39,17 @@ func (f *fakeTG) DownloadFile(_ context.Context, fileID string) ([]byte, string,
 	return []byte("OggS-default"), "audio/ogg", nil
 }
 
-func (f *fakeTG) SendMessage(ctx context.Context, req policy.TelegramRequest, _ *telegram.InlineKeyboardMarkup) (policy.Decision, error) {
+func (f *fakeTG) SendMessage(ctx context.Context, req policy.TelegramRequest, markup *telegram.InlineKeyboardMarkup) (policy.Decision, error) {
 	dec, err := f.pol.CheckTelegramSend(ctx, req)
 	if err != nil {
 		return dec, err
 	}
 	if dec.Allow {
+		if f.sendErr != nil {
+			return dec, f.sendErr
+		}
 		f.sent = append(f.sent, req)
+		f.markups = append(f.markups, markup)
 		if req.Kind == policy.KindProactiveQuestion && dec.DayKey != "" {
 			_ = f.store.RecordOutbound(ctx, req.ChatID, "telegram", string(req.Kind), dec.DayKey)
 		}
@@ -2168,5 +2174,171 @@ func TestOutreachImportanceDecisionThresholdGatesAllPaths(t *testing.T) {
 	})
 	if err != nil || highRes["status"] != "queued_for_admin_approval" {
 		t.Fatalf("expected critical agent outreach queued, got %+v err=%v", highRes, err)
+	}
+}
+
+func TestGroupMentionButtonsHybridOwnerAndSendRollback(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -99010, Name: "Pilot Test Group", Mode: config.ModeApprovalGatedPost, Audience: "Internal test"},
+	}
+	for i := range wl.Users {
+		if wl.Users[i].TelegramID == 10002 {
+			wl.Users[i].Handle = "@bob_exec"
+		}
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "group_mention.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+	})
+	ctx := context.Background()
+	if _, err := orch.SeedInitialGaps(ctx); err != nil {
+		t.Fatalf("SeedInitialGaps: %v", err)
+	}
+
+	metaBytes, _ := json.Marshal(ProactiveDMMeta{
+		Options: []string{"직접 송금 가능", "내부 확인 중"},
+	})
+	aprID, err := st.CreateApproval(ctx, store.Approval{
+		Kind:         "proactive_dm",
+		TargetUserID: 10002,
+		TicketID:     "T1-001",
+		Body:         "Bob님, PB 직접 송금 규칙 확인 부탁드립니다.",
+		MetadataJSON: string(metaBytes),
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+
+	// 1. Failed DM send (e.g. Telegram 400 chat not found) rolls approval back to pending.
+	tg.sendErr = errors.New(`telegram sendMessage status 400: {"ok":false,"error_code":400,"description":"Bad Request: chat not found"}`)
+	if _, err := orch.ReviewOutreachApproval(ctx, aprID, "approve", "", nil, 0, "", 10001); err == nil {
+		t.Fatal("expected error when Telegram send fails")
+	}
+	afterFail, err := st.GetApproval(ctx, aprID)
+	if err != nil || afterFail.Status != "pending" {
+		t.Fatalf("expected failed approval rolled back to pending, got status=%q err=%v", afterFail.Status, err)
+	}
+	tg.sendErr = nil
+
+	// 2. Delivering to an unlisted/silent group fails closed and rolls back to pending.
+	if _, err := orch.ReviewOutreachApproval(ctx, aprID, "approve", "", nil, -1001000001, "", 10001); !errors.Is(err, policy.ErrSilentGroupWriteBlocked) {
+		t.Fatalf("expected ErrSilentGroupWriteBlocked for silent group delivery, got %v", err)
+	}
+	afterSilent, _ := st.GetApproval(ctx, aprID)
+	if afterSilent.Status != "pending" {
+		t.Fatalf("expected approval still pending after silent group block, got %q", afterSilent.Status)
+	}
+
+	// 3. Delivering to an approval-gated group prepends @bob_exec and sends option buttons without mute7d.
+	decided, err := orch.ReviewOutreachApproval(ctx, aprID, "approve", "", nil, -99010, "", 10001)
+	if err != nil || decided.Status != "approved" {
+		t.Fatalf("ReviewOutreachApproval group delivery: %v (status=%q)", err, decided.Status)
+	}
+	if len(tg.sent) != 1 || tg.sent[0].ChatID != -99010 || !strings.HasPrefix(tg.sent[0].Text, "@bob_exec ") {
+		t.Fatalf("expected @bob_exec mention in approval-gated group -99010, got %+v", tg.sent)
+	}
+	if len(tg.markups) != 1 || tg.markups[0] == nil || len(tg.markups[0].InlineKeyboard) != 2 {
+		t.Fatalf("expected 2 group option rows without mute7d, got %+v", tg.markups)
+	}
+	for _, row := range tg.markups[0].InlineKeyboard {
+		for _, btn := range row {
+			if strings.HasPrefix(btn.CallbackData, "mute7d") {
+				t.Fatalf("group outreach must not include personal mute7d button: %+v", btn)
+			}
+		}
+	}
+
+	// 4. Hybrid callback: another whitelisted teammate (10003) clicking in group records peer input and keeps ticket open.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		CallbackQuery: &telegram.CallbackQuery{
+			ID:      "cb_peer",
+			From:    telegram.User{ID: 10003},
+			Message: &telegram.Message{Chat: telegram.Chat{ID: -99010, Type: "supergroup"}},
+			Data:    "opt:" + aprID + ":1",
+		},
+	}); err != nil {
+		t.Fatalf("peer callback: %v", err)
+	}
+	ticketAfterPeer, err := st.GetTicket(ctx, "T1-001")
+	if err != nil || ticketAfterPeer.Status == "resolved" {
+		t.Fatalf("peer click must NOT resolve ticket for named owner, got status=%q err=%v", ticketAfterPeer.Status, err)
+	}
+	peerNotes, err := st.ListPrivateNotesForUser(ctx, 10003, false, 10)
+	if err != nil {
+		t.Fatalf("ListPrivateNotesForUser: %v", err)
+	}
+	foundPeerNote := false
+	for _, n := range peerNotes {
+		if n.SourceKind == "group_button_peer_input" && n.OwnerUserID == 10003 {
+			foundPeerNote = true
+		}
+	}
+	if !foundPeerNote {
+		t.Fatalf("expected group_button_peer_input private note for peer 10003, got %+v", peerNotes)
+	}
+
+	// 5. Named owner (10002) clicking in group resolves the ticket authoritatively.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		CallbackQuery: &telegram.CallbackQuery{
+			ID:      "cb_owner",
+			From:    telegram.User{ID: 10002},
+			Message: &telegram.Message{Chat: telegram.Chat{ID: -99010, Type: "supergroup"}},
+			Data:    "opt:" + aprID + ":0",
+		},
+	}); err != nil {
+		t.Fatalf("owner callback: %v", err)
+	}
+	ticketAfterOwner, err := st.GetTicket(ctx, "T1-001")
+	if err != nil || ticketAfterOwner.Status != "resolved" {
+		t.Fatalf("owner click must resolve ticket T1-001, got status=%q err=%v", ticketAfterOwner.Status, err)
+	}
+
+	// 6. Direct Telegram reply to bot message in approval-gated group captures note silently (zero group replies).
+	sentBeforeReply := len(tg.sent)
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			MessageID: 77,
+			Chat:      telegram.Chat{ID: -99010, Type: "supergroup"},
+			From:      &telegram.User{ID: 10002},
+			Text:      "확인했습니다. PB 직접 송금 가능합니다.",
+			ReplyToMessage: &telegram.Message{
+				MessageID: 76,
+				From:      &telegram.User{ID: 999999, IsBot: true, Username: "ghostteam_bot"},
+				Text:      "@bob_exec Bob님, PB 직접 송금 규칙 확인 부탁드립니다.",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("group thread reply: %v", err)
+	}
+	for _, m := range tg.sent[sentBeforeReply:] {
+		if m.ChatID == -99010 {
+			t.Fatalf("group reply capture must never post unsolicited reply into group, got %+v", m)
+		}
+	}
+	replyNotes, _ := st.ListPrivateNotesForUser(ctx, 10002, false, 10)
+	foundReplyNote := false
+	for _, n := range replyNotes {
+		if n.SourceKind == "telegram_group_reply" && strings.Contains(n.Content, "PB 직접 송금 가능합니다") {
+			foundReplyNote = true
+		}
+	}
+	if !foundReplyNote {
+		t.Fatalf("expected telegram_group_reply note captured silently, got %+v", replyNotes)
 	}
 }
