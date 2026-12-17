@@ -485,3 +485,49 @@ func TestVertexSelfImprovementPanelAndGroupRecapLiveRoster(t *testing.T) {
 		t.Fatalf("expected live_members prompt and >1200-char balanced HTML recap, saw=%v routed=%+v", sawLiveMembers, routed)
 	}
 }
+
+func TestCompilerReferenceStubPromptsInPass1AndPass2(t *testing.T) {
+	var seenPass1Stub, seenPass2Stub bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rawBody, _ := json.Marshal(body)
+		s := string(rawBody)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(s, "Reference Stub") && strings.Contains(s, "Knowledge Compiler") {
+			seenPass1Stub = true
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"book_patches\":[{\"chapter\":\"07-backlog\",\"risk\":\"low\",\"citation\":\"Chat\",\"summary\":\"Reference Stub for external benchmark\",\"new_text\":\"Placeholder\"}],\"private_notes\":[{\"sensitivity\":\"working_draft\",\"chapter_hint\":\"07-backlog\",\"content\":\"Full breakdown\"}]}"}]}}]}`))
+			return
+		}
+		if strings.Contains(s, "REFERENCE STUB SAFETY") {
+			seenPass2Stub = true
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"old_text\":\"\",\"new_text\":\"| **Acme Advisor** | Sanitized summary | Placeholder; ask AI agent to expand on request. |\"}"}]}}]}`))
+			return
+		}
+		http.Error(w, "missing reference stub instructions", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL})
+	cli.SetHTTPClient(srv.Client())
+	comp := NewCompiler(cli)
+	ctx := context.Background()
+
+	res, err := comp.CompileKnowledge(ctx, orchestrator.CompileKnowledgeRequest{
+		SourceKind: "telegram_group_digest",
+		SourceRef:  "chat:-1",
+		RawContent: "Shared confidential 66-page MFO reference deck for long-term future scope.",
+	})
+	if err != nil || !seenPass1Stub || len(res.BookPatches) != 1 {
+		t.Fatalf("Pass-1 Reference Stub check failed: seen=%v res=%+v err=%v", seenPass1Stub, res, err)
+	}
+	patch, err := comp.DraftSurgicalPatch(ctx, orchestrator.EditorialDraftRequest{
+		Slug:       "07-backlog",
+		Title:      "External Benchmark",
+		Summary:    "Reference Stub for external benchmark",
+		RawContent: "Confidential client balance sheet $143,000",
+	})
+	if err != nil || !seenPass2Stub || !strings.Contains(patch.NewText, "ask AI agent to expand") {
+		t.Fatalf("Pass-2 Reference Stub safety check failed: seen=%v patch=%+v err=%v", seenPass2Stub, patch, err)
+	}
+}
