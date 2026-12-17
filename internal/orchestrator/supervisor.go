@@ -1505,6 +1505,12 @@ func (o *Orchestrator) hasUpcomingMatchingMeeting(ctx context.Context, topic str
 // each teammate's configured interests (via gemini-decision-2 when enabled, >= 0.85 threshold, never DMing
 // never_dm_observer_only or snoozed users) and queues crisp one-tap approval drafts on the web dashboard.
 func (o *Orchestrator) NotifyInterestedTeammates(ctx context.Context, sourceKind, sourceRef, title, summary, linkURL string) int {
+	return o.NotifyInterestedTeammatesExcluding(ctx, sourceKind, sourceRef, title, summary, linkURL, nil)
+}
+
+// NotifyInterestedTeammatesExcluding matches interested teammates while skipping anyone who already
+// attended the meeting (preventing redundant 1:1 meeting summary DMs to live attendees).
+func (o *Orchestrator) NotifyInterestedTeammatesExcluding(ctx context.Context, sourceKind, sourceRef, title, summary, linkURL string, excludeParticipants []string) int {
 	if strings.TrimSpace(summary) == "" {
 		return 0
 	}
@@ -1524,6 +1530,10 @@ func (o *Orchestrator) NotifyInterestedTeammates(ctx context.Context, sourceKind
 		}
 		// Never notify the author about their own Master Book commit.
 		if sourceKind == "master_book_change" && matchesAuthorEmail(summary, user.Emails) {
+			continue
+		}
+		// Never send a redundant 1:1 meeting summary DM to someone who attended the meeting live.
+		if len(excludeParticipants) > 0 && matchesMeetingParticipant(user, excludeParticipants) {
 			continue
 		}
 
@@ -2154,4 +2164,80 @@ func (o *Orchestrator) appendBriefingToArchiveLog(ctx context.Context, slug, tit
 		}
 	}
 	_ = o.book.PatchChapter(ctx, archiveSlug, fmt.Sprintf("ghostteam(compiler): index %s in Appendix G log", slug), newRow)
+}
+
+func matchesMeetingParticipant(user config.User, participants []string) bool {
+	var userTokens []string
+	addToken := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if len([]rune(s)) >= 2 {
+			userTokens = append(userTokens, s)
+		}
+	}
+	addToken(user.DisplayName)
+	addToken(strings.TrimPrefix(user.Handle, "@"))
+	for _, e := range user.Emails {
+		local := strings.ToLower(strings.TrimSpace(e))
+		if idx := strings.IndexByte(local, '@'); idx > 0 {
+			local = local[:idx]
+		}
+		addToken(local)
+		parts := strings.FieldsFunc(local, func(r rune) bool { return r == '.' || r == '_' || r == '-' })
+		if len(parts) >= 2 {
+			addToken(parts[0] + " " + parts[len(parts)-1])
+		}
+	}
+	if li := strings.ToLower(strings.TrimSpace(user.LinkedInURL)); li != "" {
+		if idx := strings.Index(li, "/in/"); idx >= 0 {
+			slug := strings.Trim(li[idx+4:], "/")
+			parts := strings.Split(slug, "-")
+			if len(parts) >= 2 && len(parts[0]) >= 3 {
+				addToken(parts[0] + " " + parts[len(parts)-1])
+			}
+		}
+	}
+	for _, rawP := range participants {
+		p := strings.ToLower(strings.TrimSpace(rawP))
+		if p == "" || strings.Contains(p, "notetaker") {
+			continue
+		}
+		pNoSpace := strings.ReplaceAll(p, " ", "")
+		for _, tok := range userTokens {
+			tokNoSpace := strings.ReplaceAll(tok, " ", "")
+			if p == tok || strings.Contains(p, tok) || (len([]rune(tokNoSpace)) >= 4 && strings.Contains(pNoSpace, tokNoSpace)) {
+				return true
+			}
+			if strings.Contains(tok, ".") {
+				dotParts := strings.Split(tok, ".")
+				allMatch := len(dotParts) >= 2
+				for _, dp := range dotParts {
+					if len(dp) < 2 || !strings.Contains(p, dp) {
+						allMatch = false
+						break
+					}
+				}
+				if allMatch {
+					return true
+				}
+			}
+		}
+		pFields := strings.Fields(p)
+		if len(pFields) >= 2 {
+			first, last := pFields[0], pFields[len(pFields)-1]
+			for _, e := range user.Emails {
+				local := strings.ToLower(strings.TrimSpace(e))
+				if idx := strings.IndexByte(local, '@'); idx > 0 {
+					local = local[:idx]
+				}
+				if len(first) >= 3 && len(last) >= 2 && strings.Contains(local, first) && strings.Contains(local, last) {
+					return true
+				}
+			}
+			h := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(user.Handle), "@"))
+			if len(first) >= 3 && len(last) >= 2 && strings.Contains(h, first) && strings.Contains(h, last) {
+				return true
+			}
+		}
+	}
+	return false
 }

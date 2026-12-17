@@ -2595,7 +2595,8 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 		} else {
 			o.log.Warn("post-meeting knowledge compilation failed", "bot_id", ev.BotID, "err", cErr)
 		}
-		shareLink := o.wl.GhostbookURL
+		// Only attach a Master Book URL when this meeting actually updated at least one chapter.
+		shareLink := ""
 		var chapterLinksNote string
 		if len(updatedLinks) > 0 {
 			shareLink = updatedLinks[0]
@@ -2608,8 +2609,8 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 			}
 			chapterLinksNote = "\nRelated Master Book pages: " + strings.Join(urls, ", ")
 		}
-		o.NotifyInterestedTeammates(ctx, "meeting_recap", "mtg:"+ev.BotID,
-			art.Title, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 1600), shareLink)
+		o.NotifyInterestedTeammatesExcluding(ctx, "meeting_recap", "mtg:"+ev.BotID,
+			art.Title, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 1600), shareLink, art.Participants)
 		o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+ev.BotID,
 			art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)
 	}

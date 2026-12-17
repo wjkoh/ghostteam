@@ -1974,3 +1974,55 @@ func TestSurgicalInPlacePatchAndAppendixGLogSync(t *testing.T) {
 		t.Fatalf("expected Appendix G log row appended, got %q", book.patches["appendix-g-alignment-and-archive-log"])
 	}
 }
+
+func TestNotifyInterestedSkipsMeetingAttendees(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.Users = append(wl.Users, config.User{
+		TelegramID:  10007,
+		Handle:      "@diana_ops",
+		DisplayName: "Diana Ops",
+		Honorific:   "Diana",
+		Emails:      []string{"diana.ops@example.com"},
+		Tier:        config.TierProactivePilot,
+		Timezone:    "America/Los_Angeles",
+		Interests:   []string{"platform adoption"},
+	})
+	var bobName string
+	for i := range wl.Users {
+		if wl.Users[i].TelegramID == 10002 {
+			wl.Users[i].Interests = []string{"platform adoption"}
+			bobName = wl.Users[i].DisplayName
+		}
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		Gate:      &fakeRelevanceGate{scores: map[string]float64{bobName: 0.94, "Diana Ops": 0.94}},
+	})
+
+	// Bob attended the call; Diana did not. Only Diana should receive an interest share DM.
+	n := orch.NotifyInterestedTeammatesExcluding(context.Background(), "meeting_recap", "mtg:bot_rollout",
+		"Platform Adoption Sync", "Discussed platform adoption rollout.", "", []string{bobName, "External Guest"})
+	if n != 1 {
+		t.Fatalf("expected 1 DM queued (skipping live attendee Bob), got %d", n)
+	}
+	pending, _ := st.ListApprovals(context.Background(), "pending", 10)
+	if len(pending) != 1 || pending[0].TargetUserID != 10007 {
+		t.Fatalf("expected only non-attendee Diana (10007) queued, got %+v", pending)
+	}
+}
