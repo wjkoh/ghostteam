@@ -85,9 +85,15 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"conflict\":true,\"reason\":\"contradicts non-advisory boundary\"}"}]}}]}`))
 		case strings.Contains(r.URL.Path, "/models/gemini-4-neon:generateContent"):
-			// Check whether inlineData is present (voice note) or text-only (email summary).
+			// Check whether inlineData is present (voice note), HIGH thinking (compiler), or text-only (email summary).
 			rawBytes, _ := json.Marshal(body)
 			w.Header().Set("Content-Type", "application/json")
+			if gc, ok := body["generationConfig"].(map[string]any); ok {
+				if tc, ok := gc["thinkingConfig"].(map[string]any); ok && tc["thinkingLevel"] == "HIGH" {
+					_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"book_patches\":[{\"chapter\":\"04-rails\",\"risk\":\"low\",\"citation\":\"Meeting dec16\",\"new_text\":\"Direct wire confirmed.\",\"summary\":\"Record direct wire\"}],\"private_notes\":[{\"sensitivity\":\"working_draft\",\"chapter_hint\":\"04-rails\",\"content\":\"Early fee rumor\"}],\"new_goals\":[\"Confirm custody fee schedule\"]}"}]}}]}`))
+					return
+				}
+			}
 			if strings.Contains(string(rawBytes), `"inlineData"`) {
 				_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"internal thought","thought":true},{"text":"다음 주 화요일에 송금 절차 확정됩니다."}]}}]}`))
 				return
@@ -207,6 +213,18 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 	}, 200)
 	if err != nil || mtgRecap == "" || utf8.RuneCountInString(mtgRecap) > 200 {
 		t.Fatalf("SummarizeMeeting failed: %q err=%v", mtgRecap, err)
+	}
+
+	// 9. Knowledge Compiler runs Gemini 4 Neon at HIGH thinking level and returns structured JSON.
+	comp := NewCompiler(cli)
+	cRes, err := comp.CompileKnowledge(ctx, orchestrator.CompileKnowledgeRequest{
+		SourceKind: "meeting",
+		SourceRef:  "bot_123",
+		Title:      "Weekly Sync",
+		RawContent: "Alice Smith: Direct wire confirmed.",
+	})
+	if err != nil || len(cRes.BookPatches) != 1 || cRes.BookPatches[0].Risk != "low" || len(cRes.PrivateNotes) != 1 || len(cRes.NewGoals) != 1 {
+		t.Fatalf("CompileKnowledge failed: res=%+v err=%v", cRes, err)
 	}
 }
 

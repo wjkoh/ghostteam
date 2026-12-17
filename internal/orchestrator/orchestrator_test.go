@@ -647,9 +647,10 @@ func TestIMIPCalendarInviteAutoRSVPExternalHoldAndCancel(t *testing.T) {
 }
 
 type fakeRecallClient struct {
-	created []recall.BotRequest
-	deleted []string
-	media   map[string][]byte
+	created   []recall.BotRequest
+	deleted   []string
+	media     map[string][]byte
+	artifacts map[string]recall.WebhookEvent
 }
 
 func (f *fakeRecallClient) CreateBot(_ context.Context, req recall.BotRequest) (recall.Bot, error) {
@@ -664,6 +665,13 @@ func (f *fakeRecallClient) DeleteBot(_ context.Context, botID string) error {
 
 func (f *fakeRecallClient) FetchTranscript(_ context.Context, _ string) (string, map[string]string, error) {
 	return "", nil, nil
+}
+
+func (f *fakeRecallClient) FetchArtifacts(_ context.Context, botID string) (recall.WebhookEvent, error) {
+	if ev, ok := f.artifacts[botID]; ok {
+		return ev, nil
+	}
+	return recall.WebhookEvent{BotID: botID}, nil
 }
 
 func (f *fakeRecallClient) DownloadMedia(_ context.Context, mediaURL string, _ int64) ([]byte, error) {
@@ -967,13 +975,192 @@ func TestRecurringSeriesRespectsCancelledExceptionAndDeduplicates(t *testing.T) 
 	if err != nil || n1 != 1 {
 		t.Fatalf("expected 1 upcoming bot (Dec 21, skipping cancelled Dec 17), got n1=%d err=%v bots=%+v", n1, err, rc.created)
 	}
-	if rc.created[0].JoinAt == nil || rc.created[0].JoinAt.Format("2006-01-02T15:04Z") != "2026-12-21T18:30Z" {
-		t.Fatalf("expected Dec 21 18:30Z join_at, got %+v", rc.created[0].JoinAt)
+	if rc.created[0].JoinAt == nil || rc.created[0].JoinAt.Format("2006-01-02T15:04Z") != "2026-12-21T18:29Z" {
+		t.Fatalf("expected Dec 21 18:29Z join_at (1m early), got %+v", rc.created[0].JoinAt)
 	}
 
 	// Re-running scheduler is 100% idempotent (0 duplicate bots).
 	n2, err := orch.ScheduleUpcomingRecurringBots(ctx, now, 5*24*time.Hour)
 	if err != nil || n2 != 0 || len(rc.created) != 1 {
 		t.Fatalf("expected 0 duplicate bots on second run, got n2=%d total=%d err=%v", n2, len(rc.created), err)
+	}
+}
+
+type fakeCompiler struct {
+	res   CompilationResult
+	calls int
+}
+
+func (f *fakeCompiler) CompileKnowledge(_ context.Context, _ CompileKnowledgeRequest) (CompilationResult, error) {
+	f.calls++
+	return f.res, nil
+}
+
+func TestHybridCompilerPrivateMemorySupervisorAndRecallReconciler(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "sup_orch.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	mail := &fakeMail{pol: pol}
+	book := &fakeBookClient{}
+	mediaDir := filepath.Join(t.TempDir(), "media")
+	rc := &fakeRecallClient{
+		media: map[string][]byte{
+			"https://cdn.example.com/rec99.mp3": []byte("ID3-reconciled-mp3"),
+		},
+		artifacts: map[string]recall.WebhookEvent{
+			"bot_reconcile_99": {
+				Event:        "reconcile.poll",
+				BotID:        "bot_reconcile_99",
+				StatusCode:   "done",
+				Transcript:   "Alice Smith: Verified timeline for Q1 launch.",
+				AudioURL:     "https://cdn.example.com/rec99.mp3",
+				Participants: []string{"Alice Smith"},
+				ChatMessages: []recall.ChatMessage{{Sender: "Alice Smith", Text: "Action: confirm rail limits"}},
+			},
+		},
+	}
+	comp := &fakeCompiler{
+		res: CompilationResult{
+			BookPatches: []ChapterPatchProposal{
+				{Chapter: "01-timeline", Risk: "low", Citation: "Meeting bot_reconcile_99", NewText: "Q1 launch confirmed.", Summary: "Add Q1 date"},
+				{Chapter: "04-rails", Risk: "high", Citation: "Meeting bot_reconcile_99", NewText: "Switch settlement hub to Tier-1.", Summary: "Major rail update"},
+				{Chapter: "04-rails", Risk: "low", Citation: "Bad claim", NewText: "custody required for every wire", Summary: "Should halt"},
+			},
+			PrivateNotes: []PrivateNoteProposal{
+				{Sensitivity: "private_only", ChapterHint: "01-timeline", Content: "Sensitive internal pricing note"},
+			},
+			NewGoals: []string{"Verify Q1 rail limits"},
+		},
+	}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		Email:     mail,
+		Ghostbook: book,
+		Recall:    rc,
+		MediaDir:  mediaDir,
+		Compiler:  comp,
+	})
+	ctx := context.Background()
+
+	// 1. Recall fallback reconciler pulls missed bot, saves MP3, and runs hybrid compiler once.
+	now := time.Date(2026, 12, 17, 19, 0, 0, 0, time.UTC) // 11:00 AM PST daytime
+	if err := st.UpsertMeeting(ctx, store.Meeting{
+		UID:        "mtg-missed-webhook@example.com",
+		Summary:    "Discovery Call",
+		MeetingURL: "https://meet.google.com/aaa-bbbb-ccc",
+		StartUTC:   now.Add(-30 * time.Minute),
+		EndUTC:     now.Add(-5 * time.Minute),
+		Status:     "scheduled",
+		RSVPStatus: "ACCEPTED",
+		BotID:      "bot_reconcile_99",
+	}); err != nil {
+		t.Fatalf("UpsertMeeting: %v", err)
+	}
+	nRec, err := orch.ReconcileCompletedBots(ctx, now)
+	if err != nil || nRec != 1 {
+		t.Fatalf("expected 1 reconciled bot, got n=%d err=%v", nRec, err)
+	}
+	// Low-risk factual patch auto-wrote to Ghostbook; high-risk queued approval; contradictory halted.
+	if !strings.Contains(book.patches["01-timeline"], "Q1 launch confirmed.") {
+		t.Fatalf("expected low-risk patch auto-applied to 01-timeline, got %q", book.patches["01-timeline"])
+	}
+	if _, patched := book.patches["04-rails"]; patched {
+		t.Fatal("high-risk and contradictory patches must not auto-write to 04-rails")
+	}
+	// Private note stored strictly in SQLite, isolated from non-owners.
+	otherNotes, _ := st.ListPrivateNotesForUser(ctx, 10002, false, 10)
+	if len(otherNotes) != 0 {
+		t.Fatalf("expected 0 private notes leaked to non-owner 10002, got %+v", otherNotes)
+	}
+	// Second reconcile pass is idempotent (0 duplicates).
+	nRec2, err := orch.ReconcileCompletedBots(ctx, now)
+	if err != nil || nRec2 != 0 {
+		t.Fatalf("expected 0 reconciled bots on second pass, got %d err=%v", nRec2, err)
+	}
+
+	// Approve the high-risk book_patch via admin callback -> writes to 04-rails.
+	var bpAprID string
+	for _, m := range tg.sent {
+		if m.ChatID == 10001 && strings.Contains(m.Text, "Master Book Patch (04-rails)") {
+			start := strings.Index(m.Text, "apr_")
+			end := strings.Index(m.Text[start:], "]")
+			bpAprID = m.Text[start : start+end]
+		}
+	}
+	if bpAprID == "" {
+		t.Fatalf("expected high-risk book_patch approval card sent to admin, got %+v", tg.sent)
+	}
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		CallbackQuery: &telegram.CallbackQuery{
+			ID:   "cb_bp",
+			From: telegram.User{ID: 10001},
+			Data: "approve:" + bpAprID,
+		},
+	}); err != nil {
+		t.Fatalf("approve book_patch: %v", err)
+	}
+	if !strings.Contains(book.patches["04-rails"], "Switch settlement hub to Tier-1.") {
+		t.Fatalf("expected high-risk patch written after admin approval, got %q", book.patches["04-rails"])
+	}
+
+	// 2. 24/7 Supervisor works open /board gap and queues approval-gated teammate outreach (never auto-DMs).
+	if _, err := orch.SeedInitialGaps(ctx); err != nil {
+		t.Fatalf("SeedInitialGaps: %v", err)
+	}
+	supRes, err := orch.RunSupervisorTick(ctx, now)
+	if err != nil || supRes.GoalsWorked < 1 || supRes.QueuedApprovals != 1 {
+		t.Fatalf("unexpected supervisor tick result: %+v err=%v", supRes, err)
+	}
+	for _, m := range tg.sent {
+		if m.ChatID == 10002 {
+			t.Fatal("supervisor must queue admin approval instead of directly DMing teammate 10002")
+		}
+	}
+
+	// 3. When all goals are completed/blocked, empty active queue prompts pilot_admin ONCE in daytime.
+	goals, _ := st.ListGoals(ctx, "active")
+	for _, g := range goals {
+		_ = st.UpdateGoalProgress(ctx, g.ID, "completed", "done", now)
+	}
+	_ = st.UpdateTicketStatus(ctx, "T1-001", "resolved", "done")
+	supEmpty, err := orch.RunSupervisorTick(ctx, now)
+	if err != nil || !supEmpty.PromptedForGoal {
+		t.Fatalf("expected supervisor to prompt admin when goal queue is empty, got %+v err=%v", supEmpty, err)
+	}
+	supEmpty2, err := orch.RunSupervisorTick(ctx, now.Add(1*time.Hour))
+	if err != nil || supEmpty2.PromptedForGoal {
+		t.Fatalf("expected 24h cooldown on empty-goal prompt, got %+v err=%v", supEmpty2, err)
+	}
+
+	// 4. Admin /goal command adds a new active goal and /pause halts supervisor fail-closed.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			Chat: telegram.Chat{ID: 10001, Type: "private"},
+			From: &telegram.User{ID: 10001},
+			Text: "/goal Prepare Acme follow-up memo",
+		},
+	}); err != nil {
+		t.Fatalf("/goal command: %v", err)
+	}
+	activeAfter, _ := st.ListGoals(ctx, "active")
+	if len(activeAfter) != 1 || !strings.Contains(activeAfter[0].Title, "Acme") {
+		t.Fatalf("expected 1 active goal from /goal command, got %+v", activeAfter)
+	}
+	_ = st.SetPaused(ctx, true, "test_pause")
+	if _, err := orch.RunSupervisorTick(ctx, now); !errors.Is(err, policy.ErrSystemPaused) {
+		t.Fatalf("expected ErrSystemPaused when paused, got %v", err)
 	}
 }

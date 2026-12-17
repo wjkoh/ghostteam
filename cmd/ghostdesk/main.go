@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -194,11 +195,13 @@ func runServe(args []string) error {
 
 	var gate orchestrator.DecisionGate
 	var synth orchestrator.Synthesizer
+	var compiler orchestrator.KnowledgeCompiler
 	vCfg := vertex.ConfigFromEnv()
 	if vCfg.Enabled() {
 		vClient := vertex.NewClient(vCfg)
 		gate = vertex.NewDecisionGate(vClient)
 		synth = vertex.NewSynthesizer(vClient, wl.GhostbookURL)
+		compiler = vertex.NewCompiler(vClient)
 		logger.Info("vertex ai adapters enabled",
 			"vertex_project", vCfg.VertexProject,
 			"vertex_location", vCfg.VertexLocation,
@@ -206,7 +209,7 @@ func runServe(args []string) error {
 			"neon_model", vCfg.NeonModel,
 		)
 	} else {
-		logger.Info("VERTEX_PROJECT and GEMINI_API_KEY unset; using deterministic offline gate and synthesizer")
+		logger.Info("VERTEX_PROJECT and GEMINI_API_KEY unset; using deterministic offline gate, synthesizer, and compiler")
 	}
 
 	var recallClient *recall.Client
@@ -245,6 +248,7 @@ func runServe(args []string) error {
 		MediaDir:        mediaDir,
 		Gate:            gate,
 		Synthesizer:     synth,
+		Compiler:        compiler,
 		Logger:          logger,
 	})
 	if n, err := orch.SeedInitialGaps(context.Background()); err == nil {
@@ -325,6 +329,13 @@ func runServe(args []string) error {
 
 	if recallClient != nil {
 		go scheduleRecurringMeetings(ctx, orch, logger)
+		go reconcileRecallMeetings(ctx, orch, logger)
+	}
+
+	supervisorMinutes := envInt("SUPERVISOR_INTERVAL_MINUTES", 15)
+	if supervisorMinutes > 0 {
+		go runGoalSupervisor(ctx, orch, time.Duration(supervisorMinutes)*time.Minute, logger)
+		logger.Info("24/7 autonomous goal supervisor enabled", "interval_minutes", supervisorMinutes)
 	}
 
 	go func() {
@@ -405,6 +416,71 @@ func scheduleRecurringMeetings(ctx context.Context, orch *orchestrator.Orchestra
 		case <-ticker.C:
 		}
 	}
+}
+
+func reconcileRecallMeetings(ctx context.Context, orch *orchestrator.Orchestrator, log *slog.Logger) {
+	ticker := time.NewTicker(2 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if n, err := orch.ReconcileCompletedBots(ctx, time.Now().UTC()); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				log.Warn("recall fallback reconciler error", "err", err)
+			} else if n > 0 {
+				log.Info("reconciled completed recall bots via fallback poll", "count", n)
+			}
+		}
+	}
+}
+
+func runGoalSupervisor(ctx context.Context, orch *orchestrator.Orchestrator, interval time.Duration, log *slog.Logger) {
+	// Wait 30 seconds after startup so seed-gaps and initial pollers settle before the first autonomous tick.
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(30 * time.Second):
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		res, err := orch.RunSupervisorTick(ctx, time.Now().UTC())
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if !errors.Is(err, policy.ErrSystemPaused) {
+				log.Warn("goal supervisor tick error", "err", err)
+			}
+		} else if res.GoalsWorked > 0 || res.PromptedForGoal || res.QueuedApprovals > 0 || res.CompiledPatches > 0 {
+			log.Info("goal supervisor tick complete",
+				"goals_worked", res.GoalsWorked,
+				"prompted_for_goal", res.PromptedForGoal,
+				"queued_approvals", res.QueuedApprovals,
+				"compiled_patches", res.CompiledPatches,
+			)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func envInt(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	if n, err := strconv.Atoi(raw); err == nil {
+		return n
+	}
+	return fallback
 }
 
 func envBool(key string, fallback bool) bool {

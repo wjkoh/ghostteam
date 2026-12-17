@@ -34,8 +34,9 @@ var (
 
 // Compile-time interface assertions against orchestrator ports.
 var (
-	_ orchestrator.DecisionGate = (*DecisionGate)(nil)
-	_ orchestrator.Synthesizer  = (*Synthesizer)(nil)
+	_ orchestrator.DecisionGate      = (*DecisionGate)(nil)
+	_ orchestrator.Synthesizer       = (*Synthesizer)(nil)
+	_ orchestrator.KnowledgeCompiler = (*Compiler)(nil)
 )
 
 // Config configures keyless GCP Vertex AI workload identity and optional Gemini Developer API fallback.
@@ -182,7 +183,7 @@ type Client struct {
 func NewClient(cfg Config) *Client {
 	return &Client{
 		cfg:    cfg.Normalized(),
-		http:   &http.Client{Timeout: 45 * time.Second},
+		http:   &http.Client{Timeout: 90 * time.Second},
 		tokens: NewMetadataTokenProvider(),
 	}
 }
@@ -206,10 +207,24 @@ func (c *Client) Config() Config {
 	return c.cfg
 }
 
-// Generate invokes the specified model with optional system instructions and inline multimodal payload.
+// Generate invokes the specified model with default thinking level (LOW for neon), optional system instructions, and inline multimodal payload.
 func (c *Client) Generate(
 	ctx context.Context,
 	model string,
+	systemPrompt string,
+	userPrompt string,
+	inlineMime string,
+	inlineBytes []byte,
+	jsonMode bool,
+) (string, error) {
+	return c.GenerateWithThinking(ctx, model, "", systemPrompt, userPrompt, inlineMime, inlineBytes, jsonMode)
+}
+
+// GenerateWithThinking invokes the specified model with an explicit thinkingLevel override (e.g. "LOW" or "HIGH" on neon).
+func (c *Client) GenerateWithThinking(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
 	systemPrompt string,
 	userPrompt string,
 	inlineMime string,
@@ -237,8 +252,12 @@ func (c *Client) Generate(
 
 	genCfg := map[string]any{}
 	if strings.Contains(strings.ToLower(model), "neon") {
+		level := strings.ToUpper(strings.TrimSpace(thinkingLevel))
+		if level == "" {
+			level = "LOW"
+		}
 		genCfg["thinkingConfig"] = map[string]any{
-			"thinkingLevel": "LOW",
+			"thinkingLevel": level,
 		}
 	}
 	if jsonMode {
@@ -591,6 +610,64 @@ func (s *Synthesizer) TranscribeVoice(ctx context.Context, audio []byte, mimeTyp
 		return "", err
 	}
 	return strings.TrimSpace(out), nil
+}
+
+// Compiler implements orchestrator.KnowledgeCompiler using Gemini 4 Neon at HIGH thinking level
+// to separate mature Master Book chapter updates from private or early working-memory notes.
+type Compiler struct {
+	client *Client
+}
+
+// NewCompiler constructs a Gemini 4 Neon HIGH-thinking Knowledge Compiler.
+func NewCompiler(client *Client) *Compiler {
+	return &Compiler{client: client}
+}
+
+// CompileKnowledge analyzes raw meeting transcripts, chats, or Scout dossiers at HIGH thinking
+// and emits structured Master Book patch proposals (tagged risk="low" or "high"), private notes, and goals.
+func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.CompileKnowledgeRequest) (orchestrator.CompilationResult, error) {
+	if c.client == nil {
+		return orchestrator.CompilationResult{}, ErrNotConfigured
+	}
+	if strings.TrimSpace(req.RawContent) == "" {
+		return orchestrator.CompilationResult{}, nil
+	}
+	sysPrompt := "You are the Knowledge Compiler for an internal AI agent team. " +
+		"Analyze the provided meeting transcript, chat log, or research dossier against the Master Book table of contents and open /board gaps. " +
+		"Separate mature, factual, shareable updates for the Master Book from immature, trivial, or sensitive items that belong ONLY in private working memory. " +
+		"Tag a book patch risk='low' ONLY for routine factual additions, meeting notes, dates, or verified contact/status updates; " +
+		"tag risk='high' for any architectural change, regulatory/compliance rule, pricing/commercial term, or invariant-adjacent edit. " +
+		"Never put sensitive personal remarks, unverified rumors, or raw chatter into book_patches; put them in private_notes with sensitivity='private_only' or 'working_draft'. " +
+		"Respond ONLY with JSON matching: " +
+		"{\"book_patches\":[{\"chapter\":\"slug\",\"risk\":\"low|high\",\"citation\":\"string\",\"old_text\":\"\",\"new_text\":\"string\",\"summary\":\"string\",\"ticket_id\":\"\"}]," +
+		"\"private_notes\":[{\"sensitivity\":\"private_only|working_draft|candidate_for_book\",\"chapter_hint\":\"\",\"content\":\"string\"}]," +
+		"\"new_goals\":[\"optional concise goal\"]}. If nothing warrants a Master Book edit, return empty arrays."
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Source: %s (%s)\n", strings.TrimSpace(req.SourceKind), strings.TrimSpace(req.SourceRef))
+	if strings.TrimSpace(req.Title) != "" {
+		fmt.Fprintf(&b, "Title: %s\n", strings.TrimSpace(req.Title))
+	}
+	if strings.TrimSpace(req.BookTOC) != "" {
+		fmt.Fprintf(&b, "\nMaster Book Table of Contents:\n%s\n", req.BookTOC)
+	}
+	if strings.TrimSpace(req.TicketsSummary) != "" {
+		fmt.Fprintf(&b, "\nOpen /board gap tickets:\n%s\n", req.TicketsSummary)
+	}
+	if strings.TrimSpace(req.ExistingDrafts) != "" {
+		fmt.Fprintf(&b, "\nExisting private working-memory notes:\n%s\n", req.ExistingDrafts)
+	}
+	fmt.Fprintf(&b, "\nRaw content:\n%s", truncateRunes(strings.TrimSpace(req.RawContent), 18000))
+
+	raw, err := c.client.GenerateWithThinking(ctx, c.client.cfg.NeonModel, "HIGH", sysPrompt, b.String(), "", nil, true)
+	if err != nil {
+		return orchestrator.CompilationResult{}, err
+	}
+	var res orchestrator.CompilationResult
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		return orchestrator.CompilationResult{}, fmt.Errorf("vertex compiler parse: %w", err)
+	}
+	return res, nil
 }
 
 func stripCodeFence(s string) string {

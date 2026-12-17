@@ -119,8 +119,35 @@ type MeetingArtifact struct {
 	LastEvent       string
 	ConflictChecked bool
 	NotifiedAt      string
+	CompiledAt      string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+}
+
+type PrivateNote struct {
+	ID          string
+	OwnerUserID int64
+	SourceKind  string
+	SourceRef   string
+	Sensitivity string // private_only | working_draft | candidate_for_book | promoted | expired
+	ChapterHint string
+	Content     string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+type Goal struct {
+	ID           string
+	Title        string
+	Description  string
+	TicketID     string
+	Priority     int
+	Status       string // active | blocked_human | completed | paused
+	OwnerUserID  int64
+	LastWorkedAt time.Time
+	Notes        string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
 }
 
 type OnboardingRequest struct {
@@ -298,10 +325,39 @@ CREATE TABLE IF NOT EXISTS meeting_artifacts (
 	last_event TEXT NOT NULL DEFAULT '',
 	conflict_checked INTEGER NOT NULL DEFAULT 0,
 	notified_at TEXT NOT NULL DEFAULT '',
+	compiled_at TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_meeting_artifacts_updated ON meeting_artifacts(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS private_notes (
+	id TEXT PRIMARY KEY,
+	owner_user_id INTEGER NOT NULL DEFAULT 0,
+	source_kind TEXT NOT NULL DEFAULT '',
+	source_ref TEXT NOT NULL DEFAULT '',
+	sensitivity TEXT NOT NULL DEFAULT 'working_draft',
+	chapter_hint TEXT NOT NULL DEFAULT '',
+	content TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_private_notes_owner ON private_notes(owner_user_id, sensitivity, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS goals (
+	id TEXT PRIMARY KEY,
+	title TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	ticket_id TEXT NOT NULL DEFAULT '',
+	priority INTEGER NOT NULL DEFAULT 100,
+	status TEXT NOT NULL DEFAULT 'active',
+	owner_user_id INTEGER NOT NULL DEFAULT 0,
+	last_worked_at TEXT NOT NULL DEFAULT '',
+	notes TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status, priority ASC, updated_at ASC);
 
 CREATE TABLE IF NOT EXISTS processed_emails (
 	email_id TEXT PRIMARY KEY,
@@ -322,6 +378,7 @@ func Open(path string) (*Store, error) {
 	// Idempotent migrations for databases created before newer columns existed.
 	_, _ = db.Exec(`ALTER TABLE meetings ADD COLUMN rrule TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE meetings ADD COLUMN bot_id TEXT NOT NULL DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE meeting_artifacts ADD COLUMN compiled_at TEXT NOT NULL DEFAULT ''`)
 	return &Store{db: db}, nil
 }
 
@@ -990,6 +1047,9 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 	if in.NotifiedAt != "" {
 		merged.NotifiedAt = in.NotifiedAt
 	}
+	if in.CompiledAt != "" {
+		merged.CompiledAt = in.CompiledAt
+	}
 
 	chatJSON, err := json.Marshal(merged.ChatMessages)
 	if err != nil {
@@ -1006,8 +1066,8 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 		ccInt = 1
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO meeting_artifacts(bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO meeting_artifacts(bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(bot_id) DO UPDATE SET
 			meeting_uid=excluded.meeting_uid,
 			title=excluded.title,
@@ -1021,8 +1081,9 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 			last_event=excluded.last_event,
 			conflict_checked=excluded.conflict_checked,
 			notified_at=excluded.notified_at,
+			compiled_at=excluded.compiled_at,
 			updated_at=excluded.updated_at
-	`, merged.BotID, merged.MeetingUID, merged.Title, merged.Transcript, string(chatJSON), string(partJSON), merged.AudioURL, merged.AudioPath, merged.AudioBytes, merged.Summary, merged.LastEvent, ccInt, merged.NotifiedAt, nowStr, nowStr)
+	`, merged.BotID, merged.MeetingUID, merged.Title, merged.Transcript, string(chatJSON), string(partJSON), merged.AudioURL, merged.AudioPath, merged.AudioBytes, merged.Summary, merged.LastEvent, ccInt, merged.NotifiedAt, merged.CompiledAt, nowStr, nowStr)
 	if err != nil {
 		return MeetingArtifact{}, err
 	}
@@ -1038,9 +1099,9 @@ func (s *Store) GetMeetingArtifact(ctx context.Context, botID string) (MeetingAr
 	var chatRaw, partRaw, createdRaw, updatedRaw string
 	var ccInt int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, created_at, updated_at
+		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, created_at, updated_at
 		FROM meeting_artifacts WHERE bot_id=?
-	`, botID).Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &createdRaw, &updatedRaw)
+	`, botID).Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &createdRaw, &updatedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MeetingArtifact{}, ErrNotFound
 	}
@@ -1060,7 +1121,7 @@ func (s *Store) ListRecentMeetingArtifacts(ctx context.Context, limit int) ([]Me
 		limit = 5
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, created_at, updated_at
+		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, created_at, updated_at
 		FROM meeting_artifacts ORDER BY updated_at DESC LIMIT ?
 	`, limit)
 	if err != nil {
@@ -1072,7 +1133,7 @@ func (s *Store) ListRecentMeetingArtifacts(ctx context.Context, limit int) ([]Me
 		var a MeetingArtifact
 		var chatRaw, partRaw, createdRaw, updatedRaw string
 		var ccInt int
-		if err := rows.Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &createdRaw, &updatedRaw); err != nil {
+		if err := rows.Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &createdRaw, &updatedRaw); err != nil {
 			return nil, err
 		}
 		a.ConflictChecked = ccInt == 1
@@ -1081,6 +1142,176 @@ func (s *Store) ListRecentMeetingArtifacts(ctx context.Context, limit int) ([]Me
 		a.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
 		a.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
 		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetRuntimeValue(ctx context.Context, key, value string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO runtime_state(key, value, updated_at) VALUES(?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+	`, key, value, now)
+	return err
+}
+
+func (s *Store) GetRuntimeValue(ctx context.Context, key string) (string, bool, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM runtime_state WHERE key=?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
+func (s *Store) HasPendingApprovalForTicket(ctx context.Context, kind, ticketID string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM approvals WHERE kind=? AND ticket_id=? AND status='pending'
+	`, kind, ticketID).Scan(&n)
+	return n > 0, err
+}
+
+func (s *Store) CreatePrivateNote(ctx context.Context, n PrivateNote) (string, error) {
+	if n.ID == "" {
+		n.ID = "note_" + uuid.NewString()[:8]
+	}
+	if n.Sensitivity == "" {
+		n.Sensitivity = "working_draft"
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO private_notes(id, owner_user_id, source_kind, source_ref, sensitivity, chapter_hint, content, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, n.ID, n.OwnerUserID, n.SourceKind, n.SourceRef, n.Sensitivity, n.ChapterHint, n.Content, now, now)
+	return n.ID, err
+}
+
+// ListPrivateNotesForUser strictly returns only notes owned by ownerUserID (and team-level
+// working_draft notes owned by 0 when includeTeamDrafts is true for pilot_admin).
+func (s *Store) ListPrivateNotesForUser(ctx context.Context, ownerUserID int64, includeTeamDrafts bool, limit int) ([]PrivateNote, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	var rows *sql.Rows
+	var err error
+	if includeTeamDrafts {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, owner_user_id, source_kind, source_ref, sensitivity, chapter_hint, content, created_at, updated_at
+			FROM private_notes
+			WHERE (owner_user_id=? OR (owner_user_id=0 AND sensitivity != 'private_only'))
+			  AND sensitivity NOT IN ('expired', 'promoted')
+			ORDER BY updated_at DESC LIMIT ?
+		`, ownerUserID, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, owner_user_id, source_kind, source_ref, sensitivity, chapter_hint, content, created_at, updated_at
+			FROM private_notes
+			WHERE owner_user_id=?
+			  AND sensitivity NOT IN ('expired', 'promoted')
+			ORDER BY updated_at DESC LIMIT ?
+		`, ownerUserID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []PrivateNote
+	for rows.Next() {
+		var n PrivateNote
+		var createdRaw, updatedRaw string
+		if err := rows.Scan(&n.ID, &n.OwnerUserID, &n.SourceKind, &n.SourceRef, &n.Sensitivity, &n.ChapterHint, &n.Content, &createdRaw, &updatedRaw); err != nil {
+			return nil, err
+		}
+		n.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+		n.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertGoal(ctx context.Context, g Goal) (string, error) {
+	if g.ID == "" {
+		g.ID = "goal_" + uuid.NewString()[:8]
+	}
+	if g.Priority <= 0 {
+		g.Priority = 100
+	}
+	if g.Status == "" {
+		g.Status = "active"
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	workedStr := ""
+	if !g.LastWorkedAt.IsZero() {
+		workedStr = g.LastWorkedAt.UTC().Format(time.RFC3339)
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO goals(id, title, description, ticket_id, priority, status, owner_user_id, last_worked_at, notes, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			title=excluded.title,
+			description=excluded.description,
+			ticket_id=excluded.ticket_id,
+			priority=excluded.priority,
+			owner_user_id=excluded.owner_user_id,
+			updated_at=excluded.updated_at
+	`, g.ID, g.Title, g.Description, g.TicketID, g.Priority, g.Status, g.OwnerUserID, workedStr, g.Notes, now, now)
+	return g.ID, err
+}
+
+func (s *Store) UpdateGoalProgress(ctx context.Context, id, status, notes string, workedAt time.Time) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	workedStr := ""
+	if !workedAt.IsZero() {
+		workedStr = workedAt.UTC().Format(time.RFC3339)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE goals SET status=?, notes=?, last_worked_at=?, updated_at=? WHERE id=?
+	`, status, notes, workedStr, now, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ListGoals(ctx context.Context, statusFilter string) ([]Goal, error) {
+	var rows *sql.Rows
+	var err error
+	if statusFilter == "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, title, description, ticket_id, priority, status, owner_user_id, last_worked_at, notes, created_at, updated_at
+			FROM goals ORDER BY priority ASC, last_worked_at ASC, created_at ASC
+		`)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, title, description, ticket_id, priority, status, owner_user_id, last_worked_at, notes, created_at, updated_at
+			FROM goals WHERE status=? ORDER BY priority ASC, last_worked_at ASC, created_at ASC
+		`, statusFilter)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Goal
+	for rows.Next() {
+		var g Goal
+		var workedRaw, createdRaw, updatedRaw string
+		if err := rows.Scan(&g.ID, &g.Title, &g.Description, &g.TicketID, &g.Priority, &g.Status, &g.OwnerUserID, &workedRaw, &g.Notes, &createdRaw, &updatedRaw); err != nil {
+			return nil, err
+		}
+		if workedRaw != "" {
+			g.LastWorkedAt, _ = time.Parse(time.RFC3339, workedRaw)
+		}
+		g.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+		g.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+		out = append(out, g)
 	}
 	return out, rows.Err()
 }

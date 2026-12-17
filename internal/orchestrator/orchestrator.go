@@ -162,6 +162,7 @@ type Orchestrator struct {
 	mediaDir string
 	gate     DecisionGate
 	synth    Synthesizer
+	compiler KnowledgeCompiler
 	otpGen   func() (string, error)
 	log      *slog.Logger
 }
@@ -180,6 +181,7 @@ type Dependencies struct {
 	MediaDir        string
 	Gate            DecisionGate
 	Synthesizer     Synthesizer
+	Compiler        KnowledgeCompiler
 	OTPGenerator    func() (string, error)
 	Logger          *slog.Logger
 }
@@ -192,6 +194,10 @@ func New(deps Dependencies) *Orchestrator {
 	synth := deps.Synthesizer
 	if synth == nil {
 		synth = TemplateSynthesizer{BookURL: deps.Whitelist.GhostbookURL}
+	}
+	compiler := deps.Compiler
+	if compiler == nil {
+		compiler = NoopCompiler{}
 	}
 	lg := deps.Logger
 	if lg == nil {
@@ -221,6 +227,7 @@ func New(deps Dependencies) *Orchestrator {
 		mediaDir: strings.TrimSpace(deps.MediaDir),
 		gate:     gate,
 		synth:    synth,
+		compiler: compiler,
 		otpGen:   otpGen,
 		log:      lg,
 	}
@@ -359,6 +366,9 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 		if strings.HasPrefix(text, "/ask") {
 			return o.handleAskCommand(ctx, user, text)
 		}
+		if strings.HasPrefix(text, "/goal") {
+			return o.handleGoalCommand(ctx, user, text)
+		}
 	}
 
 	if strings.HasPrefix(text, "/start") || strings.HasPrefix(text, "/help") {
@@ -479,6 +489,12 @@ func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.Use
 				}
 				fmt.Fprintf(&mb, "  Chat [%s]: %s\n", c.Sender, truncateRunes(c.Text, 160))
 			}
+		}
+	}
+	if pnotes, err := o.store.ListPrivateNotesForUser(ctx, user.TelegramID, user.Tier == config.TierPilotAdmin, 5); err == nil && len(pnotes) > 0 {
+		mb.WriteString("\nPrivate working memory notes (strictly scoped to this user):\n")
+		for _, n := range pnotes {
+			fmt.Fprintf(&mb, "- [%s] %s\n", n.Sensitivity, truncateRunes(n.Content, 240))
 		}
 	}
 
@@ -698,6 +714,10 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 			}
 		case status == "approved" && apr.Kind == "calendar_invite":
 			if err := o.executeCalendarInviteApproval(ctx, apr); err != nil {
+				return err
+			}
+		case status == "approved" && apr.Kind == "book_patch":
+			if err := o.executeBookPatchApproval(ctx, apr, user.TelegramID); err != nil {
 				return err
 			}
 		}
@@ -1425,9 +1445,9 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 				_ = o.recall.DeleteBot(ctx, existingMtg.BotID)
 			}
 			var joinAt *time.Time
-			if ev.StartUTC.After(now.Add(time.Minute)) {
-				tCopy := ev.StartUTC.UTC()
-				joinAt = &tCopy
+			earlyStart := ev.StartUTC.UTC().Add(-1 * time.Minute)
+			if earlyStart.After(now.Add(time.Minute)) {
+				joinAt = &earlyStart
 			} else if ev.EndUTC.Before(now.Add(2 * time.Minute)) {
 				return nil
 			}
@@ -1499,7 +1519,7 @@ func (o *Orchestrator) ScheduleUpcomingRecurringBots(ctx context.Context, now ti
 					continue
 				}
 			}
-			joinAt := occ.StartUTC.UTC()
+			joinAt := occ.StartUTC.UTC().Add(-1 * time.Minute)
 			bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
 				MeetingURL: ev.MeetingURL,
 				JoinAt:     &joinAt,
@@ -1851,6 +1871,27 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 		NotifiedAt: time.Now().UTC().Format(time.RFC3339),
 	})
 	o.notifyAdminsHTML(ctx, recap)
+
+	// Run the HIGH-thinking Knowledge Compiler once per completed meeting to update private working memory
+	// and apply hybrid Master Book patches (auto-patch low-risk cited facts; 1-tap approval for major edits).
+	if art.CompiledAt == "" && combinedText != "" && o.compiler != nil {
+		if cRes, cErr := o.CompileAndApply(ctx, "meeting", ev.BotID, 0, art.Title, combinedText); cErr == nil {
+			_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+				BotID:      ev.BotID,
+				CompiledAt: time.Now().UTC().Format(time.RFC3339),
+			})
+			if cRes.AutoPatched > 0 || cRes.PrivateNotes > 0 || cRes.QueuedPatches > 0 {
+				o.log.Info("post-meeting knowledge compilation complete",
+					"bot_id", ev.BotID,
+					"auto_patched", cRes.AutoPatched,
+					"queued_patches", cRes.QueuedPatches,
+					"private_notes", cRes.PrivateNotes,
+				)
+			}
+		} else {
+			o.log.Warn("post-meeting knowledge compilation failed", "bot_id", ev.BotID, "err", cErr)
+		}
+	}
 	return nil
 }
 
