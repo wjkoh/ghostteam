@@ -526,19 +526,25 @@ type PRDiffReviewRequest struct {
 	PriorFixRound  int
 }
 
-// PRPersonaVerdict captures one post-PR reviewer persona's score and verdict on the actual git diff.
+// PRPersonaVerdict captures one independent blind reviewer persona's score and verdict on the actual git diff.
 type PRPersonaVerdict struct {
-	Persona  string  `json:"persona"` // "architect_security" | "simplicity_roi" | "product_operator"
-	Score    float64 `json:"score"`
-	Verdict  string  `json:"verdict"` // "approve" | "request_changes" | "reject"
-	Findings string  `json:"findings"`
+	Persona        string  `json:"persona"` // "architect_security" | "simplicity_roi" | "product_operator"
+	Score          float64 `json:"score"`
+	Verdict        string  `json:"verdict"` // "approve" | "request_changes" | "reject"
+	Findings       string  `json:"findings"`
+	FixSuggestions string  `json:"fix_suggestions,omitempty"`
 }
 
-// PRDiffReviewResult aggregates the 3-persona post-PR diff audit and deterministic escalation verdict.
+// PRDiffReviewResult aggregates the 3 blind parallel persona audits and deterministic Go quorum/veto verdict.
 type PRDiffReviewResult struct {
 	Reviews         []PRPersonaVerdict `json:"reviews"`
 	MinScore        float64            `json:"min_score"`
 	AvgScore        float64            `json:"avg_score"`
+	ApproveCount    int                `json:"approve_count"`
+	TotalReviewers  int                `json:"total_reviewers"`
+	HardVetoed      bool               `json:"hard_vetoed,omitempty"`
+	QuorumLabel     string             `json:"quorum_label,omitempty"`
+	DissentSummary  string             `json:"dissent_summary,omitempty"`
 	Decision        string             `json:"decision"` // "recommend_approve" | "request_fix" | "reject"
 	Summary         string             `json:"summary"`
 	FixInstructions string             `json:"fix_instructions,omitempty"`

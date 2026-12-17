@@ -14,13 +14,14 @@ import (
 )
 
 const (
-	prReviewGateQueueKey  = "pr_review_gate_queue"
-	prReviewCIWaitMax     = 20 * time.Minute
-	prReviewGeminiNudgeAt = 1 * time.Minute
-	prReviewGeminiWaitMax = 4 * time.Minute
-	prReviewFixWaitMax    = 25 * time.Minute
-	prReviewMaxFixRounds  = 1
-	prReviewMinPassScore  = 0.80
+	prReviewGateQueueKey   = "pr_review_gate_queue"
+	prReviewCIWaitMax      = 20 * time.Minute
+	prReviewGeminiNudgeAt  = 1 * time.Minute
+	prReviewGeminiWaitMax  = 4 * time.Minute
+	prReviewFixWaitMax     = 25 * time.Minute
+	prReviewMaxFixRounds   = 1
+	prReviewMinPassScore   = 0.80
+	prReviewMildDissentMin = 0.65
 )
 
 type trackedPRReview struct {
@@ -292,21 +293,39 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 	return processed
 }
 
-// NormalizePRDiffReview applies deterministic server-side fail-closed rules to the 3-persona PR review verdict.
+// NormalizePRDiffReview computes deterministic server-side quorum and veto outcomes directly in Go from the three
+// blind parallel reviewer votes (zero LLM harmonization):
+//   - Any hard veto ("reject") -> immediate reject.
+//   - Failed CI, architect_security non-approval, or <=1-of-3 approvals -> auto-fix round 1, then reject.
+//   - 2-of-3 approvals (with architect_security approving & CI not failing):
+//   - Severe non-security dissent (score < 0.65) on round 0 -> auto-fix round 1.
+//   - Mild non-security dissent (score >= 0.65) or round 1 -> recommend_approve labeled "2-of-3 Approved (With Dissent)".
+//   - 3-of-3 unanimous approvals with CI not failing -> recommend_approve labeled "3-of-3 Unanimous Approve".
 func NormalizePRDiffReview(res PRDiffReviewResult, ciStatus string, priorFixRounds int) PRDiffReviewResult {
-	if len(res.Reviews) == 0 {
+	total := len(res.Reviews)
+	res.TotalReviewers = total
+	if total == 0 {
 		res.Decision = "reject"
 		res.MinScore = 0
 		res.AvgScore = 0
+		res.ApproveCount = 0
+		res.HardVetoed = true
+		res.QuorumLabel = "0-of-0 Approved (Missing Reviews)"
 		if strings.TrimSpace(res.Summary) == "" {
-			res.Summary = "Missing 3-persona diff review verdicts."
+			res.Summary = "Missing blind 3-persona diff review verdicts."
 		}
 		return res
 	}
+
 	minS := 1.0
 	var sum float64
-	hasReject := false
-	hasChanges := false
+	approveCount := 0
+	hardVeto := false
+	securityBlocked := false
+	minDissentScore := 1.0
+	var dissentNotes []string
+	var fixItems []string
+
 	for i := range res.Reviews {
 		r := &res.Reviews[i]
 		if r.Score < 0 {
@@ -322,34 +341,106 @@ func NormalizePRDiffReview(res PRDiffReviewResult, ciStatus string, priorFixRoun
 		r.Verdict = strings.ToLower(strings.TrimSpace(r.Verdict))
 		switch r.Verdict {
 		case "reject":
-			hasReject = true
+			hardVeto = true
 		case "request_changes":
-			hasChanges = true
 		case "approve":
+			if r.Score < prReviewMinPassScore {
+				// Score below approval bar overrides a casual "approve" label.
+				r.Verdict = "request_changes"
+			}
 		default:
 			r.Verdict = "request_changes"
-			hasChanges = true
+		}
+
+		isSec := strings.EqualFold(strings.TrimSpace(r.Persona), "architect_security")
+		if r.Verdict == "approve" && r.Score >= prReviewMinPassScore {
+			approveCount++
+		} else {
+			if isSec {
+				securityBlocked = true
+			}
+			if r.Score < minDissentScore {
+				minDissentScore = r.Score
+			}
+			dissentNotes = append(dissentNotes, fmt.Sprintf("%s (%.2f, %s): %s", r.Persona, r.Score, r.Verdict, truncateRunes(strings.TrimSpace(r.Findings), 180)))
+			fixNote := strings.TrimSpace(r.FixSuggestions)
+			if fixNote == "" {
+				fixNote = strings.TrimSpace(r.Findings)
+			}
+			if fixNote != "" {
+				fixItems = append(fixItems, fmt.Sprintf("- [%s] %s", r.Persona, fixNote))
+			}
 		}
 	}
+
 	res.MinScore = minS
-	res.AvgScore = sum / float64(len(res.Reviews))
+	res.AvgScore = sum / float64(total)
+	res.ApproveCount = approveCount
+	res.HardVetoed = hardVeto
+	res.DissentSummary = strings.Join(dissentNotes, "; ")
+	if strings.TrimSpace(res.FixInstructions) == "" && len(fixItems) > 0 {
+		res.FixInstructions = strings.Join(fixItems, "\n")
+	}
 
 	ciFailed := strings.EqualFold(strings.TrimSpace(ciStatus), "failure")
-	rawDecision := strings.ToLower(strings.TrimSpace(res.Decision))
-
-	if hasReject || rawDecision == "reject" {
+	if hardVeto {
 		res.Decision = "reject"
-		return res
-	}
-	if ciFailed || hasChanges || res.MinScore < prReviewMinPassScore || rawDecision == "request_fix" {
-		if priorFixRounds >= prReviewMaxFixRounds {
-			res.Decision = "reject"
-		} else {
-			res.Decision = "request_fix"
+		res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (Hard Veto)", approveCount, total)
+		if strings.TrimSpace(res.Summary) == "" {
+			res.Summary = fmt.Sprintf("Hard veto triggered during blind review: %s", truncateRunes(res.DissentSummary, 220))
 		}
 		return res
 	}
+
+	majorityMin := (total / 2) + 1 // 2-of-3 for 3 reviewers
+	if ciFailed || securityBlocked || approveCount < majorityMin {
+		if priorFixRounds >= prReviewMaxFixRounds {
+			res.Decision = "reject"
+			res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (Rejected After Fix Round)", approveCount, total)
+		} else {
+			res.Decision = "request_fix"
+			if ciFailed {
+				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (CI Failed — Auto-Fix)", approveCount, total)
+			} else if securityBlocked {
+				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (Security Blocked — Auto-Fix)", approveCount, total)
+			} else {
+				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (Below Quorum — Auto-Fix)", approveCount, total)
+			}
+		}
+		if strings.TrimSpace(res.Summary) == "" {
+			if ciFailed {
+				res.Summary = fmt.Sprintf("CI failed (%s) with %d-of-%d blind reviewer approvals.", ciStatus, approveCount, total)
+			} else {
+				res.Summary = fmt.Sprintf("%s: %s", res.QuorumLabel, truncateRunes(res.DissentSummary, 220))
+			}
+		}
+		return res
+	}
+
+	// Majority (2-of-3) with architect_security approving and CI not failing:
+	if approveCount < total {
+		if minDissentScore < prReviewMildDissentMin && priorFixRounds < prReviewMaxFixRounds {
+			res.Decision = "request_fix"
+			res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (Severe Dissent — Auto-Fix)", approveCount, total)
+			if strings.TrimSpace(res.Summary) == "" {
+				res.Summary = fmt.Sprintf("2-of-3 approved, but dissenting reviewer raised a severe concern (%.2f): %s", minDissentScore, truncateRunes(res.DissentSummary, 200))
+			}
+			return res
+		}
+		res.Decision = "recommend_approve"
+		res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (With Dissent)", approveCount, total)
+		if strings.TrimSpace(res.Summary) == "" {
+			res.Summary = fmt.Sprintf("Security and majority approved (%d-of-%d) with one non-blocking dissent: %s", approveCount, total, truncateRunes(res.DissentSummary, 200))
+		}
+		return res
+	}
+
+	// Unanimous (3-of-3) approval with CI not failing.
 	res.Decision = "recommend_approve"
+	res.QuorumLabel = fmt.Sprintf("%d-of-%d Unanimous Approve", approveCount, total)
+	if strings.TrimSpace(res.Summary) == "" {
+		res.Summary = fmt.Sprintf("All %d blind reviewers approved independently with CI %s (min %.2f, avg %.2f).", total, ciStatus, res.MinScore, res.AvgScore)
+	}
 	return res
 }
 
@@ -358,14 +449,20 @@ func (o *Orchestrator) escalateReviewedPRToHuman(ctx context.Context, item track
 	if len(snap.GeminiComments) > 0 {
 		geminiLabel = fmt.Sprintf("%d comment(s) audited", len(snap.GeminiComments))
 	}
-	rationale := fmt.Sprintf("Pre-vetted Ready-for-Review PR on %s (CI: %s, Gemini Code Assist: %s, 3-Persona min %.2f / avg %.2f). %s",
-		item.Repo, snap.CIStatus, geminiLabel, review.MinScore, review.AvgScore, truncateRunes(review.Summary, 220))
+	quorum := strings.TrimSpace(review.QuorumLabel)
+	if quorum == "" {
+		quorum = fmt.Sprintf("%d-of-%d Approved", review.ApproveCount, review.TotalReviewers)
+	}
+	rationale := fmt.Sprintf("Blind 3-Persona Quorum: %s on %s (CI: %s, Gemini Code Assist: %s, min %.2f / avg %.2f). %s",
+		quorum, item.Repo, snap.CIStatus, geminiLabel, review.MinScore, review.AvgScore, truncateRunes(review.Summary, 220))
 	reviewMeta, _ := json.Marshal(map[string]any{
 		"repo":      item.Repo,
 		"title":     item.Title,
 		"branch":    item.Branch,
 		"pr_url":    snap.URL,
 		"status":    "recommend_approve",
+		"quorum":    quorum,
+		"dissent":   review.DissentSummary,
 		"ci_status": snap.CIStatus,
 		"min_score": review.MinScore,
 		"avg_score": review.AvgScore,
@@ -374,8 +471,12 @@ func (o *Orchestrator) escalateReviewedPRToHuman(ctx context.Context, item track
 	reviewTicket := fmt.Sprintf("pr:%s:%d", item.Repo, item.PRNumber)
 	if hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "draft_pr_review", reviewTicket); !hasPending {
 		var body strings.Builder
-		fmt.Fprintf(&body, "Repo: %s\nTitle: %s\nBranch: %s\nPR: %s\nCI: %s (%s)\nGemini Code Assist: %s\n3-Persona Verdict: Recommend Approve (min %.2f, avg %.2f)\n\n%s",
-			item.Repo, item.Title, item.Branch, snap.URL, snap.CIStatus, snap.CISummary, geminiLabel, review.MinScore, review.AvgScore, review.Summary)
+		fmt.Fprintf(&body, "Repo: %s\nTitle: %s\nBranch: %s\nPR: %s\nCI: %s (%s)\nGemini Code Assist: %s\nBlind 3-Persona Quorum: %s (min %.2f, avg %.2f)\n",
+			item.Repo, item.Title, item.Branch, snap.URL, snap.CIStatus, snap.CISummary, geminiLabel, quorum, review.MinScore, review.AvgScore)
+		if review.DissentSummary != "" {
+			fmt.Fprintf(&body, "Dissenting Critique: %s\n", review.DissentSummary)
+		}
+		fmt.Fprintf(&body, "\n%s", review.Summary)
 		for _, r := range review.Reviews {
 			fmt.Fprintf(&body, "\n- %s (%.2f, %s): %s", r.Persona, r.Score, r.Verdict, truncateRunes(r.Findings, 180))
 		}
@@ -387,24 +488,30 @@ func (o *Orchestrator) escalateReviewedPRToHuman(ctx context.Context, item track
 			MetadataJSON: string(reviewMeta),
 		})
 	}
+	dissentLine := ""
+	if review.DissentSummary != "" {
+		dissentLine = fmt.Sprintf("\n• Dissent: %s", html.EscapeString(truncateRunes(review.DissentSummary, 180)))
+	}
 	o.notifyAdminsHTML(ctx, fmt.Sprintf(
-		"<b>PR Ready for Human Merge</b>\n<code>%s #%d</code>\n• <b>%s</b>\n• CI: <code>%s</code> | 3-Persona: min %.2f, avg %.2f\n• Gemini Code Assist: %s\n• %s\n\n<a href=\"%s\">Review and Merge on GitHub</a>",
+		"<b>PR Ready for Human Merge</b>\n<code>%s #%d</code>\n• <b>%s</b>\n• Quorum: <code>%s</code>\n• CI: <code>%s</code> | min %.2f, avg %.2f\n• Gemini Code Assist: %s%s\n• %s\n\n<a href=\"%s\">Review and Merge on GitHub</a>",
 		html.EscapeString(item.Repo),
 		item.PRNumber,
 		html.EscapeString(item.Title),
+		html.EscapeString(quorum),
 		html.EscapeString(snap.CIStatus),
 		review.MinScore,
 		review.AvgScore,
 		html.EscapeString(geminiLabel),
-		html.EscapeString(truncateRunes(review.Summary, 240)),
+		dissentLine,
+		html.EscapeString(truncateRunes(review.Summary, 220)),
 		html.EscapeString(snap.URL),
 	))
 	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 		ActorID:    primaryAdminID,
 		EventType:  "pr_review_recommended_approve",
 		BeforeText: fmt.Sprintf("%s #%d: %s", item.Repo, item.PRNumber, truncateRunes(item.Title, 80)),
-		AfterText:  fmt.Sprintf("Recommend Approve (CI=%s, min=%.2f, avg=%.2f): %s\n%s", snap.CIStatus, review.MinScore, review.AvgScore, truncateRunes(review.Summary, 180), snap.URL),
-		Decision:   fmt.Sprintf("recommend_approve:min=%.2f", review.MinScore),
+		AfterText:  fmt.Sprintf("%s (CI=%s, min=%.2f, avg=%.2f): %s\n%s", quorum, snap.CIStatus, review.MinScore, review.AvgScore, truncateRunes(review.Summary, 180), snap.URL),
+		Decision:   fmt.Sprintf("recommend_approve:%d_of_%d", review.ApproveCount, review.TotalReviewers),
 	})
 }
 
@@ -511,12 +618,18 @@ func formatGitHubPRReviewComment(review PRDiffReviewResult, snap builder.PRSnaps
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "## GhostTeam 3-Persona PR Review\n\n")
+	fmt.Fprintf(&b, "## GhostTeam 3-Persona Blind PR Review\n\n")
 	fmt.Fprintf(&b, "**Verdict:** %s\n", headline)
+	if strings.TrimSpace(review.QuorumLabel) != "" {
+		fmt.Fprintf(&b, "**Blind Vote Quorum:** `%s`\n", review.QuorumLabel)
+	}
 	fmt.Fprintf(&b, "**CI Status:** `%s` (%s)\n", snap.CIStatus, snap.CISummary)
 	fmt.Fprintf(&b, "**Gemini Code Assist:** %d comment(s) inspected\n", len(snap.GeminiComments))
 	fmt.Fprintf(&b, "**Scorecard:** min `%.2f`, avg `%.2f`\n\n", review.MinScore, review.AvgScore)
 	fmt.Fprintf(&b, "%s\n\n", strings.TrimSpace(review.Summary))
+	if review.DissentSummary != "" && review.Decision == "recommend_approve" {
+		fmt.Fprintf(&b, "> **Dissenting Minority Note:** %s\n\n", review.DissentSummary)
+	}
 	if len(review.Reviews) > 0 {
 		b.WriteString("| Persona | Score | Verdict | Findings |\n")
 		b.WriteString("| :--- | :--- | :--- | :--- |\n")

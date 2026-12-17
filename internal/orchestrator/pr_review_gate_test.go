@@ -197,7 +197,7 @@ func TestPRReviewGateWaitForCIGeminiAndRecommendApprove(t *testing.T) {
 		t.Fatalf("expected consolidated GitHub review comment posted, got %+v", gh.comments)
 	}
 	pending, _ := st.ListApprovals(ctx, "pending", 10)
-	if len(pending) != 1 || pending[0].Kind != "draft_pr_review" || !strings.Contains(pending[0].Body, "Recommend Approve") {
+	if len(pending) != 1 || pending[0].Kind != "draft_pr_review" || !strings.Contains(pending[0].Body, "3-of-3 Unanimous Approve") {
 		t.Fatalf("expected 1 pre-vetted PR review card on dashboard, got %+v", pending)
 	}
 	if gh.closed != 0 {
@@ -320,5 +320,81 @@ func TestPRReviewGateAutoFixRoundThenSelfReject(t *testing.T) {
 	}
 	if !foundNote {
 		t.Fatalf("expected self_improve_rejected private note saved for rejected PR, got %+v", notes)
+	}
+}
+
+func TestNormalizePRDiffReviewQuorumAndVetoMatrix(t *testing.T) {
+	t.Parallel()
+
+	// 1. 3-of-3 unanimous approval -> recommend_approve
+	rUnanimous := NormalizePRDiffReview(PRDiffReviewResult{
+		Reviews: []PRPersonaVerdict{
+			{Persona: "architect_security", Score: 0.92, Verdict: "approve", Findings: "Clean"},
+			{Persona: "simplicity_roi", Score: 0.88, Verdict: "approve", Findings: "Minimal"},
+			{Persona: "product_operator", Score: 0.90, Verdict: "approve", Findings: "Accurate"},
+		},
+	}, "success", 0)
+	if rUnanimous.Decision != "recommend_approve" || rUnanimous.ApproveCount != 3 || rUnanimous.QuorumLabel != "3-of-3 Unanimous Approve" {
+		t.Fatalf("unexpected unanimous result: %+v", rUnanimous)
+	}
+
+	// 2. 2-of-3 approval with mild non-security dissent (>=0.65) -> recommend_approve with dissent note
+	rMildSplit := NormalizePRDiffReview(PRDiffReviewResult{
+		Reviews: []PRPersonaVerdict{
+			{Persona: "architect_security", Score: 0.91, Verdict: "approve", Findings: "Safe"},
+			{Persona: "simplicity_roi", Score: 0.72, Verdict: "request_changes", Findings: "Could inline helper"},
+			{Persona: "product_operator", Score: 0.89, Verdict: "approve", Findings: "Clear"},
+		},
+	}, "success", 0)
+	if rMildSplit.Decision != "recommend_approve" || rMildSplit.ApproveCount != 2 || rMildSplit.QuorumLabel != "2-of-3 Approved (With Dissent)" || !strings.Contains(rMildSplit.DissentSummary, "simplicity_roi") {
+		t.Fatalf("unexpected 2-of-3 mild dissent result: %+v", rMildSplit)
+	}
+
+	// 3. 2-of-3 approval with severe non-security dissent (<0.65) on round 0 -> request_fix
+	rSevereSplit := NormalizePRDiffReview(PRDiffReviewResult{
+		Reviews: []PRPersonaVerdict{
+			{Persona: "architect_security", Score: 0.90, Verdict: "approve", Findings: "Safe"},
+			{Persona: "simplicity_roi", Score: 0.55, Verdict: "request_changes", Findings: "Way too bloated", FixSuggestions: "Cut 100 lines of dead code"},
+			{Persona: "product_operator", Score: 0.88, Verdict: "approve", Findings: "Useful"},
+		},
+	}, "success", 0)
+	if rSevereSplit.Decision != "request_fix" || !strings.Contains(rSevereSplit.FixInstructions, "Cut 100 lines") {
+		t.Fatalf("expected severe dissent on round 0 to trigger request_fix, got %+v", rSevereSplit)
+	}
+
+	// 4. Security CANNOT be outvoted by 2-of-3!
+	rSecBlocked := NormalizePRDiffReview(PRDiffReviewResult{
+		Reviews: []PRPersonaVerdict{
+			{Persona: "architect_security", Score: 0.70, Verdict: "request_changes", Findings: "Missing nil check"},
+			{Persona: "simplicity_roi", Score: 0.95, Verdict: "approve", Findings: "Tiny"},
+			{Persona: "product_operator", Score: 0.95, Verdict: "approve", Findings: "Helpful"},
+		},
+	}, "success", 0)
+	if rSecBlocked.Decision != "request_fix" || !strings.Contains(rSecBlocked.QuorumLabel, "Security Blocked") {
+		t.Fatalf("architect_security must NOT be outvoted by 2-of-3, got %+v", rSecBlocked)
+	}
+
+	// 5. 1-of-3 (below quorum) -> request_fix on round 0, reject on round 1
+	rOneOfThree := NormalizePRDiffReview(PRDiffReviewResult{
+		Reviews: []PRPersonaVerdict{
+			{Persona: "architect_security", Score: 0.88, Verdict: "approve", Findings: "Safe"},
+			{Persona: "simplicity_roi", Score: 0.70, Verdict: "request_changes", Findings: "Complex"},
+			{Persona: "product_operator", Score: 0.72, Verdict: "request_changes", Findings: "Missing Why section"},
+		},
+	}, "success", 1)
+	if rOneOfThree.Decision != "reject" || rOneOfThree.ApproveCount != 1 {
+		t.Fatalf("expected 1-of-3 on round 1 to reject, got %+v", rOneOfThree)
+	}
+
+	// 6. Hard veto ("reject") -> immediate reject even on round 0
+	rHardVeto := NormalizePRDiffReview(PRDiffReviewResult{
+		Reviews: []PRPersonaVerdict{
+			{Persona: "architect_security", Score: 0.10, Verdict: "reject", Findings: "PII token leaked in test fixture"},
+			{Persona: "simplicity_roi", Score: 0.95, Verdict: "approve", Findings: "Clean"},
+			{Persona: "product_operator", Score: 0.95, Verdict: "approve", Findings: "Good"},
+		},
+	}, "success", 0)
+	if rHardVeto.Decision != "reject" || !rHardVeto.HardVetoed {
+		t.Fatalf("expected hard veto to reject immediately on round 0, got %+v", rHardVeto)
 	}
 }

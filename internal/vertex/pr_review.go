@@ -5,31 +5,112 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
 )
 
 var _ orchestrator.PRReviewPanel = (*Compiler)(nil)
 
-// ReviewPullRequestDiff runs an independent 3-persona code review panel (architect_security, simplicity_roi,
-// product_operator) against the live git diff, 5-section PR body, GitHub Actions CI status, and Gemini Code Assist
-// feedback before escalating a PR to the human reviewer.
+type blindReviewerSpec struct {
+	persona  string
+	thinking string
+	roleRule string
+}
+
+var blindPRReviewers = []blindReviewerSpec{
+	{
+		persona:  "architect_security",
+		thinking: "HIGH",
+		roleRule: "You are the independent Architect and Security reviewer auditing this PR BLIND (you cannot see any other reviewer). " +
+			"Your sole focus is correctness, concurrency/race safety, nil/error handling, fail-closed policy invariants, edge-case test coverage, and zero real PII, emails, tokens, or private organization names in the diff. " +
+			"Treat substantive bug or safety findings from Gemini Code Assist seriously. " +
+			"Use verdict=\"reject\" (hard veto) for any security flaw, PII/secret leak, or broken fail-closed invariant. " +
+			"Use verdict=\"request_changes\" for fixable bugs, failing CI, or missing critical tests. " +
+			"Use verdict=\"approve\" ONLY when the diff is genuinely sound and safe.",
+	},
+	{
+		persona:  "simplicity_roi",
+		thinking: "MEDIUM",
+		roleRule: "You are the independent Simplicity and ROI skeptic auditing this PR BLIND (you cannot see any other reviewer). " +
+			"Your sole focus is fighting unnecessary complexity, bloated diffs, speculative abstractions, dead code, and low-payoff churn. " +
+			"Score >=0.80 and verdict=\"approve\" ONLY when the operational payoff clearly exceeds added code complexity and maintenance surface area. " +
+			"Use verdict=\"request_changes\" if the diff can be materially simplified or has unnecessary code; use verdict=\"reject\" if the change is pure busywork or net-negative complexity.",
+	},
+	{
+		persona:  "product_operator",
+		thinking: "MEDIUM",
+		roleRule: "You are the independent Product and Operator reviewer auditing this PR BLIND (you cannot see any other reviewer). " +
+			"Your sole focus is whether the actual git diff genuinely solves the stated user or operator problem AND whether the 5-section PR description (Why, Before vs. After, Expected Outcome / Net Positive vs. Net Negative, Complexity Audit, Verification) honestly matches the real diff without exaggeration or missing trade-offs. " +
+			"Use verdict=\"request_changes\" if the PR description misstates behavior, hides meaningful edge cases, or omits required sections; use verdict=\"reject\" if the PR solves the wrong problem.",
+	},
+}
+
+// ReviewPullRequestDiff runs three truly blind, independent parallel LLM calls (architect_security, simplicity_roi,
+// product_operator) with zero shared context between reviewers, returning their independent verdicts for deterministic
+// Go quorum and veto aggregation in orchestrator.NormalizePRDiffReview.
 func (c *Compiler) ReviewPullRequestDiff(ctx context.Context, req orchestrator.PRDiffReviewRequest) (orchestrator.PRDiffReviewResult, error) {
 	if c.client == nil {
 		return orchestrator.PRDiffReviewResult{}, ErrNotConfigured
 	}
-	sysPrompt := "You are an independent three-persona GitHub Pull Request review panel performing a strict pre-merge audit before notifying a busy human reviewer. " +
-		"Evaluate the ACTUAL unified git diff, PR description quality, CI status, and any Gemini Code Assist feedback. Do NOT rubber-stamp bugs, missing tests, PII leaks, or over-engineered code. " +
-		"Return verdicts for ALL THREE exact personas:\n" +
-		"1) architect_security: Audit correctness, concurrency/race safety, fail-closed policy invariants, error handling, edge cases, and zero real PII or secrets in the diff. Use verdict=\"reject\" for any security/PII violation or unfixable design flaw; use verdict=\"request_changes\" for fixable bugs, missing tests, or valid Gemini Code Assist bug findings.\n" +
-		"2) simplicity_roi: Audit diff size, maintainability, and complexity vs. payoff. Flag unnecessary abstractions or dead code. Score <0.80 if added complexity is not justified.\n" +
-		"3) product_operator: Audit whether the PR solves the real operational/user problem and whether the PR description clearly explains Why, Before vs. After, Expected Outcome / Net Positive vs. Net Negative, and Complexity Audit.\n" +
-		"Rules:\n" +
-		"- If CI status is \"failure\", do NOT recommend approve; return decision=\"request_fix\" (or \"reject\" if prior_fix_round >= 1) with concrete fix_instructions.\n" +
-		"- Treat substantive bug or safety findings from Gemini Code Assist seriously; address them in findings and fix_instructions.\n" +
-		"- Write concise, active Strunk & White English in summary, findings, and fix_instructions.\n" +
-		"Respond ONLY with JSON: {\"reviews\":[{\"persona\":\"architect_security\",\"score\":0.0,\"verdict\":\"approve|request_changes|reject\",\"findings\":\"string\"}],\"decision\":\"recommend_approve|request_fix|reject\",\"summary\":\"1-2 sentence verdict\",\"fix_instructions\":\"exact concrete edits if decision is request_fix, else empty\"}."
 
+	userPrompt := buildPRReviewEvidencePrompt(req)
+	verdicts := make([]orchestrator.PRPersonaVerdict, len(blindPRReviewers))
+	errs := make([]error, len(blindPRReviewers))
+
+	var wg sync.WaitGroup
+	for i, spec := range blindPRReviewers {
+		wg.Add(1)
+		go func(idx int, sp blindReviewerSpec) {
+			defer wg.Done()
+			v, err := c.runSingleBlindPRReview(ctx, sp, userPrompt)
+			verdicts[idx] = v
+			errs[idx] = err
+		}(i, spec)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			return orchestrator.PRDiffReviewResult{}, fmt.Errorf("blind reviewer %s failed: %w", blindPRReviewers[i].persona, err)
+		}
+	}
+
+	// Return raw independent votes without any harmonizing LLM call; Go computes deterministic quorum/veto.
+	res := orchestrator.PRDiffReviewResult{
+		Reviews: verdicts,
+	}
+	return orchestrator.NormalizePRDiffReview(res, req.CIStatus, req.PriorFixRound), nil
+}
+
+func (c *Compiler) runSingleBlindPRReview(ctx context.Context, spec blindReviewerSpec, userPrompt string) (orchestrator.PRPersonaVerdict, error) {
+	sysPrompt := spec.roleRule + "\n\n" +
+		"Write concise, active Strunk & White English in findings and fix_suggestions (zero fluff). " +
+		"Respond ONLY with JSON: {\"score\":0.0,\"verdict\":\"approve|request_changes|reject\",\"findings\":\"1-3 crisp sentences grounded in exact diff lines or CI/Gemini evidence\",\"fix_suggestions\":\"concrete required edits if verdict is request_changes or reject, else empty\"}."
+
+	raw, err := c.client.GenerateWithThinking(ctx, c.client.cfg.NeonModel, spec.thinking, sysPrompt, userPrompt, "", nil, true)
+	if err != nil {
+		return orchestrator.PRPersonaVerdict{}, err
+	}
+	var parsed struct {
+		Score          float64 `json:"score"`
+		Verdict        string  `json:"verdict"`
+		Findings       string  `json:"findings"`
+		FixSuggestions string  `json:"fix_suggestions"`
+	}
+	if err := json.Unmarshal([]byte(stripCodeFence(raw)), &parsed); err != nil {
+		return orchestrator.PRPersonaVerdict{}, fmt.Errorf("parse %s verdict: %w", spec.persona, err)
+	}
+	return orchestrator.PRPersonaVerdict{
+		Persona:        spec.persona,
+		Score:          parsed.Score,
+		Verdict:        strings.ToLower(strings.TrimSpace(parsed.Verdict)),
+		Findings:       strings.TrimSpace(parsed.Findings),
+		FixSuggestions: strings.TrimSpace(parsed.FixSuggestions),
+	}, nil
+}
+
+func buildPRReviewEvidencePrompt(req orchestrator.PRDiffReviewRequest) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Repository: %s\nPull Request: #%d (%s)\nTitle: %s\nPrior Fix Rounds Used: %d\nCI Status: %s (%s)\n",
 		req.Repo, req.PRNumber, req.PRURL, req.Title, req.PriorFixRound, req.CIStatus, req.CISummary)
@@ -42,14 +123,5 @@ func (c *Compiler) ReviewPullRequestDiff(ctx context.Context, req orchestrator.P
 		b.WriteString("\nGemini Code Assist Feedback: none posted.\n")
 	}
 	fmt.Fprintf(&b, "\nUnified Git Diff:\n%s\n", truncateRunes(req.Diff, 18000))
-
-	raw, err := c.client.GenerateWithThinking(ctx, c.client.cfg.NeonModel, "MEDIUM", sysPrompt, b.String(), "", nil, true)
-	if err != nil {
-		return orchestrator.PRDiffReviewResult{}, err
-	}
-	var res orchestrator.PRDiffReviewResult
-	if err := json.Unmarshal([]byte(stripCodeFence(raw)), &res); err != nil {
-		return orchestrator.PRDiffReviewResult{}, fmt.Errorf("vertex pr diff review parse: %w", err)
-	}
-	return res, nil
+	return b.String()
 }
