@@ -185,6 +185,20 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		mailClient.SetFromName(emailFromName)
 	}
 	bookClient := ghostbook.NewClient(wl.GhostbookURL, bookToken)
+	bookAuthor := strings.TrimSpace(os.Getenv("GHOSTBOOK_AUTHOR_NAME"))
+	if bookAuthor == "" {
+		bookAuthor = emailFromName
+	}
+	if bookAuthor == "" && strings.TrimSpace(wl.PRCoAuthor) != "" {
+		if lt := strings.Index(wl.PRCoAuthor, "<"); lt > 0 {
+			bookAuthor = strings.TrimSpace(wl.PRCoAuthor[:lt])
+		} else {
+			bookAuthor = strings.TrimSpace(wl.PRCoAuthor)
+		}
+	}
+	if bookAuthor != "" {
+		bookClient.SetAuthorName(bookAuthor)
+	}
 	scoutWorker := scout.New(bookClient, st, scout.Config{
 		DailyBudgetUSD:   wl.DailyEnrichmentBudget,
 		BrightDataAPIKey: os.Getenv("BRIGHTDATA_API_KEY"),
@@ -243,6 +257,9 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		gate = vertex.NewDecisionGate(vClient)
 		synth = vertex.NewSynthesizer(vClient, wl.GhostbookURL)
 		comp := vertex.NewCompiler(vClient)
+		if bookAuthor != "" {
+			comp.SetAuthorName(bookAuthor)
+		}
 		compiler = comp
 		selfImprove = comp
 		prReviewer = comp

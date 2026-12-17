@@ -11,7 +11,7 @@ import (
 
 func TestGhostbookMCPClient(t *testing.T) {
 	var gotAuth string
-	var gotOldText, gotNewText, gotExpectedSHA string
+	var gotOldText, gotNewText, gotExpectedSHA, gotPatchAuthor, gotCreateAuthor string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		var req struct {
@@ -35,7 +35,15 @@ func TestGhostbookMCPClient(t *testing.T) {
 			if v, ok := req.Params.Arguments["expected_revision_sha"].(string); ok {
 				gotExpectedSHA = v
 			}
+			if v, ok := req.Params.Arguments["author_name"].(string); ok {
+				gotPatchAuthor = v
+			}
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"{\"commit_sha\":\"def5678\"}"}]}}`))
+		case "create_chapter":
+			if v, ok := req.Params.Arguments["author_name"].(string); ok {
+				gotCreateAuthor = v
+			}
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":8,"result":{"content":[{"type":"text","text":"{\"commit_sha\":\"ghi9012\"}"}]}}`))
 		default:
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"matches":[]}}`))
 		}
@@ -43,6 +51,7 @@ func TestGhostbookMCPClient(t *testing.T) {
 	defer srv.Close()
 
 	cli := NewClient(srv.URL, "tok_123")
+	cli.SetAuthorName("Acme GhostTeam")
 	out, err := cli.Search(context.Background(), "rails")
 	if err != nil {
 		t.Fatalf("Search failed: %v", err)
@@ -71,6 +80,9 @@ func TestGhostbookMCPClient(t *testing.T) {
 	}
 	if err := cli.CreateChapter(context.Background(), "briefing-2026-12-16-demo", "Briefing: Dec 16 Demo", "appendix-g", "", "add briefing", "# Briefing"); err != nil {
 		t.Fatalf("CreateChapter failed: %v", err)
+	}
+	if gotPatchAuthor != "Acme GhostTeam" || gotCreateAuthor != "Acme GhostTeam" {
+		t.Fatalf("expected author_name passed to patch_chapter and create_chapter, got patch=%q create=%q", gotPatchAuthor, gotCreateAuthor)
 	}
 	unwrapped, err := unwrapMCPText("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello world\"}]}}\n")
 	if err != nil || unwrapped != "hello world" {

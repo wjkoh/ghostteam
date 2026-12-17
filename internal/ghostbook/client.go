@@ -44,6 +44,7 @@ type BookClient interface {
 type Client struct {
 	baseURL     string
 	bearerToken string
+	authorName  string
 	http        *http.Client
 }
 
@@ -53,6 +54,11 @@ func NewClient(baseURL, bearerToken string) *Client {
 		bearerToken: strings.TrimSpace(bearerToken),
 		http:        &http.Client{Timeout: 20 * time.Second},
 	}
+}
+
+// SetAuthorName sets an explicit author_name override sent on patch_chapter and create_chapter MCP calls.
+func (c *Client) SetAuthorName(name string) {
+	c.authorName = strings.TrimSpace(name)
 }
 
 func (c *Client) Search(ctx context.Context, query string) (string, error) {
@@ -150,17 +156,21 @@ func (c *Client) PatchChapter(ctx context.Context, slug, message, content string
 		}
 	}
 
+	args := map[string]any{
+		"slug":           slug,
+		"commit_message": message,
+		"new_text":       content,
+	}
+	if c.authorName != "" {
+		args["author_name"] = c.authorName
+	}
 	payload, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
 		"method":  "tools/call",
 		"params": map[string]any{
-			"name": "patch_chapter",
-			"arguments": map[string]any{
-				"slug":           slug,
-				"commit_message": message,
-				"new_text":       content,
-			},
+			"name":      "patch_chapter",
+			"arguments": args,
 		},
 	})
 	if err != nil {
@@ -205,6 +215,9 @@ func (c *Client) PatchChapterSurgical(ctx context.Context, slug, commitMessage, 
 	if strings.TrimSpace(expectedSHA) != "" {
 		args["expected_revision_sha"] = strings.TrimSpace(expectedSHA)
 	}
+	if c.authorName != "" {
+		args["author_name"] = c.authorName
+	}
 	payload, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      5,
@@ -238,6 +251,9 @@ func (c *Client) CreateChapter(ctx context.Context, slug, title, parentSlug, par
 	}
 	if strings.TrimSpace(commitMessage) != "" {
 		args["commit_message"] = strings.TrimSpace(commitMessage)
+	}
+	if c.authorName != "" {
+		args["author_name"] = c.authorName
 	}
 	payload, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",

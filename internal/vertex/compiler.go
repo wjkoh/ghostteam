@@ -11,12 +11,18 @@ import (
 
 // to separate mature Master Book chapter updates from private or early working-memory notes.
 type Compiler struct {
-	client *Client
+	client     *Client
+	authorName string
 }
 
 // NewCompiler constructs a Gemini 4 Neon HIGH-thinking Knowledge Compiler.
 func NewCompiler(client *Client) *Compiler {
 	return &Compiler{client: client}
+}
+
+// SetAuthorName sets the display name used in newly drafted briefing metadata headers.
+func (c *Compiler) SetAuthorName(name string) {
+	c.authorName = strings.TrimSpace(name)
 }
 
 var (
@@ -99,6 +105,10 @@ func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.Ed
 	if c.client == nil {
 		return "", ErrNotConfigured
 	}
+	authorLabel := strings.TrimSpace(c.authorName)
+	if authorLabel == "" {
+		authorLabel = "GhostTeam"
+	}
 	var sysPrompt string
 	if req.Mode == "new_chapter" {
 		sysPrompt = "You are writing a complete, publication-grade Master Book briefing chapter in pure Markdown. " +
@@ -108,7 +118,7 @@ func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.Ed
 			"bold lead-ins for bullets and first-column table labels only, " +
 			"ZERO inline parentheses (...), ZERO em dashes (—), ZERO scare quotes, ZERO inline backticks around prose, numbers, percentages, currencies, dates, or names, and ZERO body horizontal rules (---). " +
 			"Escape literal dollar signs in prose and tables as \\$ (for example \\$2M, \\$0.01) so KaTeX math rendering never triggers. " +
-			"Structure cleanly with: # Title, ONE single-line metadata header directly under the title (format: 'Weekday, Month DD, YYYY · Participants: Name 1, Name 2 · Author: GhostTeam AI Agent'; NEVER use a Call Overview metadata table), ## 1. Executive Summary, structured analytical sections with Markdown tables, outbound relative Markdown links (/chapters/<slug>) to relevant Master Book chapters from the TOC, explicit connection to the most recent briefing where relevant, and a closing section containing a Markdown Action Items table with columns | Action Item | Owner | Timing & Scope |. " +
+			"Structure cleanly with: # Title, ONE single-line metadata header directly under the title (format: 'Weekday, Month DD, YYYY · Participants: Name 1, Name 2 · Author: " + authorLabel + "'; NEVER use a Call Overview metadata table), ## 1. Executive Summary, structured analytical sections with Markdown tables, outbound relative Markdown links (/chapters/<slug>) to relevant Master Book chapters from the TOC, explicit connection to the most recent briefing where relevant, and a closing section containing a Markdown Action Items table with columns | Action Item | Owner | Timing & Scope |. " +
 			"Ground EVERY number, name, and claim strictly in the provided source transcript. Output ONLY the finished Markdown with no code fence wrapper."
 	} else {
 		sysPrompt = "You are writing a concise, publication-grade Markdown section to append cleanly to an existing Master Book chapter. " +
