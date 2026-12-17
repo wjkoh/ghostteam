@@ -13,6 +13,7 @@ import (
 	"github.com/wjkoh/ghostdesk/internal/builder"
 	"github.com/wjkoh/ghostdesk/internal/config"
 	"github.com/wjkoh/ghostdesk/internal/email"
+	"github.com/wjkoh/ghostdesk/internal/ghostbook"
 	"github.com/wjkoh/ghostdesk/internal/policy"
 	"github.com/wjkoh/ghostdesk/internal/recall"
 	"github.com/wjkoh/ghostdesk/internal/store"
@@ -1173,5 +1174,98 @@ func TestHybridCompilerPrivateMemorySupervisorAndRecallReconciler(t *testing.T) 
 	_ = st.SetPaused(ctx, true, "test_pause")
 	if _, err := orch.RunSupervisorTick(ctx, now); !errors.Is(err, policy.ErrSystemPaused) {
 		t.Fatalf("expected ErrSystemPaused when paused, got %v", err)
+	}
+}
+
+type fakeWatchingBook struct {
+	fakeBookClient
+	commits []ghostbook.CommitSummary
+	diffs   map[string]string
+}
+
+func (f *fakeWatchingBook) ListRecentChanges(_ context.Context, _ int) ([]ghostbook.CommitSummary, error) {
+	return f.commits, nil
+}
+
+func (f *fakeWatchingBook) GetCommitDiff(_ context.Context, sha string) (string, error) {
+	return f.diffs[sha], nil
+}
+
+func TestMasterBookGuardianResolvesTicketAndPromotesSubAgentTasks(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "guardian.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	wb := &fakeWatchingBook{
+		commits: []ghostbook.CommitSummary{
+			{CommitSHA: "sha_init", FullSHA: "sha_init", AuthorEmail: "alice@example.com", CommitMessage: "Initial"},
+		},
+		diffs: map[string]string{
+			"sha_human_2": "+ Confirmed direct wire without PB onboarding. Idea: benchmark Singapore custodian APIs.",
+		},
+	}
+	comp := &fakeCompiler{
+		res: CompilationResult{
+			ResolvedTickets: []string{"T1-001"},
+			PromotedTasks: []PromotedTask{
+				{Role: "scout", Title: "Benchmark Singapore custodian APIs", Description: "Research top 3 providers", Priority: 20},
+				{Role: "builder", Title: "Prototype direct wire status screen", Description: "Add UI flow on staging", Priority: 30},
+			},
+		},
+	}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		Ghostbook: wb,
+		Compiler:  comp,
+	})
+	ctx := context.Background()
+	_, _ = orch.SeedInitialGaps(ctx)
+	aprID, _ := st.CreateApproval(ctx, store.Approval{
+		Kind:         "proactive_dm",
+		TargetUserID: 10002,
+		TicketID:     "T1-001",
+		Body:         "Stale outreach draft",
+	})
+
+	// 1. Bootstrap tick records head SHA without replaying history.
+	g1, err := orch.RunBookGuardian(ctx)
+	if err != nil || g1.CommitsInspected != 0 {
+		t.Fatalf("expected bootstrap to inspect 0 commits, got %+v err=%v", g1, err)
+	}
+
+	// 2. New human commit + agent self-commit arrive: agent commit is skipped, human commit resolves T1-001,
+	// cancels stale approval aprID, and promotes [scout] + [builder] goals.
+	wb.commits = []ghostbook.CommitSummary{
+		{CommitSHA: "sha_bot_3", FullSHA: "sha_bot_3", AuthorEmail: wl.EmailAddress, CommitMessage: "ghostdesk(compiler): auto"},
+		{CommitSHA: "sha_human_2", FullSHA: "sha_human_2", AuthorName: "Alice Smith", AuthorEmail: "alice@example.com", CommitMessage: "Update wire rail and custodian idea", FilesChanged: []string{"04-rails.md"}},
+		{CommitSHA: "sha_init", FullSHA: "sha_init", AuthorEmail: "alice@example.com", CommitMessage: "Initial"},
+	}
+	g2, err := orch.RunBookGuardian(ctx)
+	if err != nil || g2.CommitsInspected != 1 || g2.ResolvedTickets != 1 || g2.PromotedGoals != 2 {
+		t.Fatalf("unexpected guardian result: %+v err=%v", g2, err)
+	}
+	tkt, _ := st.GetTicket(ctx, "T1-001")
+	if tkt.Status != "resolved" {
+		t.Fatalf("expected T1-001 resolved by human book edit, got %q", tkt.Status)
+	}
+	aprAfter, _ := st.GetApproval(ctx, aprID)
+	if aprAfter.Status != "rejected" {
+		t.Fatalf("expected stale pending outreach auto-cancelled, got %q", aprAfter.Status)
+	}
+	activeGoals, _ := st.ListGoals(ctx, "active")
+	if len(activeGoals) != 2 || !strings.HasPrefix(activeGoals[0].Title, "[scout]") {
+		t.Fatalf("expected 2 promoted role-tagged goals, got %+v", activeGoals)
 	}
 }

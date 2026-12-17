@@ -128,12 +128,21 @@ type noteView struct {
 	UpdatedAt   string
 }
 
+type goalView struct {
+	ID          string
+	Status      string
+	Title       string
+	Description string
+	Notes       string
+}
+
 type dashboardData struct {
 	TeamID        string
 	GhostbookURL  string
 	Paused        bool
 	Metrics       store.Metrics
 	Pending       []approvalView
+	Goals         []goalView
 	Recent        []approvalView
 	Meetings      []meetingView
 	Notes         []noteView
@@ -164,6 +173,7 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 	artifacts, _ := d.store.ListRecentMeetingArtifacts(ctx, 5)
 	adminID, loc := d.primaryAdmin(ctx)
 	notesRaw, _ := d.store.ListPrivateNotesForUser(ctx, adminID, true, 8)
+	goalsRaw, _ := d.store.ListGoals(ctx, "")
 
 	pending := make([]approvalView, 0, len(pendingRaw))
 	for _, a := range pendingRaw {
@@ -210,12 +220,27 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	goals := make([]goalView, 0, len(goalsRaw))
+	for _, g := range goalsRaw {
+		if g.Status == "completed" {
+			continue
+		}
+		goals = append(goals, goalView{
+			ID:          g.ID,
+			Status:      g.Status,
+			Title:       g.Title,
+			Description: g.Description,
+			Notes:       g.Notes,
+		})
+	}
+
 	data := dashboardData{
 		TeamID:        d.wl.TeamID,
 		GhostbookURL:  d.wl.GhostbookURL,
 		Paused:        metrics.Paused,
 		Metrics:       metrics,
 		Pending:       pending,
+		Goals:         goals,
 		Recent:        recent,
 		Meetings:      meetings,
 		Notes:         notes,
@@ -511,6 +536,23 @@ const dashboardHTML = `<!doctype html>
     {{end}}
   {{else}}
     <div class="empty">No pending approvals. All agent drafts are cleared.</div>
+  {{end}}
+
+  {{if .Goals}}
+  <h2>Team Goals &amp; Promoted Sub-Agent Tasks</h2>
+  <table>
+    <thead><tr><th>ID</th><th>Status</th><th>Goal / Task</th><th>Latest Progress</th></tr></thead>
+    <tbody>
+      {{range .Goals}}
+      <tr>
+        <td><code>{{.ID}}</code></td>
+        <td><span class="pill kind">{{.Status}}</span></td>
+        <td><strong>{{.Title}}</strong>{{if .Description}}<div style="color:var(--muted);font-size:12px;margin-top:2px">{{.Description}}</div>{{end}}</td>
+        <td>{{if .Notes}}{{.Notes}}{{else}}—{{end}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
   {{end}}
 
   {{if .Meetings}}

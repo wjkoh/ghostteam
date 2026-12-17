@@ -11,6 +11,23 @@ import (
 	"time"
 )
 
+// CommitSummary represents one Git commit returned by Ghostbook list_recent_changes.
+type CommitSummary struct {
+	CommitSHA     string   `json:"commit_sha"`
+	FullSHA       string   `json:"full_sha"`
+	AuthorName    string   `json:"author_name"`
+	AuthorEmail   string   `json:"author_email"`
+	CommitMessage string   `json:"commit_message"`
+	FilesChanged  []string `json:"files_changed"`
+	TimestampISO  string   `json:"timestamp_iso"`
+}
+
+// BookWatcher is an optional extension of BookClient for change-triggered Master Book guardianship.
+type BookWatcher interface {
+	ListRecentChanges(ctx context.Context, limit int) ([]CommitSummary, error)
+	GetCommitDiff(ctx context.Context, commitSHA string) (string, error)
+}
+
 type BookClient interface {
 	Search(ctx context.Context, query string) (string, error)
 	TableOfContents(ctx context.Context) (string, error)
@@ -146,6 +163,61 @@ func (c *Client) PatchChapterSurgical(ctx context.Context, slug, commitMessage, 
 	}
 	_, err = c.postMCP(ctx, payload)
 	return err
+}
+
+func (c *Client) ListRecentChanges(ctx context.Context, limit int) ([]CommitSummary, error) {
+	if c.baseURL == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      6,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "list_recent_changes",
+			"arguments": map[string]any{
+				"limit": limit,
+			},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	raw, err := c.postMCP(ctx, payload)
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		Commits []CommitSummary `json:"commits"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil, fmt.Errorf("ghostbook parse recent changes: %w", err)
+	}
+	return parsed.Commits, nil
+}
+
+func (c *Client) GetCommitDiff(ctx context.Context, commitSHA string) (string, error) {
+	if c.baseURL == "" || strings.TrimSpace(commitSHA) == "" {
+		return "", nil
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      7,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "get_commit_diff",
+			"arguments": map[string]any{
+				"commit_sha": strings.TrimSpace(commitSHA),
+			},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return c.postMCP(ctx, payload)
 }
 
 func (c *Client) postMCP(ctx context.Context, body []byte) (string, error) {

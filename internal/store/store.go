@@ -1254,6 +1254,15 @@ func (s *Store) HasPendingApprovalForTicket(ctx context.Context, kind, ticketID 
 	return n > 0, err
 }
 
+func (s *Store) CancelPendingApprovalsForTicket(ctx context.Context, ticketID, reason string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE approvals SET status='rejected', decision_reason=?, decided_at=?
+		WHERE ticket_id=? AND status='pending'
+	`, reason, now, ticketID)
+	return err
+}
+
 func (s *Store) CreatePrivateNote(ctx context.Context, n PrivateNote) (string, error) {
 	if n.ID == "" {
 		n.ID = "note_" + uuid.NewString()[:8]

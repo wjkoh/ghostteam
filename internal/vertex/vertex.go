@@ -709,16 +709,19 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 	if strings.TrimSpace(req.RawContent) == "" {
 		return orchestrator.CompilationResult{}, nil
 	}
-	sysPrompt := "You are the Knowledge Compiler for an internal AI agent team. " +
-		"Analyze the provided meeting transcript, chat log, or research dossier against the Master Book table of contents and open /board gaps. " +
-		"Separate mature, factual, shareable updates for the Master Book from immature, trivial, or sensitive items that belong ONLY in private working memory. " +
-		"Tag a book patch risk='low' ONLY for routine factual additions, meeting notes, dates, or verified contact/status updates; " +
-		"tag risk='high' for any architectural change, regulatory/compliance rule, pricing/commercial term, or invariant-adjacent edit. " +
-		"Never put sensitive personal remarks, unverified rumors, or raw chatter into book_patches; put them in private_notes with sensitivity='private_only' or 'working_draft'. " +
+	sysPrompt := "You are the Knowledge Compiler and Master Book Guardian for an internal AI agent team. " +
+		"Analyze the provided meeting transcript, chat log, research dossier, or Master Book human commit diff against the Master Book table of contents and open /board gaps. " +
+		"Responsibilities: " +
+		"1) Maintain Master Book neatness without ever rewriting human prose style unprompted: emit book_patches ONLY for verified factual additions, cross-chapter consistency syncs, or answering open gaps. Tag risk='low' ONLY for routine factual notes or dates; tag risk='high' for architectural, regulatory, commercial, or cross-chapter structural edits. " +
+		"2) Keep immature, trivial, or sensitive items strictly out of book_patches; put them in private_notes (private_only or working_draft). " +
+		"3) If the input definitively answers any open /board ticket ID, list that exact ticket ID in resolved_tickets so GhostDesk closes the ticket and cancels stale outreach drafts. " +
+		"4) Promote ONLY concrete, high-leverage ideas or core kill-or-scale follow-ups discovered in the input into promoted_tasks assigned to the right sub-agent role: 'scout' (public/regulatory/market research), 'builder' (code/UI prototype or staging test), 'compiler' (cross-chapter reconciliation), or 'coordinator' (only when a binary human decision is truly required). Never promote shallow status check-ins. " +
 		"Respond ONLY with JSON matching: " +
 		"{\"book_patches\":[{\"chapter\":\"slug\",\"risk\":\"low|high\",\"citation\":\"string\",\"old_text\":\"\",\"new_text\":\"string\",\"summary\":\"string\",\"ticket_id\":\"\"}]," +
 		"\"private_notes\":[{\"sensitivity\":\"private_only|working_draft|candidate_for_book\",\"chapter_hint\":\"\",\"content\":\"string\"}]," +
-		"\"new_goals\":[\"optional concise goal\"]}. If nothing warrants a Master Book edit, return empty arrays."
+		"\"resolved_tickets\":[\"T1-001\"]," +
+		"\"promoted_tasks\":[{\"role\":\"scout|builder|compiler|coordinator\",\"title\":\"string\",\"description\":\"string\",\"priority\":30}]," +
+		"\"new_goals\":[]}. If nothing actionable exists, return empty arrays."
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Source: %s (%s)\n", strings.TrimSpace(req.SourceKind), strings.TrimSpace(req.SourceRef))

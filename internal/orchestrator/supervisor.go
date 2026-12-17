@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/wjkoh/ghostdesk/internal/config"
+	"github.com/wjkoh/ghostdesk/internal/ghostbook"
 	"github.com/wjkoh/ghostdesk/internal/policy"
 	"github.com/wjkoh/ghostdesk/internal/store"
 )
@@ -45,11 +46,22 @@ type PrivateNoteProposal struct {
 	Content     string `json:"content"`
 }
 
-// CompilationResult classifies newly extracted intelligence into Master Book patches, private working notes, and follow-up goals.
+// PromotedTask is a concrete, high-leverage next task routed to a specific sub-agent role.
+type PromotedTask struct {
+	Role        string `json:"role"` // "scout" | "builder" | "compiler" | "coordinator"
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Priority    int    `json:"priority,omitempty"`
+}
+
+// CompilationResult classifies newly extracted intelligence into Master Book patches, private working notes,
+// newly resolved tickets, and promoted next tasks for sub-agents.
 type CompilationResult struct {
-	BookPatches  []ChapterPatchProposal `json:"book_patches"`
-	PrivateNotes []PrivateNoteProposal  `json:"private_notes"`
-	NewGoals     []string               `json:"new_goals,omitempty"`
+	BookPatches     []ChapterPatchProposal `json:"book_patches"`
+	PrivateNotes    []PrivateNoteProposal  `json:"private_notes"`
+	ResolvedTickets []string               `json:"resolved_tickets,omitempty"`
+	PromotedTasks   []PromotedTask         `json:"promoted_tasks,omitempty"`
+	NewGoals        []string               `json:"new_goals,omitempty"`
 }
 
 // KnowledgeCompiler abstracts the gemini-4-neon HIGH reasoning pass for hermetic offline testing.
@@ -75,11 +87,12 @@ type bookPatchMeta struct {
 
 // CompileSummary reports the outcome of a Knowledge Compiler pass.
 type CompileSummary struct {
-	AutoPatched   int
-	QueuedPatches int
-	HaltedPatches int
-	PrivateNotes  int
-	NewGoals      int
+	AutoPatched     int
+	QueuedPatches   int
+	HaltedPatches   int
+	PrivateNotes    int
+	ResolvedTickets int
+	NewGoals        int
 }
 
 // CompileAndApply runs the HIGH-thinking Knowledge Compiler on raw content, stores private or immature notes
@@ -147,6 +160,48 @@ func (o *Orchestrator) CompileAndApply(
 			Content:     content,
 		}); err == nil {
 			out.PrivateNotes++
+		}
+	}
+
+	for _, tid := range res.ResolvedTickets {
+		tid = strings.TrimSpace(tid)
+		if tid == "" {
+			continue
+		}
+		if err := o.store.UpdateTicketStatus(ctx, tid, "resolved", fmt.Sprintf("Resolved via %s (%s)", sourceKind, sourceRef)); err == nil {
+			out.ResolvedTickets++
+			_ = o.store.CancelPendingApprovalsForTicket(ctx, tid, fmt.Sprintf("Auto-cancelled: answered in %s (%s)", sourceKind, sourceRef))
+			_ = o.store.UpdateGoalProgress(ctx, "goal_"+strings.ToLower(tid), "completed", "resolved via "+sourceKind, time.Now().UTC())
+		}
+	}
+
+	for _, pt := range res.PromotedTasks {
+		title := strings.TrimSpace(pt.Title)
+		if title == "" {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(pt.Role))
+		switch role {
+		case "scout", "builder", "compiler", "coordinator":
+		default:
+			role = "scout"
+		}
+		prio := pt.Priority
+		if prio <= 0 {
+			prio = 40
+		}
+		desc := strings.TrimSpace(pt.Description)
+		if desc == "" {
+			desc = fmt.Sprintf("Promoted from %s (%s)", sourceKind, sourceRef)
+		}
+		if _, err := o.store.UpsertGoal(ctx, store.Goal{
+			Title:       fmt.Sprintf("[%s] %s", role, title),
+			Description: desc,
+			Priority:    prio,
+			Status:      "active",
+			OwnerUserID: ownerUserID,
+		}); err == nil {
+			out.NewGoals++
 		}
 	}
 
@@ -368,16 +423,137 @@ func (o *Orchestrator) ReconcileCompletedBots(ctx context.Context, now time.Time
 	return reconciled, nil
 }
 
+// GuardianResult summarizes one change-triggered Master Book Guardian check.
+type GuardianResult struct {
+	CommitsInspected int
+	ConflictsHalted  int
+	ResolvedTickets  int
+	PromotedGoals    int
+	SyncedPatches    int
+}
+
+// RunBookGuardian polls Ghostbook list_recent_changes (zero LLM cost when idle) and inspects any new human commits
+// to catch invariant contradictions, auto-close answered /board gaps, propose cross-chapter syncs, and promote
+// high-leverage ideas into concrete next tasks for Scout, Builder, Compiler, and Coordinator sub-agents.
+func (o *Orchestrator) RunBookGuardian(ctx context.Context) (GuardianResult, error) {
+	var res GuardianResult
+	if o.book == nil {
+		return res, nil
+	}
+	watcher, ok := o.book.(ghostbook.BookWatcher)
+	if !ok {
+		return res, nil
+	}
+	if paused, err := o.store.IsPaused(ctx); err != nil {
+		return res, err
+	} else if paused {
+		return res, policy.ErrSystemPaused
+	}
+
+	commits, err := watcher.ListRecentChanges(ctx, 10)
+	if err != nil || len(commits) == 0 {
+		return res, err
+	}
+	latestSHA := strings.TrimSpace(commits[0].FullSHA)
+	if latestSHA == "" {
+		latestSHA = strings.TrimSpace(commits[0].CommitSHA)
+	}
+	if latestSHA == "" {
+		return res, nil
+	}
+
+	lastSeen, seenExists, err := o.store.GetRuntimeValue(ctx, "last_seen_book_sha")
+	if err != nil {
+		return res, err
+	}
+	// First bootstrap records the head SHA without replaying historical commits.
+	if !seenExists || strings.TrimSpace(lastSeen) == "" {
+		_ = o.store.SetRuntimeValue(ctx, "last_seen_book_sha", latestSHA)
+		return res, nil
+	}
+	if strings.EqualFold(strings.TrimSpace(lastSeen), latestSHA) {
+		return res, nil
+	}
+
+	// Collect unseen commits oldest-first (capped at 5 per tick).
+	var unseen []ghostbook.CommitSummary
+	for _, c := range commits {
+		sha := strings.TrimSpace(c.FullSHA)
+		if sha == "" {
+			sha = strings.TrimSpace(c.CommitSHA)
+		}
+		if strings.EqualFold(sha, strings.TrimSpace(lastSeen)) {
+			break
+		}
+		unseen = append(unseen, c)
+		if len(unseen) >= 5 {
+			break
+		}
+	}
+	// Reverse to process chronologically.
+	for i, j := 0, len(unseen)-1; i < j; i, j = i+1, j-1 {
+		unseen[i], unseen[j] = unseen[j], unseen[i]
+	}
+
+	for _, c := range unseen {
+		// Prevent self-editing loops: skip commits authored by this agent.
+		if strings.EqualFold(strings.TrimSpace(c.AuthorEmail), strings.TrimSpace(o.wl.EmailAddress)) ||
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.CommitMessage)), "ghostdesk") {
+			continue
+		}
+		sha := strings.TrimSpace(c.CommitSHA)
+		if sha == "" {
+			sha = strings.TrimSpace(c.FullSHA)
+		}
+		diff, dErr := watcher.GetCommitDiff(ctx, sha)
+		if dErr != nil || strings.TrimSpace(diff) == "" {
+			continue
+		}
+		res.CommitsInspected++
+
+		chapters := strings.Join(c.FilesChanged, ", ")
+		check, gErr := o.gate.CheckContradiction(ctx, chapters, diff)
+		if gErr == nil && check.Conflict {
+			_ = o.escalateConflict(ctx, config.User{DisplayName: "Master Book Guardian (" + c.AuthorName + ")"}, "", truncateRunes(diff, 800), check.Reason)
+			res.ConflictsHalted++
+			continue
+		}
+
+		rawContent := fmt.Sprintf("Author: %s <%s>\nCommit: %s (%s)\nFiles: %s\n\nUnified Diff:\n%s",
+			c.AuthorName, c.AuthorEmail, sha, c.CommitMessage, chapters, truncateRunes(diff, 14000))
+		cRes, cErr := o.CompileAndApply(ctx, "master_book_change", sha, 0, c.CommitMessage, rawContent)
+		if cErr != nil {
+			o.log.Warn("book guardian compile failed", "commit", sha, "err", cErr)
+			continue
+		}
+		res.ResolvedTickets += cRes.ResolvedTickets
+		res.PromotedGoals += cRes.NewGoals
+		res.SyncedPatches += cRes.AutoPatched + cRes.QueuedPatches
+
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			EventType:  "book_guardian_commit",
+			BeforeText: fmt.Sprintf("%s by %s (%s)", sha, c.AuthorName, chapters),
+			AfterText:  fmt.Sprintf("resolved=%d promoted_goals=%d synced_patches=%d", cRes.ResolvedTickets, cRes.NewGoals, cRes.AutoPatched+cRes.QueuedPatches),
+			Decision:   "audited",
+		})
+	}
+
+	_ = o.store.SetRuntimeValue(ctx, "last_seen_book_sha", latestSHA)
+	return res, nil
+}
+
 // SupervisorResult summarizes one bounded 24/7 autonomous supervisor cycle.
 type SupervisorResult struct {
 	GoalsWorked     int
 	PromptedForGoal bool
 	QueuedApprovals int
 	CompiledPatches int
+	BookCommits     int
+	PromotedGoals   int
 }
 
 // RunSupervisorTick executes one 24/7 autonomous goal-seeking cycle across bounded parallel role workers
-// (Scout, HIGH-thinking Compiler, and approval-gated Coordinator). Global /pause halts all work fail-closed.
+// (Book Guardian, Scout, HIGH-thinking Compiler, and approval-gated Coordinator). Global /pause halts all work fail-closed.
 func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (SupervisorResult, error) {
 	var res SupervisorResult
 	if paused, err := o.store.IsPaused(ctx); err != nil {
@@ -387,6 +563,16 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+
+	// Step 0: Change-triggered Master Book Guardian checks for new human commits (zero LLM spend when idle),
+	// resolves newly answered gaps, catches contradictions, and promotes fresh ideas into sub-agent goals.
+	if gRes, gErr := o.RunBookGuardian(ctx); gErr == nil {
+		res.BookCommits = gRes.CommitsInspected
+		res.PromotedGoals = gRes.PromotedGoals
+		res.CompiledPatches += gRes.SyncedPatches
+	} else if !errors.Is(gErr, policy.ErrSystemPaused) {
+		o.log.Warn("book guardian check error", "err", gErr)
 	}
 
 	// Ensure open /board gap tickets are represented in the persistent goal queue.
