@@ -215,6 +215,21 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		BrightDataZone:   os.Getenv("BRIGHTDATA_ZONE"),
 	})
 
+	var ghAppProvider *builder.GitHubAppTokenProvider
+	ghAppCfg := builder.GitHubAppConfigFromEnv()
+	if ghAppCfg.Enabled() {
+		p, aErr := builder.NewGitHubAppTokenProvider(ghAppCfg)
+		if aErr != nil {
+			logger.Warn("failed to initialize github app token provider; falling back to static token", "err", aErr)
+		} else {
+			ghAppProvider = p
+			logger.Info("github app bot authentication enabled",
+				"app_id", ghAppCfg.AppID,
+				"installation_id", ghAppCfg.InstallationID,
+			)
+		}
+	}
+
 	var builderWorker builder.StagingWorker
 	autoDeployStaging := envBool("BUILDER_AUTO_DEPLOY_STAGING", false)
 	ghCfg := builder.GitHubConfig{
@@ -229,6 +244,9 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		LiveSoakWorkflow:  os.Getenv("BUILDER_LIVE_SOAK_WORKFLOW"),
 		AutoApprovePR:     envBool("BUILDER_AUTO_APPROVE_PR", false),
 		AutoDeployStaging: autoDeployStaging,
+	}
+	if ghAppProvider != nil {
+		ghCfg.TokenProvider = ghAppProvider.Token
 	}
 	if ghCfg.Enabled() {
 		builderWorker = builder.NewGitHubWorker(ghCfg)
@@ -338,9 +356,13 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	if prToken == "" {
 		prToken = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
 	}
-	if prToken != "" {
-		prGitHub = builder.NewPRReviewClient(prToken, "")
-		logger.Info("github 3-persona PR review gate enabled", "gemini_code_assist", wl.PRGeminiCodeAssist, "reviewers", wl.PRReviewers)
+	if ghAppProvider != nil || prToken != "" {
+		prClient := builder.NewPRReviewClient(prToken, "")
+		if ghAppProvider != nil {
+			prClient.SetTokenProvider(ghAppProvider.Token)
+		}
+		prGitHub = prClient
+		logger.Info("github 3-persona PR review gate enabled", "github_app", ghAppProvider != nil, "gemini_code_assist", wl.PRGeminiCodeAssist, "reviewers", wl.PRReviewers)
 	}
 
 	mediaDir := strings.TrimSpace(os.Getenv("MEDIA_DIR"))

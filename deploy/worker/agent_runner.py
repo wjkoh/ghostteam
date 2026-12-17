@@ -6,12 +6,14 @@ multi-turn research, coding, git, GitHub PR API, and Playwright Chromium verific
 inside /workspace with parallel tool batching and pre-cloned git setup.
 """
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -409,6 +411,65 @@ def execute_tool(name: str, args: dict, state: dict) -> dict:
         return {"error": str(exc)}
 
 
+def init_github_app_token() -> bool:
+    """Mint a short-lived GitHub App installation token when GITHUB_APP_* credentials are configured."""
+    app_id = os.environ.get("GITHUB_APP_ID", "").strip()
+    inst_id = os.environ.get("GITHUB_APP_INSTALLATION_ID", "").strip()
+    pem_raw = os.environ.get("GITHUB_APP_PRIVATE_KEY", "").strip()
+    pem_path = os.environ.get("GITHUB_APP_PRIVATE_KEY_PATH", "").strip()
+    if not app_id or not inst_id or (not pem_raw and not pem_path):
+        return False
+    tmp_pem = None
+    try:
+        key_file = pem_path
+        if not key_file:
+            fd, tmp_pem = tempfile.mkstemp(prefix="ghapp-", suffix=".pem")
+            os.chmod(tmp_pem, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(pem_raw)
+                if not pem_raw.endswith("\n"):
+                    f.write("\n")
+            key_file = tmp_pem
+
+        def b64u(data: bytes) -> str:
+            return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+        now = int(time.time())
+        header = b64u(json.dumps({"alg": "RS256", "typ": "JWT"}).encode("utf-8"))
+        claims = b64u(json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}).encode("utf-8"))
+        signing_input = f"{header}.{claims}".encode("ascii")
+        sig = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_file], input=signing_input, timeout=15)
+        jwt_tok = f"{header}.{claims}.{b64u(sig)}"
+
+        url = f"https://api.github.com/app/installations/{urllib.parse.quote(inst_id, safe='')}/access_tokens"
+        req = urllib.request.Request(
+            url,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {jwt_tok}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "ghostteam-worker",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        inst_tok = str(data.get("token", "")).strip()
+        if inst_tok:
+            os.environ["GITHUB_TOKEN"] = inst_tok
+            print(f"github app installation token minted cleanly (app_id={app_id}, installation_id={inst_id})", file=sys.stderr, flush=True)
+            return True
+    except Exception as exc:
+        print(f"github app token mint warning (falling back to static GITHUB_TOKEN): {exc}", file=sys.stderr, flush=True)
+    finally:
+        if tmp_pem and os.path.exists(tmp_pem):
+            try:
+                os.remove(tmp_pem)
+            except OSError:
+                pass
+    return False
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: agent_runner.py <result_file>", file=sys.stderr)
@@ -426,6 +487,7 @@ def main() -> int:
     location = os.environ.get("VERTEX_LOCATION", "global")
     project = get_project_id()
 
+    init_github_app_token()
     preclone_note = preclone_workspace(payload)
 
     system_prompt = (

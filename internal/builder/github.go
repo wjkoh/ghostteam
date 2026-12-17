@@ -25,7 +25,8 @@ type GitHubConfig struct {
 	Owner             string
 	Repo              string
 	Token             string
-	ReviewerToken     string // Optional separate bot/reviewer token for PR auto-approval.
+	TokenProvider     func(context.Context) (string, error) // Optional GitHub App installation token provider.
+	ReviewerToken     string                                // Optional separate bot/reviewer token for PR auto-approval.
 	BaseBranch        string
 	StagingTarget     string
 	VerifyWorkflow    string
@@ -65,11 +66,11 @@ func (c GitHubConfig) normalized() GitHubConfig {
 	return c
 }
 
-// Enabled reports whether GitHub owner, repo, token, and locked staging target are configured.
+// Enabled reports whether GitHub owner, repo, auth token (or App provider), and locked staging target are configured.
 func (c GitHubConfig) Enabled() bool {
 	return strings.TrimSpace(c.Owner) != "" &&
 		strings.TrimSpace(c.Repo) != "" &&
-		strings.TrimSpace(c.Token) != "" &&
+		(strings.TrimSpace(c.Token) != "" || c.TokenProvider != nil) &&
 		strings.TrimSpace(c.StagingTarget) != ""
 }
 
@@ -278,6 +279,13 @@ func (w *GitHubWorker) dispatchWorkflow(ctx context.Context, workflowFile, ref s
 }
 
 func (w *GitHubWorker) doJSON(ctx context.Context, method, endpoint, token string, body any) (int, []byte, error) {
+	if token == w.cfg.Token && w.cfg.TokenProvider != nil {
+		if dynamicTok, err := w.cfg.TokenProvider(ctx); err == nil && strings.TrimSpace(dynamicTok) != "" {
+			token = strings.TrimSpace(dynamicTok)
+		} else if err != nil && strings.TrimSpace(token) == "" {
+			return 0, nil, err
+		}
+	}
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)

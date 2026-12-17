@@ -61,9 +61,10 @@ type PRSnapshot struct {
 // PRReviewClient interacts with the GitHub REST API across any allowlisted owner/repo to inspect PR diffs,
 // CI check runs, Gemini Code Assist comments, request reviewers, post consolidated reviews, and close rejected PRs.
 type PRReviewClient struct {
-	token   string
-	apiBase string
-	http    *http.Client
+	token         string
+	tokenProvider func(context.Context) (string, error)
+	apiBase       string
+	http          *http.Client
 }
 
 // NewPRReviewClient constructs a GitHub REST client for multi-repo PR inspection and review posting.
@@ -79,6 +80,14 @@ func NewPRReviewClient(token, apiBase string) *PRReviewClient {
 	}
 }
 
+// SetTokenProvider installs a dynamic token provider (for example, GitHubAppTokenProvider.Token)
+// that takes precedence over a static PAT token.
+func (c *PRReviewClient) SetTokenProvider(fn func(context.Context) (string, error)) {
+	if c != nil {
+		c.tokenProvider = fn
+	}
+}
+
 // SetHTTPClient overrides the underlying HTTP client for hermetic testing.
 func (c *PRReviewClient) SetHTTPClient(hc *http.Client) {
 	if hc != nil {
@@ -86,9 +95,9 @@ func (c *PRReviewClient) SetHTTPClient(hc *http.Client) {
 	}
 }
 
-// Enabled reports whether a GitHub bearer token is configured.
+// Enabled reports whether a dynamic token provider or static GitHub bearer token is configured.
 func (c *PRReviewClient) Enabled() bool {
-	return c != nil && strings.TrimSpace(c.token) != ""
+	return c != nil && (c.tokenProvider != nil || strings.TrimSpace(c.token) != "")
 }
 
 // GetPullRequest fetches metadata, unified diff (capped at 60 KiB), check runs, issue comments, and review comments.
@@ -417,7 +426,27 @@ func isGeminiReviewerLogin(login string) bool {
 	return false
 }
 
+func (c *PRReviewClient) bearerToken(ctx context.Context) (string, error) {
+	if c.tokenProvider != nil {
+		tok, err := c.tokenProvider(ctx)
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(tok) != "" {
+			return strings.TrimSpace(tok), nil
+		}
+	}
+	if strings.TrimSpace(c.token) == "" {
+		return "", ErrNotConfigured
+	}
+	return strings.TrimSpace(c.token), nil
+}
+
 func (c *PRReviewClient) do(ctx context.Context, method, endpoint, accept string, body any, maxBytes int64) (int, []byte, error) {
+	tok, err := c.bearerToken(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -431,7 +460,7 @@ func (c *PRReviewClient) do(ctx context.Context, method, endpoint, accept string
 		return 0, nil, err
 	}
 	req.Header.Set("Accept", accept)
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
