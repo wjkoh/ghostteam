@@ -15,6 +15,9 @@ import (
 )
 
 func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Update) error {
+	if o.telemetry != nil {
+		o.telemetry.RecordEvent("telegram_update", true)
+	}
 	if upd.CallbackQuery != nil {
 		return o.handleCallback(ctx, upd.CallbackQuery)
 	}

@@ -41,6 +41,8 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		now = time.Now().UTC()
 	}
 
+	tickStart := time.Now()
+
 	// Step 0: Change-triggered Master Book Guardian checks for new human commits (zero LLM spend when idle),
 	// resolves newly answered gaps, catches contradictions, and promotes fresh ideas into sub-agent goals.
 	if gRes, gErr := o.RunBookGuardian(ctx); gErr == nil {
@@ -52,32 +54,66 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 	}
 
 	// Step 0a: Refresh cached live Telegram group rosters every 6h so group routing matches real members.
-	_ = o.RefreshGroupRosters(ctx, now)
+	rosterRooms := o.RefreshGroupRosters(ctx, now)
+	if rosterRooms > 0 && o.telemetry != nil {
+		o.telemetry.RecordEvent("roster_refresh", true)
+	}
 
 	// Step 0b: Passive Group Digest Sweep batches new substantive human messages across both silent_observer_only
 	// and approval_gated_post rooms into private working memory and the Knowledge Compiler (strictly zero group replies).
 	if digested, compiled, dErr := o.RunPassiveGroupDigestSweep(ctx, now); dErr == nil {
 		res.GroupDigests = digested
 		res.CompiledPatches += compiled
+		if digested > 0 && o.telemetry != nil {
+			o.telemetry.RecordEvent("group_digest", true)
+		}
 	} else if !errors.Is(dErr, policy.ErrSystemPaused) {
 		o.log.Warn("passive group digest sweep error", "err", dErr)
 	}
 
 	// Step 0c: Reconcile finished Cloud Run PR worker results (non-blocking GCS check) and run the
 	// change-triggered Autonomous Multi-Persona Self-Improvement Loop (default 4h cadence, max 2 PRs/day).
-	_ = o.ReconcileCloudRunPRJobs(ctx, now)
+	prDone := o.ReconcileCloudRunPRJobs(ctx, now)
+	if prDone > 0 && o.telemetry != nil {
+		o.telemetry.RecordEvent("cloudrun_completed", true)
+	}
 	if sRes, sErr := o.RunAutonomousSelfImprovement(ctx, now); sErr == nil {
 		res.AutonomousPRs = sRes.DispatchedPRs
 		res.DecisionProposals = sRes.DecisionCards
 		res.QueuedApprovals += sRes.DecisionCards
+		if o.telemetry != nil {
+			if sRes.SkippedIdle {
+				o.telemetry.RecordEvent("self_improve_idle_skip", true)
+			} else if sRes.ProposalsEvaluated > 0 || sRes.DispatchedPRs > 0 || sRes.DecisionCards > 0 {
+				o.telemetry.RecordEvent("self_improve_run", true)
+			}
+		}
 	} else if !errors.Is(sErr, policy.ErrSystemPaused) {
 		o.log.Warn("autonomous self-improvement loop error", "err", sErr)
 	}
 
 	// Step 0d: Daily online SQLite hot backup (VACUUM INTO -> gzip -> private GCS bucket, once per UTC day).
-	if _, bErr := o.MaybeBackupDatabaseToGCS(ctx, now); bErr != nil {
+	backupURI, bErr := o.MaybeBackupDatabaseToGCS(ctx, now)
+	if bErr != nil {
 		o.log.Warn("daily sqlite gcs backup error", "err", bErr)
+	} else if backupURI != "" && o.telemetry != nil {
+		o.telemetry.RecordEvent("sqlite_backup", true)
 	}
+
+	defer func() {
+		o.log.Info("supervisor tick finished",
+			"duration_ms", time.Since(tickStart).Milliseconds(),
+			"book_commits", res.BookCommits,
+			"roster_rooms", rosterRooms,
+			"group_digests", res.GroupDigests,
+			"pr_reconciled", prDone,
+			"goals_worked", res.GoalsWorked,
+			"compiled_patches", res.CompiledPatches,
+			"queued_approvals", res.QueuedApprovals,
+			"autonomous_prs", res.AutonomousPRs,
+			"backup_uploaded", backupURI != "",
+		)
+	}()
 
 	// Ensure open /board gap tickets are represented in the persistent goal queue.
 	tickets, _ := o.store.ListAllTickets(ctx)

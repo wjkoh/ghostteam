@@ -47,42 +47,90 @@ type ToolCallTrace struct {
 	Error      string `json:"error,omitempty"`
 }
 
+// ToolLatencyStat aggregates cumulative latency and error metrics for one agent tool.
+type ToolLatencyStat struct {
+	Calls     int64  `json:"calls"`
+	Errors    int64  `json:"errors"`
+	AvgMS     int64  `json:"avg_ms"`
+	MaxMS     int64  `json:"max_ms"`
+	LastError string `json:"last_error,omitempty"`
+	totalMS   int64
+}
+
+// ModelLatencyStat aggregates cumulative latency, token spend, and errors for one LLM model.
+type ModelLatencyStat struct {
+	Calls            int64 `json:"calls"`
+	Errors           int64 `json:"errors"`
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CandidatesTokens int64 `json:"candidates_tokens"`
+	ThoughtsTokens   int64 `json:"thoughts_tokens"`
+	AvgMS            int64 `json:"avg_ms"`
+	MaxMS            int64 `json:"max_ms"`
+	totalMS          int64
+}
+
 // Counters summarizes cumulative process telemetry since startup.
 type Counters struct {
-	HTTPRequests      int64  `json:"http_requests"`
-	HTTPErrors        int64  `json:"http_errors"`
-	LLMCalls          int64  `json:"llm_calls"`
-	LLMErrors         int64  `json:"llm_errors"`
-	PromptTokens      int64  `json:"prompt_tokens"`
-	CandidatesTokens  int64  `json:"candidates_tokens"`
-	ThoughtsTokens    int64  `json:"thoughts_tokens"`
-	ToolCalls         int64  `json:"tool_calls"`
-	ToolErrors        int64  `json:"tool_errors"`
-	SupervisorTicks   int64  `json:"supervisor_ticks"`
-	LastSupervisorAt  string `json:"last_supervisor_at,omitempty"`
-	LastSupervisorMsg string `json:"last_supervisor_msg,omitempty"`
+	HTTPRequests         int64  `json:"http_requests"`
+	HTTPErrors           int64  `json:"http_errors"`
+	LLMCalls             int64  `json:"llm_calls"`
+	LLMErrors            int64  `json:"llm_errors"`
+	PromptTokens         int64  `json:"prompt_tokens"`
+	CandidatesTokens     int64  `json:"candidates_tokens"`
+	ThoughtsTokens       int64  `json:"thoughts_tokens"`
+	ToolCalls            int64  `json:"tool_calls"`
+	ToolErrors           int64  `json:"tool_errors"`
+	SupervisorTicks      int64  `json:"supervisor_ticks"`
+	LastSupervisorAt     string `json:"last_supervisor_at,omitempty"`
+	LastSupervisorMsg    string `json:"last_supervisor_msg,omitempty"`
+	TelegramUpdates      int64  `json:"telegram_updates"`
+	TelegramSent         int64  `json:"telegram_sent"`
+	TelegramErrors       int64  `json:"telegram_errors"`
+	BookReads            int64  `json:"book_reads"`
+	BookWrites           int64  `json:"book_writes"`
+	BookErrors           int64  `json:"book_errors"`
+	CloudRunDispatches   int64  `json:"cloudrun_dispatches"`
+	CloudRunCompleted    int64  `json:"cloudrun_completed"`
+	CloudRunErrors       int64  `json:"cloudrun_errors"`
+	SQLiteBackups        int64  `json:"sqlite_backups"`
+	RosterRefreshes      int64  `json:"roster_refreshes"`
+	GroupDigests         int64  `json:"group_digests"`
+	SelfImproveRuns      int64  `json:"self_improve_runs"`
+	SelfImproveIdleSkips int64  `json:"self_improve_idle_skips"`
 }
 
 // Snapshot is the JSON-serializable self-debugging payload returned by /api/telemetry and get_system_telemetry.
 type Snapshot struct {
-	StartedAt       string          `json:"started_at"`
-	UptimeSec       int64           `json:"uptime_sec"`
-	GoVersion       string          `json:"go_version"`
-	Goroutines      int             `json:"goroutines"`
-	AllocMiB        float64         `json:"alloc_mib"`
-	SysMiB          float64         `json:"sys_mib"`
-	Counters        Counters        `json:"counters"`
-	RecentErrors    []LogEntry      `json:"recent_errors"`
-	RecentLLMCalls  []LLMCallTrace  `json:"recent_llm_calls"`
-	RecentToolCalls []ToolCallTrace `json:"recent_tool_calls"`
-	RecentLogs      []LogEntry      `json:"recent_logs"`
+	StartedAt       string                      `json:"started_at"`
+	UptimeSec       int64                       `json:"uptime_sec"`
+	GoVersion       string                      `json:"go_version"`
+	NumCPU          int                         `json:"num_cpu"`
+	Goroutines      int                         `json:"goroutines"`
+	AllocMiB        float64                     `json:"alloc_mib"`
+	HeapInuseMiB    float64                     `json:"heap_inuse_mib"`
+	StackInuseMiB   float64                     `json:"stack_inuse_mib"`
+	SysMiB          float64                     `json:"sys_mib"`
+	HeapObjects     uint64                      `json:"heap_objects"`
+	GCCycles        uint32                      `json:"gc_cycles"`
+	GCPauseTotalMS  float64                     `json:"gc_pause_total_ms"`
+	PprofAddr       string                      `json:"pprof_addr,omitempty"`
+	Counters        Counters                    `json:"counters"`
+	PerToolStats    map[string]ToolLatencyStat  `json:"per_tool_stats,omitempty"`
+	PerModelStats   map[string]ModelLatencyStat `json:"per_model_stats,omitempty"`
+	RecentErrors    []LogEntry                  `json:"recent_errors"`
+	RecentLLMCalls  []LLMCallTrace              `json:"recent_llm_calls"`
+	RecentToolCalls []ToolCallTrace             `json:"recent_tool_calls"`
+	RecentLogs      []LogEntry                  `json:"recent_logs"`
 }
 
 // Collector aggregates bounded in-memory telemetry for outside debugging and agent self-debugging.
 type Collector struct {
 	mu         sync.RWMutex
 	startedAt  time.Time
+	pprofAddr  string
 	counters   Counters
+	toolStats  map[string]ToolLatencyStat
+	modelStats map[string]ModelLatencyStat
 	logs       []LogEntry
 	errs       []LogEntry
 	llmTraces  []LLMCallTrace
@@ -92,7 +140,71 @@ type Collector struct {
 // NewCollector constructs a thread-safe bounded telemetry collector.
 func NewCollector() *Collector {
 	return &Collector{
-		startedAt: time.Now().UTC(),
+		startedAt:  time.Now().UTC(),
+		toolStats:  make(map[string]ToolLatencyStat),
+		modelStats: make(map[string]ModelLatencyStat),
+	}
+}
+
+// SetPprofAddr records the active loopback-only pprof address for diagnostics visibility.
+func (c *Collector) SetPprofAddr(addr string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.pprofAddr = strings.TrimSpace(addr)
+	c.mu.Unlock()
+}
+
+// RecordEvent increments a named subsystem counter for live operational diagnostics.
+func (c *Collector) RecordEvent(kind string, ok bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch kind {
+	case "telegram_update":
+		c.counters.TelegramUpdates++
+	case "telegram_send":
+		if ok {
+			c.counters.TelegramSent++
+		} else {
+			c.counters.TelegramErrors++
+		}
+	case "book_read":
+		c.counters.BookReads++
+		if !ok {
+			c.counters.BookErrors++
+		}
+	case "book_write":
+		c.counters.BookWrites++
+		if !ok {
+			c.counters.BookErrors++
+		}
+	case "cloudrun_dispatch":
+		c.counters.CloudRunDispatches++
+		if !ok {
+			c.counters.CloudRunErrors++
+		}
+	case "cloudrun_completed":
+		c.counters.CloudRunCompleted++
+	case "sqlite_backup":
+		if ok {
+			c.counters.SQLiteBackups++
+		}
+	case "roster_refresh":
+		if ok {
+			c.counters.RosterRefreshes++
+		}
+	case "group_digest":
+		if ok {
+			c.counters.GroupDigests++
+		}
+	case "self_improve_run":
+		c.counters.SelfImproveRuns++
+	case "self_improve_idle_skip":
+		c.counters.SelfImproveIdleSkips++
 	}
 }
 
@@ -125,6 +237,22 @@ func (c *Collector) RecordLLMCall(tr LLMCallTrace) {
 	c.counters.PromptTokens += int64(tr.PromptTokens)
 	c.counters.CandidatesTokens += int64(tr.CandidatesTokens)
 	c.counters.ThoughtsTokens += int64(tr.ThoughtsTokens)
+	if modelKey := strings.TrimSpace(tr.Model); modelKey != "" {
+		st := c.modelStats[modelKey]
+		st.Calls++
+		if !tr.OK {
+			st.Errors++
+		}
+		st.PromptTokens += int64(tr.PromptTokens)
+		st.CandidatesTokens += int64(tr.CandidatesTokens)
+		st.ThoughtsTokens += int64(tr.ThoughtsTokens)
+		st.totalMS += tr.DurationMS
+		st.AvgMS = st.totalMS / st.Calls
+		if tr.DurationMS > st.MaxMS {
+			st.MaxMS = tr.DurationMS
+		}
+		c.modelStats[modelKey] = st
+	}
 	c.llmTraces = appendBounded(c.llmTraces, tr, maxLLMTraces)
 	c.mu.Unlock()
 }
@@ -141,6 +269,22 @@ func (c *Collector) RecordToolCall(tr ToolCallTrace) {
 	c.counters.ToolCalls++
 	if !tr.OK {
 		c.counters.ToolErrors++
+	}
+	if toolKey := strings.TrimSpace(tr.Tool); toolKey != "" {
+		st := c.toolStats[toolKey]
+		st.Calls++
+		if !tr.OK {
+			st.Errors++
+			if tr.Error != "" {
+				st.LastError = tr.Error
+			}
+		}
+		st.totalMS += tr.DurationMS
+		st.AvgMS = st.totalMS / st.Calls
+		if tr.DurationMS > st.MaxMS {
+			st.MaxMS = tr.DurationMS
+		}
+		c.toolStats[toolKey] = st
 	}
 	c.toolTraces = appendBounded(c.toolTraces, tr, maxToolTraces)
 	c.mu.Unlock()
@@ -191,14 +335,31 @@ func (c *Collector) Snapshot() Snapshot {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	toolStats := make(map[string]ToolLatencyStat, len(c.toolStats))
+	for k, v := range c.toolStats {
+		toolStats[k] = v
+	}
+	modelStats := make(map[string]ModelLatencyStat, len(c.modelStats))
+	for k, v := range c.modelStats {
+		modelStats[k] = v
+	}
 	return Snapshot{
 		StartedAt:       c.startedAt.Format(time.RFC3339),
 		UptimeSec:       int64(now.Sub(c.startedAt).Seconds()),
 		GoVersion:       runtime.Version(),
+		NumCPU:          runtime.NumCPU(),
 		Goroutines:      runtime.NumGoroutine(),
 		AllocMiB:        round1(float64(mem.Alloc) / (1024 * 1024)),
+		HeapInuseMiB:    round1(float64(mem.HeapInuse) / (1024 * 1024)),
+		StackInuseMiB:   round1(float64(mem.StackInuse) / (1024 * 1024)),
 		SysMiB:          round1(float64(mem.Sys) / (1024 * 1024)),
+		HeapObjects:     mem.HeapObjects,
+		GCCycles:        mem.NumGC,
+		GCPauseTotalMS:  round1(float64(mem.PauseTotalNs) / 1e6),
+		PprofAddr:       c.pprofAddr,
 		Counters:        c.counters,
+		PerToolStats:    toolStats,
+		PerModelStats:   modelStats,
 		RecentErrors:    reverseCopy(c.errs),
 		RecentLLMCalls:  reverseCopy(c.llmTraces),
 		RecentToolCalls: reverseCopy(c.toolTraces),

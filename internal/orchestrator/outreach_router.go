@@ -389,6 +389,7 @@ func (o *Orchestrator) RefreshGroupRosters(ctx context.Context, now time.Time) i
 		}
 	}
 
+	start := time.Now()
 	next := make(map[int64][]string, len(groups))
 	updatedRooms := 0
 	for _, g := range groups {
@@ -421,6 +422,12 @@ func (o *Orchestrator) RefreshGroupRosters(ctx context.Context, now time.Time) i
 	}
 	o.groupRosterAt = now
 	o.groupRosterMu.Unlock()
+	o.log.Info("refreshed live telegram group rosters",
+		"rooms_refreshed", updatedRooms,
+		"groups_total", len(groups),
+		"users_checked", len(users),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
 	return updatedRooms
 }
 

@@ -283,3 +283,43 @@ func TestBuildRuntimeWiresAdaptersAndEnvHelpers(t *testing.T) {
 		t.Fatalf("expected all runtime adapters wired, got %+v", rt)
 	}
 }
+
+func TestLoopbackPprofGuardAndIsolation(t *testing.T) {
+	for _, allowed := range []string{"127.0.0.1:6060", "127.0.0.1:0", "localhost:6060", "[::1]:6060"} {
+		if !isLoopbackListenAddr(allowed) {
+			t.Fatalf("expected loopback addr %q allowed", allowed)
+		}
+	}
+	for _, blocked := range []string{"", ":6060", "0.0.0.0:6060", "[::]:6060", "192.168.1.5:6060", "example.com:6060"} {
+		if isLoopbackListenAddr(blocked) {
+			t.Fatalf("expected non-loopback addr %q rejected fail-closed", blocked)
+		}
+	}
+
+	pprofSrv := httptest.NewServer(newPprofMux())
+	defer pprofSrv.Close()
+	for _, path := range []string{"/debug/pprof/", "/debug/pprof/goroutine?debug=1"} {
+		resp, err := pprofSrv.Client().Get(pprofSrv.URL + path)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s failed: status=%v err=%v", path, resp, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	// Main public runtime mux MUST NOT expose /debug/pprof/.
+	wlPath := filepath.Join("..", "..", "examples", "whitelist.example.json")
+	rt, err := BuildRuntime(ServerConfig{
+		WhitelistPath: wlPath,
+		DBPath:        filepath.Join(t.TempDir(), "pprof_iso.db"),
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}, context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BuildRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Store.Close() })
+	rec := httptest.NewRecorder()
+	rt.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("public runtime mux must never expose /debug/pprof/, got status %d", rec.Code)
+	}
+}

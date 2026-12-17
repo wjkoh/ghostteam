@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -40,11 +41,12 @@ import (
 
 // ServerConfig configures an in-process or standalone GhostTeam HTTP runtime.
 type ServerConfig struct {
-	WhitelistPath string
-	DBPath        string
-	ListenAddr    string
-	BuildVersion  string
-	Logger        *slog.Logger
+	WhitelistPath   string
+	DBPath          string
+	ListenAddr      string
+	PprofListenAddr string // Loopback-only pprof bind address (e.g. "127.0.0.1:6060"; "off" disables).
+	BuildVersion    string
+	Logger          *slog.Logger
 	// Optional overrides for hermetic E2E tests (leave empty in production).
 	TelegramBaseURL string
 	ResendBaseURL   string
@@ -116,11 +118,16 @@ func RunServeCLI(args []string, buildVersion string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	pprofAddr := strings.TrimSpace(os.Getenv("PPROF_LISTEN_ADDR"))
+	if pprofAddr == "" {
+		pprofAddr = "127.0.0.1:6060"
+	}
 	return RunServe(ctx, ServerConfig{
-		WhitelistPath: *wlPath,
-		DBPath:        *dbPath,
-		ListenAddr:    *listen,
-		BuildVersion:  buildVersion,
+		WhitelistPath:   *wlPath,
+		DBPath:          *dbPath,
+		ListenAddr:      *listen,
+		PprofListenAddr: pprofAddr,
+		BuildVersion:    buildVersion,
 	}, nil)
 }
 
@@ -358,7 +365,10 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 			"uptime_sec":        snap.UptimeSec,
 			"goroutines":        snap.Goroutines,
 			"alloc_mib":         snap.AllocMiB,
+			"heap_inuse_mib":    snap.HeapInuseMiB,
 			"sys_mib":           snap.SysMiB,
+			"gc_cycles":         snap.GCCycles,
+			"pprof_addr":        snap.PprofAddr,
 			"counters":          snap.Counters,
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -490,8 +500,35 @@ func RunServe(ctx context.Context, cfg ServerConfig, onReady func(addr string)) 
 		MaxHeaderBytes:    1 << 20,
 	}
 
+	var pprofSrv *http.Server
+	var pprofLn net.Listener
+	if addr := strings.TrimSpace(cfg.PprofListenAddr); addr != "" && !strings.EqualFold(addr, "off") && !strings.EqualFold(addr, "disabled") {
+		if !isLoopbackListenAddr(addr) {
+			rt.Logger.Warn("refusing to bind pprof on non-loopback address (fail-closed)", "addr", addr)
+		} else if lnPprof, pErr := net.Listen("tcp", addr); pErr != nil {
+			rt.Logger.Warn("loopback pprof listener failed to bind", "addr", addr, "err", pErr)
+		} else {
+			pprofLn = lnPprof
+			pprofSrv = &http.Server{
+				Handler:           newPprofMux(),
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       60 * time.Second,
+			}
+			rt.Telemetry.SetPprofAddr(pprofLn.Addr().String())
+			rt.Logger.Info("loopback pprof diagnostics enabled", "addr", pprofLn.Addr().String())
+			go func() {
+				if err := pprofSrv.Serve(pprofLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					rt.Logger.Warn("pprof server exited with error", "err", err)
+				}
+			}()
+		}
+	}
+
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
+		if pprofSrv != nil {
+			_ = pprofSrv.Close()
+		}
 		cancelWork()
 		wg.Wait()
 		return err
@@ -504,6 +541,9 @@ func RunServe(ctx context.Context, cfg ServerConfig, onReady func(addr string)) 
 		rt.Logger.Info("shutdown signal received; draining in-flight requests and workers", "drain_timeout", drainTimeout.String())
 		shutCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 		defer cancel()
+		if pprofSrv != nil {
+			_ = pprofSrv.Shutdown(shutCtx)
+		}
 		if err := srv.Shutdown(shutCtx); err != nil {
 			rt.Logger.Warn("http server graceful shutdown timeout", "err", err)
 		}
@@ -720,6 +760,34 @@ func envInt(key string, fallback int) int {
 		return n
 	}
 	return fallback
+}
+
+func newPprofMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
+	mux.Handle("/debug/pprof/heap", pprof.Handler("heap"))
+	mux.Handle("/debug/pprof/allocs", pprof.Handler("allocs"))
+	mux.Handle("/debug/pprof/block", pprof.Handler("block"))
+	mux.Handle("/debug/pprof/mutex", pprof.Handler("mutex"))
+	return mux
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func envBool(key string, fallback bool) bool {

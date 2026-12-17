@@ -33,8 +33,35 @@ func TestCollectorRingBufferRedactionAndCounters(t *testing.T) {
 	col.RecordToolCall(ToolCallTrace{Tool: "search_book", DurationMS: 95, OK: true})
 	col.RecordToolCall(ToolCallTrace{Tool: "search_web_brightdata", DurationMS: 410, OK: false, Error: "budget cap"})
 	col.RecordSupervisorTick("goals_worked=2 compiled_patches=1")
+	col.SetPprofAddr("127.0.0.1:6060")
+	col.RecordEvent("telegram_update", true)
+	col.RecordEvent("telegram_send", true)
+	col.RecordEvent("telegram_send", false)
+	col.RecordEvent("book_read", true)
+	col.RecordEvent("book_write", true)
+	col.RecordEvent("cloudrun_dispatch", true)
+	col.RecordEvent("cloudrun_completed", true)
+	col.RecordEvent("sqlite_backup", true)
+	col.RecordEvent("roster_refresh", true)
+	col.RecordEvent("group_digest", true)
+	col.RecordEvent("self_improve_run", true)
+	col.RecordEvent("self_improve_idle_skip", true)
 
 	snap := col.Snapshot()
+	if snap.PprofAddr != "127.0.0.1:6060" || snap.NumCPU <= 0 {
+		t.Fatalf("unexpected pprof/cpu fields: %+v", snap)
+	}
+	if snap.PerToolStats["search_web_brightdata"].Errors != 1 || snap.PerToolStats["search_book"].AvgMS != 95 {
+		t.Fatalf("unexpected per_tool_stats: %+v", snap.PerToolStats)
+	}
+	if snap.PerModelStats["gemini-4-neon"].PromptTokens != 5000 || snap.PerModelStats["gemini-decision-2"].Errors != 1 {
+		t.Fatalf("unexpected per_model_stats: %+v", snap.PerModelStats)
+	}
+	if snap.Counters.TelegramUpdates != 1 || snap.Counters.TelegramSent != 1 || snap.Counters.TelegramErrors != 1 ||
+		snap.Counters.BookReads != 1 || snap.Counters.BookWrites != 1 || snap.Counters.SQLiteBackups != 1 ||
+		snap.Counters.RosterRefreshes != 1 || snap.Counters.GroupDigests != 1 || snap.Counters.SelfImproveIdleSkips != 1 {
+		t.Fatalf("unexpected subsystem counters: %+v", snap.Counters)
+	}
 	if snap.Counters.HTTPRequests != 2 || snap.Counters.HTTPErrors != 1 {
 		t.Fatalf("unexpected HTTP counters: %+v", snap.Counters)
 	}

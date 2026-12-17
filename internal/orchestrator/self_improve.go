@@ -523,7 +523,13 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 		PayloadJSON: string(payload),
 	})
 	if err != nil {
+		if o.telemetry != nil {
+			o.telemetry.RecordEvent("cloudrun_dispatch", false)
+		}
 		return err
+	}
+	if o.telemetry != nil {
+		o.telemetry.RecordEvent("cloudrun_dispatch", true)
 	}
 	o.trackCloudRunPRJob(ctx, exec, repo, meta.Title, branchName, time.Now().UTC())
 	dayKey := selfImproveDailyCountPrefix + time.Now().UTC().Format("2006-01-02")
@@ -577,6 +583,9 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 		Kind:        "agent_task",
 		PayloadJSON: string(payload),
 	})
+	if o.telemetry != nil {
+		o.telemetry.RecordEvent("cloudrun_dispatch", err == nil)
+	}
 	return exec, branchName, err
 }
 
