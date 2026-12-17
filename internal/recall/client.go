@@ -85,6 +85,8 @@ type Bot struct {
 	JoinAt        string            `json:"join_at,omitempty"`
 	Metadata      map[string]string `json:"metadata,omitempty"`
 	TranscriptURL string            `json:"-"`
+	VideoURL      string            `json:"-"`
+	AudioURL      string            `json:"-"`
 }
 
 // WebhookEvent represents a parsed Recall.ai status or transcript completion webhook.
@@ -94,6 +96,8 @@ type WebhookEvent struct {
 	StatusCode  string            `json:"status_code,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
 	Transcript  string            `json:"transcript,omitempty"`
+	VideoURL    string            `json:"video_url,omitempty"`
+	AudioURL    string            `json:"audio_url,omitempty"`
 	RawPayload  string            `json:"-"`
 	DownloadURL string            `json:"-"`
 }
@@ -189,6 +193,10 @@ func (c *Client) CreateBot(ctx context.Context, req BotRequest) (Bot, error) {
 		"meeting_url": meetingURL,
 		"bot_name":    botName,
 		"recording_config": map[string]any{
+			"video_mixed_mp4":    map[string]any{},
+			"audio_mixed_mp3":    map[string]any{},
+			"participant_events": map[string]any{},
+			"meeting_metadata":   map[string]any{},
 			"transcript": map[string]any{
 				"provider": map[string]any{
 					"recallai_streaming": map[string]any{},
@@ -284,6 +292,16 @@ func (c *Client) GetBot(ctx context.Context, botID string) (Bot, error) {
 						DownloadURL string `json:"download_url"`
 					} `json:"data"`
 				} `json:"transcript"`
+				VideoMixed struct {
+					Data struct {
+						DownloadURL string `json:"download_url"`
+					} `json:"data"`
+				} `json:"video_mixed"`
+				AudioMixed struct {
+					Data struct {
+						DownloadURL string `json:"download_url"`
+					} `json:"data"`
+				} `json:"audio_mixed"`
 			} `json:"media_shortcuts"`
 		} `json:"recordings"`
 	}
@@ -298,9 +316,14 @@ func (c *Client) GetBot(ctx context.Context, botID string) (Bot, error) {
 		Metadata:   parsed.Metadata,
 	}
 	for _, rec := range parsed.Recordings {
-		if u := strings.TrimSpace(rec.MediaShortcuts.Transcript.Data.DownloadURL); u != "" {
-			bot.TranscriptURL = u
-			break
+		if bot.TranscriptURL == "" {
+			bot.TranscriptURL = strings.TrimSpace(rec.MediaShortcuts.Transcript.Data.DownloadURL)
+		}
+		if bot.VideoURL == "" {
+			bot.VideoURL = strings.TrimSpace(rec.MediaShortcuts.VideoMixed.Data.DownloadURL)
+		}
+		if bot.AudioURL == "" {
+			bot.AudioURL = strings.TrimSpace(rec.MediaShortcuts.AudioMixed.Data.DownloadURL)
 		}
 	}
 	return bot, nil
@@ -425,6 +448,14 @@ func (c *Client) WebhookHandler(onEvent WebhookHandler) http.Handler {
 			return
 		}
 		if (ev.Event == "transcript.done" || ev.Event == "bot.done") && ev.BotID != "" && c.cfg.Enabled() {
+			if bot, bErr := c.GetBot(r.Context(), ev.BotID); bErr == nil {
+				ev.VideoURL = bot.VideoURL
+				ev.AudioURL = bot.AudioURL
+				ev.DownloadURL = bot.TranscriptURL
+				if len(ev.Metadata) == 0 {
+					ev.Metadata = bot.Metadata
+				}
+			}
 			if tr, meta, err := c.FetchTranscript(r.Context(), ev.BotID); err == nil {
 				ev.Transcript = tr
 				if len(ev.Metadata) == 0 {

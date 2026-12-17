@@ -185,6 +185,9 @@ func (e *Engine) CheckEmailSend(ctx context.Context, req EmailRequest) (Decision
 		return Decision{Reason: "email_summary_limit"}, ErrMessageTooLong
 	}
 	if !e.wl.IsAllowedEmailDomain(req.To) {
+		if req.CalendarRSVP {
+			return Decision{Allow: true, Reason: "calendar_rsvp_reply"}, nil
+		}
 		return Decision{
 			Allow:           false,
 			RequireApproval: true,

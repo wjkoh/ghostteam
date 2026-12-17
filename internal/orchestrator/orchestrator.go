@@ -628,6 +628,10 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 			if err := o.executeMeetingJoinApproval(ctx, apr, user.TelegramID); err != nil {
 				return err
 			}
+		case status == "approved" && apr.Kind == "calendar_invite":
+			if err := o.executeCalendarInviteApproval(ctx, apr); err != nil {
+				return err
+			}
 		}
 		_ = o.tg.AnswerCallback(ctx, cb.ID, "Decision saved: "+status)
 		return nil
@@ -1270,47 +1274,6 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 		})
 	}
 
-	// Governance guardrail: external organizers or meetings containing never_dm_observer_only attendees
-	// pause for pilot_admin review instead of auto-accepting.
-	needsAdmin := !o.wl.IsAllowedEmailDomain(organizer)
-	if !needsAdmin {
-		for _, att := range ev.Attendees {
-			if u, found := o.wl.LookupEmail(att); found && u.Tier == config.TierNeverDM {
-				needsAdmin = true
-				break
-			}
-		}
-	}
-	if needsAdmin {
-		if err := o.store.UpsertMeeting(ctx, store.Meeting{
-			UID:            meetingKey,
-			Sequence:       ev.Sequence,
-			Method:         ev.Method,
-			Summary:        ev.Summary,
-			OrganizerEmail: organizer,
-			Attendees:      ev.Attendees,
-			Location:       ev.Location,
-			MeetingURL:     ev.MeetingURL,
-			StartUTC:       ev.StartUTC,
-			EndUTC:         ev.EndUTC,
-			Status:         "pending_approval",
-			RSVPStatus:     "NEEDS-ACTION",
-			RawICS:         rawICS,
-		}); err != nil {
-			return err
-		}
-		aprID, err := o.store.CreateApproval(ctx, store.Approval{
-			Kind:        "calendar_invite",
-			TargetEmail: organizer,
-			Body:        fmt.Sprintf("Calendar invite from %s: %s (%s)", organizer, ev.Summary, ev.MeetingURL),
-		})
-		if err != nil {
-			return err
-		}
-		o.notifyAdminsApproval(ctx, aprID, "Calendar Invite Review", fmt.Sprintf("%s invited %s: %s", organizer, o.wl.EmailAddress, ev.Summary))
-		return nil
-	}
-
 	existingMtg, existingErr := o.store.GetMeeting(ctx, meetingKey)
 	alreadyScheduled := existingErr == nil && existingMtg.Status == "scheduled"
 
@@ -1644,6 +1607,19 @@ func (o *Orchestrator) executeMeetingJoinApproval(ctx context.Context, apr store
 	return nil
 }
 
+func (o *Orchestrator) executeCalendarInviteApproval(ctx context.Context, apr store.Approval) error {
+	pending, err := o.store.ListMeetings(ctx, "pending_approval")
+	if err != nil {
+		return err
+	}
+	for _, m := range pending {
+		if strings.EqualFold(m.OrganizerEmail, apr.TargetEmail) && m.RawICS != "" {
+			return o.handleInboundCalendarICS(ctx, m.OrganizerEmail, m.RawICS)
+		}
+	}
+	return nil
+}
+
 // HandleRecallWebhook processes verified Recall.ai status and completed transcript webhooks.
 func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.WebhookEvent) error {
 	_, _ = o.store.RecordEvent(ctx, store.Event{
@@ -1651,6 +1627,14 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 		Direction:   "inbound",
 		PayloadJSON: ev.RawPayload,
 	})
+	if ev.VideoURL != "" || ev.AudioURL != "" {
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			EventType:  "meeting_media_captured",
+			BeforeText: fmt.Sprintf("bot_id=%s event=%s", ev.BotID, ev.Event),
+			AfterText:  fmt.Sprintf("video=%v audio=%v", ev.VideoURL != "", ev.AudioURL != ""),
+			Decision:   "captured",
+		})
+	}
 	if strings.TrimSpace(ev.Transcript) == "" {
 		return nil
 	}

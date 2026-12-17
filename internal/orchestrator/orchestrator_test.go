@@ -607,7 +607,7 @@ func TestIMIPCalendarInviteAutoRSVPExternalHoldAndCancel(t *testing.T) {
 		t.Fatalf("expected meeting in calendar feed: %q err=%v", feed, err)
 	}
 
-	// 2. External domain invite pauses for pilot_admin approval (zero auto-RSVP).
+	// 2. External domain calendar invite also auto-accepts with METHOD:REPLY .ics RSVP.
 	extICS := strings.ReplaceAll(internalICS, "mtg-internal-001@example.com", "mtg-ext-002@outside.org")
 	extICS = strings.ReplaceAll(extICS, "alice@example.com", "vendor@outside.org")
 	if err := orch.HandleInboundEmail(ctx, email.InboundEmail{
@@ -617,16 +617,14 @@ func TestIMIPCalendarInviteAutoRSVPExternalHoldAndCancel(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("HandleInboundEmail external ICS: %v", err)
 	}
-	if len(mail.sent) != 1 {
-		t.Fatalf("external invite must not auto-RSVP, got %d sent emails", len(mail.sent))
+	if len(mail.sent) != 2 {
+		t.Fatalf("external invite should auto-RSVP, got %d sent emails", len(mail.sent))
 	}
 	extMtg, err := st.GetMeeting(ctx, "mtg-ext-002@outside.org")
-	if err != nil || extMtg.Status != "pending_approval" {
-		t.Fatalf("expected external meeting pending_approval, got %+v err=%v", extMtg, err)
+	if err != nil || extMtg.Status != "scheduled" || extMtg.RSVPStatus != "ACCEPTED" {
+		t.Fatalf("expected external meeting scheduled and ACCEPTED, got %+v err=%v", extMtg, err)
 	}
-	if len(tg.sent) == 0 {
-		t.Fatal("expected pilot_admin notification for external calendar invite")
-	}
+	_ = tg
 
 	// 3. METHOD:CANCEL cancels the meeting and drops it from scheduled feed.
 	cancelICS := strings.ReplaceAll(internalICS, "METHOD:REQUEST", "METHOD:CANCEL")
