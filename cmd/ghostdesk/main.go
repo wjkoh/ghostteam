@@ -149,6 +149,13 @@ func runServe(args []string) error {
 
 	tgClient := telegram.NewClient(tgToken, pol, st)
 	mailClient := email.NewResendClient(resendKey, wl.EmailAddress, webhookSecret, pol, st)
+	emailFromName := strings.TrimSpace(os.Getenv("EMAIL_FROM_NAME"))
+	if emailFromName == "" {
+		emailFromName = strings.TrimSpace(os.Getenv("RECALL_BOT_NAME"))
+	}
+	if emailFromName != "" {
+		mailClient.SetFromName(emailFromName)
+	}
 	bookClient := ghostbook.NewClient(wl.GhostbookURL, bookToken)
 	scoutWorker := scout.New(bookClient, st, scout.Config{
 		DailyBudgetUSD:   wl.DailyEnrichmentBudget,

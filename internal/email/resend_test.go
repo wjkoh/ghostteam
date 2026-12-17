@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -20,8 +21,13 @@ import (
 
 func TestResendExternalBecomesDraftAndWebhookVerifiesHMAC(t *testing.T) {
 	var hits atomic.Int32
+	var lastFrom string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
+		var body map[string]any
+		if json.NewDecoder(r.Body).Decode(&body) == nil {
+			lastFrom, _ = body["from"].(string)
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"id":"em_123"}`))
 	}))
@@ -39,6 +45,22 @@ func TestResendExternalBecomesDraftAndWebhookVerifiesHMAC(t *testing.T) {
 
 	cli := NewResendClient("re_test", "desk@example.com", "topsecret", policy.New(wl, st), st)
 	cli.SetAPIBase(srv.URL)
+	cli.SetFromName("Acme AI Agent")
+
+	// Internal email formats RFC 5322 display name in Resend "from" header.
+	decInt, err := cli.SendReply(context.Background(), policy.EmailRequest{
+		To:      "alice@example.com",
+		Subject: "Summary",
+		Body:    "Ready.",
+		Summary: true,
+	})
+	if err != nil || !decInt.Allow {
+		t.Fatalf("expected internal send allowed, got dec=%+v err=%v", decInt, err)
+	}
+	if lastFrom != "Acme AI Agent <desk@example.com>" {
+		t.Fatalf("expected formatted display name in from header, got %q", lastFrom)
+	}
+	hits.Store(0)
 
 	// External email becomes draft in approvals queue without calling Resend API.
 	dec, err := cli.SendReply(context.Background(), policy.EmailRequest{

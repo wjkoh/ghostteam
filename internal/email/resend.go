@@ -52,6 +52,7 @@ type ResendClient struct {
 	apiBase       string
 	apiKey        string
 	fromAddress   string
+	fromName      string
 	webhookSecret string
 	svixKey       []byte
 	http          *http.Client
@@ -92,6 +93,20 @@ func (c *ResendClient) SetAPIBase(u string) {
 	c.apiBase = strings.TrimRight(u, "/")
 }
 
+// SetFromName configures an optional RFC 5322 display name for outbound emails
+// (e.g. "GhostDesk Agent <desk@example.com>") while keeping inbound matching on the bare address.
+func (c *ResendClient) SetFromName(name string) {
+	clean := strings.NewReplacer("\r", "", "\n", "", "<", "", ">", "", `"`, "").Replace(strings.TrimSpace(name))
+	c.fromName = strings.TrimSpace(clean)
+}
+
+func (c *ResendClient) formattedFrom() string {
+	if c.fromName == "" || strings.Contains(c.fromAddress, "<") {
+		return c.fromAddress
+	}
+	return fmt.Sprintf("%s <%s>", c.fromName, c.fromAddress)
+}
+
 func (c *ResendClient) SetClock(fn func() time.Time) {
 	if fn != nil {
 		c.clock = fn
@@ -118,7 +133,7 @@ func (c *ResendClient) SendReply(ctx context.Context, req policy.EmailRequest) (
 	}
 
 	payload := map[string]any{
-		"from":    c.fromAddress,
+		"from":    c.formattedFrom(),
 		"to":      []string{req.To},
 		"subject": req.Subject,
 		"text":    req.Body,
