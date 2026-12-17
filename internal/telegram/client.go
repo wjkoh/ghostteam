@@ -157,6 +157,17 @@ func (c *Client) SetBaseURL(u string) {
 	c.baseURL = strings.TrimRight(u, "/")
 }
 
+func (c *Client) doHTTP(req *http.Request) (*http.Response, error) {
+	resp, err := c.http.Do(req)
+	if err != nil {
+		if c.token != "" && strings.Contains(err.Error(), c.token) {
+			return nil, errors.New(strings.ReplaceAll(err.Error(), c.token, "[REDACTED]"))
+		}
+		return nil, err
+	}
+	return resp, nil
+}
+
 func (c *Client) SendMessage(ctx context.Context, req policy.TelegramRequest, markup *InlineKeyboardMarkup) (policy.Decision, error) {
 	dec, err := c.policy.CheckTelegramSend(ctx, req)
 	if err != nil {
@@ -191,7 +202,7 @@ func (c *Client) SendMessage(ctx context.Context, req policy.TelegramRequest, ma
 		return dec, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(httpReq)
+	resp, err := c.doHTTP(httpReq)
 	if err != nil {
 		return dec, err
 	}
@@ -204,7 +215,7 @@ func (c *Client) SendMessage(ctx context.Context, req policy.TelegramRequest, ma
 			if plainBody, mErr := json.Marshal(payload); mErr == nil {
 				if retryReq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(plainBody)); rErr == nil {
 					retryReq.Header.Set("Content-Type", "application/json")
-					if retryResp, dErr := c.http.Do(retryReq); dErr == nil {
+					if retryResp, dErr := c.doHTTP(retryReq); dErr == nil {
 						defer func() { _ = retryResp.Body.Close() }()
 						if retryResp.StatusCode >= 200 && retryResp.StatusCode < 300 {
 							body = plainBody
@@ -248,7 +259,7 @@ func (c *Client) AnswerCallback(ctx context.Context, callbackID, text string) er
 		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(httpReq)
+	resp, err := c.doHTTP(httpReq)
 	if err != nil {
 		return err
 	}
@@ -302,7 +313,7 @@ func (c *Client) EditMessageText(ctx context.Context, chatID, messageID int64, t
 		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(httpReq)
+	resp, err := c.doHTTP(httpReq)
 	if err != nil {
 		return err
 	}
@@ -348,7 +359,7 @@ func (c *Client) SendChatAction(ctx context.Context, chatID int64, action string
 		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(httpReq)
+	resp, err := c.doHTTP(httpReq)
 	if err != nil {
 		return err
 	}
@@ -368,7 +379,7 @@ func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSec int) (
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.http.Do(httpReq)
+	resp, err := c.doHTTP(httpReq)
 	if err != nil {
 		return nil, err
 	}
@@ -399,7 +410,7 @@ func (c *Client) GetFile(ctx context.Context, fileID string) (File, error) {
 	if err != nil {
 		return File{}, err
 	}
-	resp, err := c.http.Do(httpReq)
+	resp, err := c.doHTTP(httpReq)
 	if err != nil {
 		return File{}, err
 	}
@@ -451,7 +462,7 @@ func (c *Client) DownloadFile(ctx context.Context, fileID string) ([]byte, strin
 	if err != nil {
 		return nil, "", err
 	}
-	resp, err := c.http.Do(httpReq)
+	resp, err := c.doHTTP(httpReq)
 	if err != nil {
 		return nil, "", err
 	}
@@ -539,7 +550,7 @@ func (c *Client) IsChatMember(ctx context.Context, chatID, userID int64) (bool, 
 	if err != nil {
 		return false, err
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.doHTTP(req)
 	if err != nil {
 		return false, err
 	}

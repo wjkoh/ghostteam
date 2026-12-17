@@ -3,11 +3,25 @@ package telemetry
 import (
 	"context"
 	"log/slog"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 )
+
+var (
+	tgBotURLTokenRe = regexp.MustCompile(`/bot[0-9]{5,}:[A-Za-z0-9_-]{10,}/`)
+	ghPATRe         = regexp.MustCompile(`\b(?:github_pat_[A-Za-z0-9_]{20,}|ghp_[A-Za-z0-9]{20,})\b`)
+	resendKeyRe     = regexp.MustCompile(`\bre_[A-Za-z0-9_]{16,}\b`)
+)
+
+func redactSecretValues(s string) string {
+	s = tgBotURLTokenRe.ReplaceAllString(s, "/bot[REDACTED]/")
+	s = ghPATRe.ReplaceAllString(s, "[REDACTED_GH_TOKEN]")
+	s = resendKeyRe.ReplaceAllString(s, "[REDACTED_RESEND_KEY]")
+	return s
+}
 
 const (
 	maxLogEntries   = 200
@@ -398,9 +412,11 @@ func (h *teeHandler) Handle(ctx context.Context, r slog.Record) error {
 		val := a.Value.Resolve().Any()
 		switch typed := val.(type) {
 		case error:
-			attrs[key] = typed.Error()
+			attrs[key] = redactSecretValues(typed.Error())
+		case string:
+			attrs[key] = redactSecretValues(typed)
 		case interface{ String() string }:
-			attrs[key] = typed.String()
+			attrs[key] = redactSecretValues(typed.String())
 		default:
 			attrs[key] = val
 		}

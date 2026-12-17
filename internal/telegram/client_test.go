@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -263,5 +264,26 @@ func TestClientIsChatMember(t *testing.T) {
 	unconfigured := NewClient("", nil, nil)
 	if _, err := unconfigured.IsChatMember(context.Background(), -99020, 10001); err == nil {
 		t.Fatal("expected error when bot token unset")
+	}
+}
+
+func TestClientRedactsBotTokenFromTransportErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	closedURL := srv.URL
+	srv.Close() // Force immediate connection-refused *url.Error embedding full request URL.
+
+	secretTok := "123456789:AAFakeSecretBotTokenValueXYZ"
+	cli := NewClient(secretTok, nil, nil)
+	cli.SetBaseURL(closedURL)
+
+	_, err := cli.GetUpdates(context.Background(), 0, 1)
+	if err == nil {
+		t.Fatal("expected transport error on closed server")
+	}
+	if strings.Contains(err.Error(), secretTok) {
+		t.Fatalf("telegram client leaked raw bot token in error: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] placeholder in sanitized error, got %q", err.Error())
 	}
 }

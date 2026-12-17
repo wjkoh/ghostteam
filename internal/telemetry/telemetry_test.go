@@ -16,7 +16,7 @@ func TestCollectorRingBufferRedactionAndCounters(t *testing.T) {
 	logger := slog.New(col.WrapHandler(base))
 
 	logger.Info("startup", "api_key", "super-secret-value", "team_id", "acme")
-	logger.Warn("vertex retry", "status", 503, "bearer_token", "tok_123", "err", errors.New("permission denied on job"))
+	logger.Warn("vertex retry", "status", 503, "bearer_token", "tok_123", "err", errors.New("permission denied on job; Get https://api.telegram.org/bot123456789:AAFakeSecretBotTokenXYZ/getUpdates failed"))
 	col.RecordHTTP(200)
 	col.RecordHTTP(401)
 	col.RecordHTTP(404)
@@ -86,6 +86,9 @@ func TestCollectorRingBufferRedactionAndCounters(t *testing.T) {
 	}
 	if !strings.Contains(string(rawJSON), "permission denied on job") || strings.Contains(string(rawJSON), `"err":{}`) {
 		t.Fatalf("expected error string serialized cleanly in telemetry JSON, got %s", string(rawJSON))
+	}
+	if strings.Contains(string(rawJSON), "AAFakeSecretBotTokenXYZ") || !strings.Contains(string(rawJSON), "/bot[REDACTED]/") {
+		t.Fatalf("expected Telegram bot URL token redacted in telemetry JSON, got %s", string(rawJSON))
 	}
 	if len(snap.RecentLogs) != 2 || snap.RecentLogs[1].Attrs["api_key"] != "[REDACTED]" {
 		t.Fatalf("expected redacted api_key in logs, got %+v", snap.RecentLogs)
