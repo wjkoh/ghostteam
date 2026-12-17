@@ -638,8 +638,8 @@ func (g *DecisionGate) CheckContradiction(ctx context.Context, chapter, text str
 }
 
 // ScoreInterestRelevance scores whether a Master Book change, meeting, or staging release directly matches
-// a teammate's actual job function, career background, and configured interests using native gemini-decision-2
-// (0 output tokens, calibrated probability).
+// a teammate's actual job function, career background, and configured interests AND is important enough to
+// interrupt them, using native gemini-decision-2 (0 output tokens, calibrated probability).
 func (g *DecisionGate) ScoreInterestRelevance(ctx context.Context, userName, roleProfile string, interests []string, eventSummary string) (float64, error) {
 	if g.client == nil || len(interests) == 0 || strings.TrimSpace(eventSummary) == "" {
 		return 0, nil
@@ -656,14 +656,61 @@ func (g *DecisionGate) ScoreInterestRelevance(ctx context.Context, userName, rol
 				"type":         "noul",
 				"instructions": "Does this update contain substantive, directly relevant news matching BOTH this teammate's actual job function/career background AND their stated interests? Score LOW (< 0.4) if the update's core substance is outside their discipline (for example, do not send raw financial product structuring or fund allocation calls to a UI/UX designer unless concrete UI/UX, interface, or design-system findings are central, and do not send trivial housekeeping).",
 			},
+			"worth_interrupting": map[string]any{
+				"type":         "noul",
+				"instructions": "Is this update materially important and decision-relevant enough that the teammate would genuinely thank the AI agent for proactively DMing them right now rather than feeling notification fatigue?",
+			},
 		})
 		if err != nil {
 			return 0, err
 		}
-		if a, ok := answers["high_relevance"]; ok {
-			return a.Noul, nil
+		rel := answers["high_relevance"].Noul
+		worth := answers["worth_interrupting"].Noul
+		if worth > 0 && worth < rel {
+			return worth, nil
 		}
+		return rel, nil
+	}
+	return 0, nil
+}
+
+var _ orchestrator.OutreachImportanceScorer = (*DecisionGate)(nil)
+
+// ScoreOutreachImportance gates any proposed proactive DM question or group post through native gemini-decision-2
+// (0 output tokens) so only critically important, high-signal outreaches reach the Approval Inbox.
+func (g *DecisionGate) ScoreOutreachImportance(ctx context.Context, kind, targetLabel, roleProfile, title, content string) (float64, error) {
+	if g.client == nil || strings.TrimSpace(content) == "" {
 		return 0, nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Outreach kind: %s\nTarget recipient/group: %s\n", strings.TrimSpace(kind), strings.TrimSpace(targetLabel))
+	if strings.TrimSpace(roleProfile) != "" {
+		fmt.Fprintf(&b, "Recipient profile: %s\n", strings.TrimSpace(roleProfile))
+	}
+	if strings.TrimSpace(title) != "" {
+		fmt.Fprintf(&b, "Topic: %s\n", strings.TrimSpace(title))
+	}
+	fmt.Fprintf(&b, "\nProposed outreach context:\n%s", truncateRunes(strings.TrimSpace(content), 3000))
+	if strings.Contains(strings.ToLower(g.client.cfg.DecisionModel), "decision") {
+		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, b.String(), map[string]any{
+			"high_importance": map[string]any{
+				"type":         "noul",
+				"instructions": "Is this outreach critically important, high-signal, and decision-relevant enough to interrupt a busy teammate or project group? Score HIGH (>= 0.90) ONLY for core blockers, major verified external discovery calls, strategic alignment decisions, or verified staging releases. Score LOW (< 0.50) for routine check-ins, speculative questions, low-impact trivia, off-topic cross-team demos, or anything that can safely wait.",
+			},
+			"worth_interrupting": map[string]any{
+				"type":         "noul",
+				"instructions": "Would the recipient or group genuinely appreciate receiving this message right now rather than considering it unnecessary noise or notification fatigue?",
+			},
+		})
+		if err != nil {
+			return 0, err
+		}
+		imp := answers["high_importance"].Noul
+		worth := answers["worth_interrupting"].Noul
+		if worth < imp {
+			return worth, nil
+		}
+		return imp, nil
 	}
 	return 0, nil
 }

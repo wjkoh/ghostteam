@@ -51,6 +51,12 @@ type RelevanceScorer interface {
 	ScoreInterestRelevance(ctx context.Context, userName, roleProfile string, interests []string, eventSummary string) (float64, error)
 }
 
+// OutreachImportanceScorer evaluates whether a proposed proactive DM or group post is high-signal and
+// critically important enough to interrupt busy teammates (implemented via gemini-decision-2 /decisions).
+type OutreachImportanceScorer interface {
+	ScoreOutreachImportance(ctx context.Context, kind, targetLabel, roleProfile, title, content string) (float64, error)
+}
+
 type DMReplyRequest struct {
 	UserName         string
 	Honorific        string
@@ -139,11 +145,12 @@ type ProactiveDMMeta struct {
 
 // GroupPostMeta stores the target group metadata and routing rationale for an approval-gated group_post approval.
 type GroupPostMeta struct {
-	GroupName  string `json:"group_name,omitempty"`
-	Rationale  string `json:"rationale,omitempty"`
-	SourceKind string `json:"source_kind,omitempty"`
-	ShareTitle string `json:"share_title,omitempty"`
-	ShareLink  string `json:"share_link,omitempty"`
+	GroupName       string  `json:"group_name,omitempty"`
+	Rationale       string  `json:"rationale,omitempty"`
+	ImportanceScore float64 `json:"importance_score,omitempty"`
+	SourceKind      string  `json:"source_kind,omitempty"`
+	ShareTitle      string  `json:"share_title,omitempty"`
+	ShareLink       string  `json:"share_link,omitempty"`
 }
 
 // GroupRouteRequest asks the synthesizer to pick the single best approval-gated Telegram group (or 0 for none)

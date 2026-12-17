@@ -2063,3 +2063,110 @@ func TestSelfImproveCommandDispatchesPRSandbox(t *testing.T) {
 		t.Fatalf("expected PR-first guardrail in payload, got %s", jobs.dispatched[0].PayloadJSON)
 	}
 }
+
+type fakeImportanceGate struct {
+	HeuristicGate
+	scoreByTitle map[string]float64
+	defaultScore float64
+}
+
+func (f *fakeImportanceGate) ScoreInterestRelevance(_ context.Context, _, _ string, _ []string, summary string) (float64, error) {
+	for k, v := range f.scoreByTitle {
+		if strings.Contains(summary, k) {
+			return v, nil
+		}
+	}
+	return f.defaultScore, nil
+}
+
+func (f *fakeImportanceGate) ScoreOutreachImportance(_ context.Context, _, _, _, title, _ string) (float64, error) {
+	if v, ok := f.scoreByTitle[title]; ok {
+		return v, nil
+	}
+	return f.defaultScore, nil
+}
+
+func TestOutreachImportanceDecisionThresholdGatesAllPaths(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.OutreachImportanceThreshold = 0.90
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -99001, Name: "Core Working Group", Mode: config.ModeApprovalGatedPost, Audience: "Core strategy and product"},
+	}
+	for i := range wl.Users {
+		if wl.Users[i].TelegramID == 10002 {
+			wl.Users[i].Interests = []string{"rails"}
+		}
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	gate := &fakeImportanceGate{
+		defaultScore: 0.70,
+		scoreByTitle: map[string]float64{
+			"Minor Check":     0.62,
+			"Borderline Note": 0.85,
+			"Critical Rail":   0.95,
+			"Routine Sync":    0.72,
+			"Major Discovery": 0.94,
+		},
+	}
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		Gate:      gate,
+	})
+	ctx := context.Background()
+
+	// 1. Borderline interest share (0.85 < 0.90) is blocked; high-signal (0.95) is queued.
+	if n := orch.NotifyInterestedTeammates(ctx, "meeting_recap", "mtg:low", "Borderline Note", "Borderline Note on rails", ""); n != 0 {
+		t.Fatalf("expected 0.85 share blocked by 0.90 threshold, got %d", n)
+	}
+	if n := orch.NotifyInterestedTeammates(ctx, "meeting_recap", "mtg:high", "Critical Rail", "Critical Rail update on rails", ""); n != 1 {
+		t.Fatalf("expected 0.95 share allowed, got %d", n)
+	}
+
+	// 2. Low-importance group recap (0.72 < 0.90) is blocked; major discovery (0.94) is queued with score saved.
+	if id := orch.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:low", "Routine Sync", []string{"Alice", "Bob"}, "Routine weekly sync.", ""); id != "" {
+		t.Fatalf("expected low-importance group recap skipped, got %q", id)
+	}
+	grpID := orch.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:high", "Major Discovery", []string{"Alice", "Bob"}, "Major external client discovery.", "https://book.example.com/chapters/briefing-1")
+	if grpID == "" {
+		t.Fatal("expected high-importance group recap queued")
+	}
+	apr, _ := st.GetApproval(ctx, grpID)
+	var gMeta GroupPostMeta
+	_ = json.Unmarshal([]byte(apr.MetadataJSON), &gMeta)
+	if gMeta.ImportanceScore < 0.93 {
+		t.Fatalf("expected ImportanceScore=0.94 persisted in GroupPostMeta, got %+v", gMeta)
+	}
+
+	// 3. Agent loop queue_teammate_outreach blocks low-importance (0.62) and allows critical (0.95).
+	lowRes, err := orch.executeAgentTool(ctx, false, config.User{TelegramID: 10001}, "queue_teammate_outreach", map[string]any{
+		"telegram_id": 10002,
+		"title":       "Minor Check",
+		"question":    "Any minor updates?",
+	})
+	if err != nil || lowRes["status"] != "skipped_low_importance" {
+		t.Fatalf("expected agent outreach skipped_low_importance, got %+v err=%v", lowRes, err)
+	}
+	highRes, err := orch.executeAgentTool(ctx, false, config.User{TelegramID: 10001}, "queue_teammate_outreach", map[string]any{
+		"telegram_id": 10002,
+		"title":       "Critical Rail",
+		"question":    "Confirm custody rule before launch?",
+	})
+	if err != nil || highRes["status"] != "queued_for_admin_approval" {
+		t.Fatalf("expected critical agent outreach queued, got %+v err=%v", highRes, err)
+	}
+}

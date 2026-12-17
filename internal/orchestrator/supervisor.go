@@ -1257,32 +1257,49 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 				} else {
 					hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "proactive_dm", t.ID)
 					if !hasPending {
-						draft := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
-						if o.canAutoSendProactiveDM(user) && o.tg != nil {
-							markup := buildOutreachMarkup("auto_"+t.ID, draft.Options)
-							if dec, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
-								ChatID:          targetID,
-								Kind:            policy.KindProactiveQuestion,
-								Text:            draft.Message,
-								AdminPreApprove: true,
-							}, markup); sErr == nil && dec.Allow {
-								_ = o.store.UpdateTicketStatus(ctx, t.ID, "awaiting_reply", "")
-								o.notifyAdminsInfo(ctx, fmt.Sprintf("[Auto-Sent Working-Level DM -> %s] %s", user.DisplayName, truncateRunes(draft.Message, 160)))
-								nextStatus = "blocked_human"
-								notes = strings.TrimSpace(notes + " auto_sent_working_level_dm")
-							}
+						impScore, impOK := o.checkOutreachImportance(ctx, "gap_dm", user.DisplayName, formatUserRoleProfile(user), t.Title, t.Question+"\n"+scoutText.String())
+						if !impOK {
+							notes = strings.TrimSpace(fmt.Sprintf("%s skipped_low_importance(p=%.2f<%.2f)", notes, impScore, o.outreachThreshold()))
+							_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+								TicketID:   t.ID,
+								ActorID:    targetID,
+								EventType:  "outreach_skipped_low_importance",
+								BeforeText: t.Title,
+								AfterText:  fmt.Sprintf("p=%.2f threshold=%.2f", impScore, o.outreachThreshold()),
+								Decision:   "skipped",
+							})
 						} else {
-							metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
-							if aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
-								Kind:         "proactive_dm",
-								TargetUserID: targetID,
-								TicketID:     t.ID,
-								Body:         draft.Message,
-								MetadataJSON: string(metaBytes),
-							}); aErr == nil {
-								o.notifyAdminsApproval(ctx, aprID, "Outreach Draft -> "+user.DisplayName, draft.Message)
-								queuedApprovals++
-								nextStatus = "blocked_human"
+							draft := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
+							if o.canAutoSendProactiveDM(user) && o.tg != nil {
+								markup := buildOutreachMarkup("auto_"+t.ID, draft.Options)
+								if dec, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+									ChatID:          targetID,
+									Kind:            policy.KindProactiveQuestion,
+									Text:            draft.Message,
+									AdminPreApprove: true,
+								}, markup); sErr == nil && dec.Allow {
+									_ = o.store.UpdateTicketStatus(ctx, t.ID, "awaiting_reply", "")
+									o.notifyAdminsInfo(ctx, fmt.Sprintf("[Auto-Sent Working-Level DM p=%.2f -> %s] %s", impScore, user.DisplayName, truncateRunes(draft.Message, 160)))
+									nextStatus = "blocked_human"
+									notes = strings.TrimSpace(notes + " auto_sent_working_level_dm")
+								}
+							} else {
+								metaBytes, _ := json.Marshal(ProactiveDMMeta{
+									Options:        draft.Options,
+									RelevanceScore: impScore,
+									Rationale:      fmt.Sprintf("High-importance core blocker (decision score p=%.2f >= %.2f).", impScore, o.outreachThreshold()),
+								})
+								if aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
+									Kind:         "proactive_dm",
+									TargetUserID: targetID,
+									TicketID:     t.ID,
+									Body:         draft.Message,
+									MetadataJSON: string(metaBytes),
+								}); aErr == nil {
+									o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Outreach Draft (p=%.2f) -> %s", impScore, user.DisplayName), draft.Message)
+									queuedApprovals++
+									nextStatus = "blocked_human"
+								}
 							}
 						}
 					}
@@ -1538,7 +1555,7 @@ func (o *Orchestrator) NotifyInterestedTeammatesExcluding(ctx context.Context, s
 		}
 
 		score := o.scoreRelevance(ctx, user, title+"\n"+summary)
-		if score < 0.85 {
+		if score < o.outreachThreshold() {
 			continue
 		}
 
@@ -1896,12 +1913,25 @@ func (o *Orchestrator) QueueGroupRecapApproval(ctx context.Context, sourceKind, 
 	if !ok {
 		return ""
 	}
+	impScore, impOK := o.checkOutreachImportance(ctx, "group_post", grp.Name+" ("+grp.Audience+")", "", title, summary+"\n"+routed.Message)
+	if !impOK {
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			TicketID:   sourceRef,
+			ActorID:    grp.ChatID,
+			EventType:  "group_recap_skipped_low_importance",
+			BeforeText: title,
+			AfterText:  fmt.Sprintf("group=%s p=%.2f threshold=%.2f", grp.Name, impScore, o.outreachThreshold()),
+			Decision:   "skipped",
+		})
+		return ""
+	}
 	metaBytes, _ := json.Marshal(GroupPostMeta{
-		GroupName:  grp.Name,
-		Rationale:  routed.Rationale,
-		SourceKind: sourceKind,
-		ShareTitle: title,
-		ShareLink:  linkURL,
+		GroupName:       grp.Name,
+		Rationale:       routed.Rationale,
+		ImportanceScore: impScore,
+		SourceKind:      sourceKind,
+		ShareTitle:      title,
+		ShareLink:       linkURL,
 	})
 	aprID, err := o.store.CreateApproval(ctx, store.Approval{
 		Kind:         "group_post",
@@ -1915,10 +1945,32 @@ func (o *Orchestrator) QueueGroupRecapApproval(ctx context.Context, sourceKind, 
 	}
 	preview := routed.Message
 	if strings.TrimSpace(routed.Rationale) != "" {
-		preview = fmt.Sprintf("Target Group: %s\nWhy this room: %s\n\n%s", grp.Name, routed.Rationale, routed.Message)
+		preview = fmt.Sprintf("Target Group: %s (p=%.2f)\nWhy this room: %s\n\n%s", grp.Name, impScore, routed.Rationale, routed.Message)
 	}
-	o.notifyAdminsApproval(ctx, aprID, "Group Post -> "+grp.Name, truncateRunes(preview, 600))
+	o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Group Post (p=%.2f) -> %s", impScore, grp.Name), truncateRunes(preview, 600))
 	return aprID
+}
+
+func (o *Orchestrator) outreachThreshold() float64 {
+	if o.wl != nil && o.wl.OutreachImportanceThreshold > 0 && o.wl.OutreachImportanceThreshold <= 1.0 {
+		return o.wl.OutreachImportanceThreshold
+	}
+	return 0.90
+}
+
+func (o *Orchestrator) checkOutreachImportance(ctx context.Context, kind, targetLabel, roleProfile, title, content string) (float64, bool) {
+	thresh := o.outreachThreshold()
+	scorer, ok := o.gate.(OutreachImportanceScorer)
+	if !ok {
+		return 1.0, true
+	}
+	p, err := scorer.ScoreOutreachImportance(ctx, kind, targetLabel, roleProfile, title, content)
+	if err != nil {
+		// Fail closed on outreach noise: if decision scoring errors, log warning and skip rather than spamming.
+		o.log.Warn("outreach importance scoring failed; skipping outreach", "kind", kind, "target", targetLabel, "err", err)
+		return 0, false
+	}
+	return p, p >= thresh
 }
 
 func (o *Orchestrator) draftGroupRecap(ctx context.Context, sourceKind, title string, participants []string, summary, linkURL, extraGuidance string) GroupRouteResult {

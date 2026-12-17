@@ -464,6 +464,9 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		var meta orchestrator.GroupPostMeta
 		if json.Unmarshal([]byte(a.MetadataJSON), &meta) == nil {
 			rationale = strings.TrimSpace(meta.Rationale)
+			if meta.ImportanceScore > 0 {
+				relLabel = fmt.Sprintf("p=%.2f", meta.ImportanceScore)
+			}
 		}
 	}
 	var recTopic, recChap, posA, srcA, posB, srcB string

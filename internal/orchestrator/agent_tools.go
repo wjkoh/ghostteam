@@ -354,8 +354,21 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		if title == "" || question == "" {
 			return map[string]any{"error": "title and question are required"}, nil
 		}
+		impScore, impOK := o.checkOutreachImportance(ctx, "agent_outreach_dm", user.DisplayName, formatUserRoleProfile(user), title, question)
+		if !impOK {
+			return map[string]any{
+				"status":           "skipped_low_importance",
+				"importance_score": impScore,
+				"threshold":        o.outreachThreshold(),
+				"reason":           "Below outreach_importance_threshold; do not interrupt teammate with low-priority outreach.",
+			}, nil
+		}
 		draft := o.draftGapOutreach(ctx, user, store.Ticket{Title: title, Question: question}, "", "")
-		metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
+		metaBytes, _ := json.Marshal(ProactiveDMMeta{
+			Options:        draft.Options,
+			RelevanceScore: impScore,
+			Rationale:      fmt.Sprintf("High-importance supervisor outreach (decision score p=%.2f >= %.2f).", impScore, o.outreachThreshold()),
+		})
 		aprID, err := o.store.CreateApproval(ctx, store.Approval{
 			Kind:         "proactive_dm",
 			TargetUserID: targetID,
@@ -365,8 +378,8 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		if err != nil {
 			return nil, err
 		}
-		o.notifyAdminsApproval(ctx, aprID, "Agent Outreach Draft -> "+user.DisplayName, draft.Message)
-		return map[string]any{"approval_id": aprID, "status": "queued_for_admin_approval"}, nil
+		o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Agent Outreach Draft (p=%.2f) -> %s", impScore, user.DisplayName), draft.Message)
+		return map[string]any{"approval_id": aprID, "importance_score": impScore, "status": "queued_for_admin_approval"}, nil
 
 	case "dispatch_sandbox_agent":
 		if readOnly {
