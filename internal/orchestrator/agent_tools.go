@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -474,20 +475,29 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		if obj == "" {
 			return map[string]any{"error": "objective is required"}, nil
 		}
+		repoURL := strArg("repo_url")
+		branch := strArg("branch")
 		payloadMap := map[string]any{"objective": obj, "max_turns": 20}
-		if r := strArg("repo_url"); r != "" {
-			payloadMap["repo_url"] = r
+		if repoURL != "" {
+			payloadMap["repo_url"] = repoURL
 		}
-		if br := strArg("branch"); br != "" {
-			payloadMap["branch"] = br
+		if branch != "" {
+			payloadMap["branch"] = branch
 		}
 		pBytes, _ := json.Marshal(payloadMap)
 		exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 			Kind:        "agent_task",
 			PayloadJSON: string(pBytes),
 		})
+		if o.telemetry != nil {
+			o.telemetry.RecordEvent("cloudrun_dispatch", err == nil)
+		}
 		if err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(exec.ResultGCSURI) != "" {
+			repoLabel := normalizeRepoSlug(repoURL)
+			o.trackCloudRunPRJob(ctx, exec, repoLabel, truncateRunes(obj, 100), branch, time.Now().UTC())
 		}
 		return map[string]any{
 			"task_id":        exec.TaskID,
@@ -585,4 +595,26 @@ func (o *Orchestrator) runGoalWithAgentLoop(ctx context.Context, goal store.Goal
 		return "", 0, nil, false
 	}
 	return strings.TrimSpace(res.Text), res.TurnsUsed, res.ToolCalls, true
+}
+
+// normalizeRepoSlug normalizes a Git repository URL or slug (for example
+// https://github.com/acme/demo.git or git@github.com:acme/demo.git) into a clean owner/repo label.
+func normalizeRepoSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Host != "" {
+			s = u.Path
+		}
+	} else if strings.HasPrefix(s, "git@") {
+		if idx := strings.Index(s, ":"); idx >= 0 {
+			s = s[idx+1:]
+		}
+	}
+	s = strings.Trim(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.Trim(s, "/")
+	return s
 }
