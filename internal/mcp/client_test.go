@@ -73,3 +73,50 @@ func TestMCPRegistryDiscoverAndCall(t *testing.T) {
 		t.Fatalf("expected isError failure, got %v", err)
 	}
 }
+
+func TestMCPStatefulSessionHandshake(t *testing.T) {
+	t.Parallel()
+	var sawSessionOnList, sawSessionOnCall bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "sess_acme_42")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`))
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			if r.Header.Get("Mcp-Session-Id") != "sess_acme_42" {
+				http.Error(w, "missing session id", http.StatusBadRequest)
+				return
+			}
+			sawSessionOnList = true
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object"}}]}}`))
+		case "tools/call":
+			if r.Header.Get("Mcp-Session-Id") != "sess_acme_42" {
+				http.Error(w, "missing session id", http.StatusBadRequest)
+				return
+			}
+			sawSessionOnCall = true
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"pong"}]}}`))
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(ServerConfig{Name: "stateful", URL: srv.URL, ReadOnly: true})
+	tools, err := cli.DiscoverTools(context.Background())
+	if err != nil || len(tools) != 1 {
+		t.Fatalf("DiscoverTools stateful failed: tools=%+v err=%v", tools, err)
+	}
+	res, err := cli.CallTool(context.Background(), "ping", nil)
+	if err != nil || res != "pong" {
+		t.Fatalf("CallTool stateful failed: res=%q err=%v", res, err)
+	}
+	if !sawSessionOnList || !sawSessionOnCall {
+		t.Fatalf("expected Mcp-Session-Id sent on list=%v and call=%v", sawSessionOnList, sawSessionOnCall)
+	}
+}

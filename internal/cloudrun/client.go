@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -79,7 +80,7 @@ func (c Config) Enabled() bool {
 // JobRequest describes an isolated ephemeral worker execution.
 type JobRequest struct {
 	TaskID       string
-	Kind         string // "ping" | "audio_slice" | "web_snapshot"
+	Kind         string // "ping" | "audio_slice" | "web_snapshot" | "agent_task"
 	PayloadJSON  string
 	ResultGCSURI string
 }
@@ -134,6 +135,11 @@ func (c *Client) SetTokenSource(ts TokenSource) {
 	}
 }
 
+// ResultBucket returns the configured GCS bucket name used for worker outputs.
+func (c *Client) ResultBucket() string {
+	return c.cfg.normalized().ResultBucket
+}
+
 // DispatchJob launches one ephemeral Cloud Run Job container with structured env overrides.
 func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, error) {
 	cfg := c.cfg.normalized()
@@ -142,7 +148,7 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	switch kind {
-	case "ping", "audio_slice", "web_snapshot":
+	case "ping", "audio_slice", "web_snapshot", "agent_task":
 	default:
 		return Execution{}, fmt.Errorf("%w: unsupported kind %q", ErrInvalidTask, req.Kind)
 	}
@@ -225,6 +231,75 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 		Kind:         kind,
 		ResultGCSURI: resultURI,
 	}, nil
+}
+
+// ReadGCSResult downloads a worker output JSON file from gs://bucket/object via keyless GCS JSON API.
+func (c *Client) ReadGCSResult(ctx context.Context, gsURI string) ([]byte, error) {
+	rest := strings.TrimPrefix(strings.TrimSpace(gsURI), "gs://")
+	slash := strings.IndexByte(rest, '/')
+	if !strings.HasPrefix(strings.TrimSpace(gsURI), "gs://") || slash <= 0 || slash >= len(rest)-1 {
+		return nil, fmt.Errorf("cloudrun: invalid gs uri %q", gsURI)
+	}
+	bucket := rest[:slash]
+	obj := rest[slash+1:]
+	tok, err := c.tokens.Token(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("cloudrun gcs auth: %w", err)
+	}
+	endpoint := fmt.Sprintf("https://storage.googleapis.com/storage/v1/b/%s/o/%s?alt=media",
+		url.PathEscape(bucket), url.PathEscape(obj))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, os.ErrNotExist
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("cloudrun gcs read status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return raw, nil
+}
+
+// WaitForResult polls a worker's GCS result object until it appears or timeout expires.
+func (c *Client) WaitForResult(ctx context.Context, gsURI string, pollInterval, timeout time.Duration) ([]byte, error) {
+	if pollInterval <= 0 {
+		pollInterval = 5 * time.Second
+	}
+	if timeout <= 0 {
+		timeout = 3 * time.Minute
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		data, err := c.ReadGCSResult(ctx, gsURI)
+		if err == nil {
+			return data, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("cloudrun: timed out waiting for %s", gsURI)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(pollInterval):
+		}
+	}
 }
 
 type metadataTokenProvider struct {

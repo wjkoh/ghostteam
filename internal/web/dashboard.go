@@ -113,7 +113,14 @@ type approvalView struct {
 	Editable       bool
 	ShowOptions    bool
 	IsGroupPost    bool
+	IsReconcile    bool
 	TargetChatID   int64
+	ReconcileTopic string
+	ReconcileChap  string
+	PositionA      string
+	SourceA        string
+	PositionB      string
+	SourceB        string
 }
 
 type meetingView struct {
@@ -284,7 +291,9 @@ func (d *Dashboard) handleDecide(w http.ResponseWriter, r *http.Request) {
 	action := strings.TrimSpace(r.FormValue("action"))
 	editedBody := strings.TrimSpace(r.FormValue("body"))
 	reason := strings.TrimSpace(r.FormValue("reason"))
-	if aprID == "" || (action != "approve" && action != "reject" && action != "redraft") {
+	validAction := action == "approve" || action == "reject" || action == "redraft" ||
+		action == "adopt_a" || action == "adopt_b" || action == "adopt_synthesis" || action == "ask_both"
+	if aprID == "" || !validAction {
 		http.Redirect(w, r, "/?err="+url.QueryEscape("Missing approval id or action"), http.StatusSeeOther)
 		return
 	}
@@ -300,6 +309,15 @@ func (d *Dashboard) handleDecide(w http.ResponseWriter, r *http.Request) {
 	}
 
 	adminID, _ := d.primaryAdmin(r.Context())
+	if action == "adopt_a" || action == "adopt_b" || action == "adopt_synthesis" || action == "ask_both" {
+		decided, err := d.orch.ResolveOpinionReconciliation(r.Context(), aprID, action, editedBody, reason, adminID)
+		if err != nil {
+			http.Redirect(w, r, "/?err="+url.QueryEscape(fmt.Sprintf("Reconcile %s failed: %v", aprID, err)), http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, "/?msg="+url.QueryEscape(fmt.Sprintf("Reconciled %s via %s", decided.ID, action)), http.StatusSeeOther)
+		return
+	}
 	var editedOpts []string
 	if rawOpts := strings.TrimSpace(r.FormValue("options")); rawOpts != "" {
 		for _, line := range strings.Split(rawOpts, "\n") {
@@ -410,6 +428,8 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		kindLabel = "Master Book Patch"
 	case "conflict_escalation":
 		kindLabel = "Conflict Halt"
+	case "opinion_reconciliation":
+		kindLabel = "Opinion Reconciliation"
 	case "onboarding":
 		kindLabel = "Colleague Onboarding"
 	case "meeting_join":
@@ -446,6 +466,21 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 			rationale = strings.TrimSpace(meta.Rationale)
 		}
 	}
+	var recTopic, recChap, posA, srcA, posB, srcB string
+	if a.Kind == "opinion_reconciliation" {
+		var meta orchestrator.OpinionReconciliationMeta
+		if json.Unmarshal([]byte(a.MetadataJSON), &meta) == nil {
+			recTopic = strings.TrimSpace(meta.Topic)
+			recChap = strings.TrimSpace(meta.Chapter)
+			posA = strings.TrimSpace(meta.PositionA)
+			srcA = strings.TrimSpace(meta.SourceA)
+			posB = strings.TrimSpace(meta.PositionB)
+			srcB = strings.TrimSpace(meta.SourceB)
+			if recTopic != "" {
+				recipient = recTopic
+			}
+		}
+	}
 	return approvalView{
 		ID:             a.ID,
 		KindLabel:      kindLabel,
@@ -461,10 +496,17 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		DecisionReason: a.DecisionReason,
 		CreatedLabel:   a.CreatedAt.In(loc).Format("Jan 02, 3:04 PM MST"),
 		DecidedLabel:   decidedLabel,
-		Editable:       a.Kind == "proactive_dm" || a.Kind == "group_post",
+		Editable:       a.Kind == "proactive_dm" || a.Kind == "group_post" || a.Kind == "opinion_reconciliation",
 		ShowOptions:    a.Kind == "proactive_dm",
 		IsGroupPost:    a.Kind == "group_post",
+		IsReconcile:    a.Kind == "opinion_reconciliation",
 		TargetChatID:   a.TargetUserID,
+		ReconcileTopic: recTopic,
+		ReconcileChap:  recChap,
+		PositionA:      posA,
+		SourceA:        srcA,
+		PositionB:      posB,
+		SourceB:        srcB,
 	}
 }
 
@@ -572,7 +614,20 @@ const dashboardHTML = `<!doctype html>
           {{end}}
         </select>
         {{end}}
-        <label>{{if .Editable}}Draft Message (editable before sending){{else}}Proposed Action{{end}}</label>
+        {{if .IsReconcile}}
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-bottom:10px">
+          <div style="background:#fefce8;border:1px solid #fde68a;border-radius:8px;padding:10px 12px;font-size:13px">
+            <strong>Position A{{if .SourceA}} ({{.SourceA}}){{end}}</strong>
+            <div style="margin-top:4px;white-space:pre-wrap">{{.PositionA}}</div>
+          </div>
+          <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:10px 12px;font-size:13px">
+            <strong>Position B{{if .SourceB}} ({{.SourceB}}){{end}}</strong>
+            <div style="margin-top:4px;white-space:pre-wrap">{{.PositionB}}</div>
+          </div>
+        </div>
+        {{if .ReconcileChap}}<div style="font-size:12px;color:var(--muted);margin-bottom:6px">Target Master Book chapter: <code>{{.ReconcileChap}}</code></div>{{end}}
+        {{end}}
+        <label>{{if .IsReconcile}}Recommended Synthesis (editable before committing){{else if .Editable}}Draft Message (editable before sending){{else}}Proposed Action{{end}}</label>
         {{if .Editable}}
           <textarea name="body">{{.Body}}</textarea>
           {{if .ShowOptions}}
@@ -591,9 +646,17 @@ const dashboardHTML = `<!doctype html>
         <label>Feedback or Rejection Reason (saved to agent memory)</label>
         <input type="text" name="reason" placeholder="Optional for approve; recommended when rejecting (e.g. soften Korean tone, wait until after meeting)">
         <div class="actions">
+          {{if .IsReconcile}}
+          <button type="submit" name="action" value="adopt_a" class="btn-ghost">Adopt A</button>
+          <button type="submit" name="action" value="adopt_b" class="btn-ghost">Adopt B</button>
+          <button type="submit" name="action" value="adopt_synthesis" class="btn-approve">Adopt Synthesis</button>
+          <button type="submit" name="action" value="ask_both" class="btn-ghost">Ask Both</button>
+          <button type="submit" name="action" value="reject" class="btn-reject">Dismiss</button>
+          {{else}}
           <button type="submit" name="action" value="approve" class="btn-approve">Approve &amp; Execute</button>
           {{if .Editable}}<button type="submit" name="action" value="redraft" class="btn-ghost">Regenerate with AI</button>{{end}}
           <button type="submit" name="action" value="reject" class="btn-reject">Reject with Reason</button>
+          {{end}}
         </div>
       </form>
     </div>

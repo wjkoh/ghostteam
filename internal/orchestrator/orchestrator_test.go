@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/wjkoh/ghostteam/internal/builder"
+	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/email"
 	"github.com/wjkoh/ghostteam/internal/ghostbook"
@@ -1602,5 +1603,221 @@ func TestMultiTurnAgentLoopToolsEnforceReadOnlyAndPolicyGuards(t *testing.T) {
 	pending, _ := st.ListApprovals(ctx, "pending", 10)
 	if len(pending) != 1 || pending[0].TargetUserID != 10002 {
 		t.Fatalf("expected 1 queued outreach approval from agent loop, got %+v", pending)
+	}
+}
+
+func TestOpinionReconciliationAndWorkingLevelAutonomy(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.AutoSendWorkingLevelDMs = true
+	// Add a second proactive_pilot user with RequireAdminApproval=true (executive) to confirm executives stay approval-gated.
+	wl.Users = append(wl.Users, config.User{
+		TelegramID:           10006,
+		Handle:               "@exec_carol",
+		DisplayName:          "Carol Exec",
+		Honorific:            "Carol",
+		Emails:               []string{"carol@example.com"},
+		Tier:                 config.TierProactivePilot,
+		Timezone:             "America/Los_Angeles",
+		RequireAdminApproval: true,
+		Interests:            []string{"pricing wedge"},
+	})
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	// Make working-level user 10002 have matching interest and no admin approval required.
+	for i := range wl.Users {
+		if wl.Users[i].TelegramID == 10002 {
+			wl.Users[i].RequireAdminApproval = false
+			wl.Users[i].Interests = []string{"pricing wedge"}
+		}
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate 2: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	book := &fakeBookClient{patches: map[string]string{"03-gtm": "# GTM\nExisting text."}}
+	comp := &fakeCompiler{
+		res: CompilationResult{
+			OpinionConflicts: []OpinionConflictProposal{
+				{
+					Topic:     "Pricing Wedge",
+					Chapter:   "03-gtm",
+					PositionA: "Keep reporting free forever",
+					SourceA:   "Alice Smith",
+					UserA:     "Alice",
+					PositionB: "Charge annual SaaS fee",
+					SourceB:   "Carol Exec",
+					UserB:     "Carol Exec",
+					Synthesis: "Keep core reporting zero-fee and monetize deal placement.",
+				},
+			},
+		},
+	}
+	var workerName string
+	for _, u := range wl.Users {
+		if u.TelegramID == 10002 {
+			workerName = u.DisplayName
+		}
+	}
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		Ghostbook: book,
+		Compiler:  comp,
+		Gate:      &fakeRelevanceGate{scores: map[string]float64{workerName: 0.92, "Carol Exec": 0.92}},
+	})
+	ctx := context.Background()
+
+	// 1. Compiler emits an opinion_reconciliation approval card.
+	cRes, err := orch.CompileAndApply(ctx, "meeting", "mtg_conflict", 0, "Strategy Sync", "Alice vs Carol pricing debate")
+	if err != nil || cRes.OpinionConflicts != 1 {
+		t.Fatalf("expected 1 opinion conflict, got %+v err=%v", cRes, err)
+	}
+	pending, _ := st.ListApprovals(ctx, "pending", 10)
+	if len(pending) != 1 || pending[0].Kind != "opinion_reconciliation" {
+		t.Fatalf("expected pending opinion_reconciliation, got %+v", pending)
+	}
+	aprID := pending[0].ID
+
+	// 2. Resolving via adopt_synthesis patches Master Book cleanly.
+	decided, err := orch.ResolveOpinionReconciliation(ctx, aprID, "adopt_synthesis", "", "aligned", 10001)
+	if err != nil || decided.Status != "approved" {
+		t.Fatalf("ResolveOpinionReconciliation failed: decided=%+v err=%v", decided, err)
+	}
+	if !strings.Contains(book.patches["03-gtm"], "Reconciled Decision: Pricing Wedge") {
+		t.Fatalf("expected Master Book patch from reconciliation, got %+v", book.patches)
+	}
+
+	// 3. Working-level autonomy toggle: auto-sends to working-level user 10002, queues approval for executive 10006.
+	n := orch.NotifyInterestedTeammates(ctx, "master_book_change", "book:sha_pricing", "Pricing Wedge Updated", "New pricing wedge alignment", "https://book.example.com/chapters/03-gtm")
+	if n != 2 {
+		t.Fatalf("expected 2 notifications handled (1 auto-sent + 1 queued), got %d", n)
+	}
+	sentToWorker := false
+	sentToExec := false
+	for _, m := range tg.sent {
+		if m.ChatID == 10002 && m.Kind == policy.KindProactiveQuestion {
+			sentToWorker = true
+		}
+		if m.ChatID == 10006 && m.Kind == policy.KindProactiveQuestion {
+			sentToExec = true
+		}
+	}
+	if !sentToWorker || sentToExec {
+		t.Fatalf("expected auto-send to working-level 10002=%v and NO direct send to exec 10006=%v", sentToWorker, sentToExec)
+	}
+	pendingAfter, _ := st.ListApprovals(ctx, "pending", 10)
+	if len(pendingAfter) != 1 || pendingAfter[0].TargetUserID != 10006 {
+		t.Fatalf("expected only executive 10006 queued for approval, got %+v", pendingAfter)
+	}
+}
+
+type fakeSlicingAudioSynth struct {
+	TemplateSynthesizer
+	calls []MeetingAudioRequest
+}
+
+func (f *fakeSlicingAudioSynth) UploadMeetingAudio(_ context.Context, botID, _ string, _ []byte) (string, error) {
+	return "gs://acme-bucket/media/" + botID + ".mp3", nil
+}
+
+func (f *fakeSlicingAudioSynth) TranscribeMeetingAudio(_ context.Context, req MeetingAudioRequest) (string, error) {
+	f.calls = append(f.calls, req)
+	if req.AudioGCSURI == "" {
+		return "", errors.New("single-shot output truncated")
+	}
+	if strings.HasSuffix(req.AudioGCSURI, "part_000.mp3") {
+		return "Alice: First 20 minutes transcript.", nil
+	}
+	if req.PriorContext == "" {
+		return "", errors.New("expected rolling prior context on second slice")
+	}
+	return "Bob: Second 20 minutes transcript.", nil
+}
+
+type fakeSliceJobRunner struct {
+	dispatched []cloudrun.JobRequest
+}
+
+func (f *fakeSliceJobRunner) DispatchJob(_ context.Context, req cloudrun.JobRequest) (cloudrun.Execution, error) {
+	f.dispatched = append(f.dispatched, req)
+	return cloudrun.Execution{
+		Name:         "exec-slice-1",
+		TaskID:       req.TaskID,
+		Kind:         req.Kind,
+		ResultGCSURI: "gs://acme-bucket/worker-results/" + req.TaskID + ".json",
+	}, nil
+}
+
+func (f *fakeSliceJobRunner) ResultBucket() string { return "acme-bucket" }
+
+func (f *fakeSliceJobRunner) WaitForResult(_ context.Context, _ string, _, _ time.Duration) ([]byte, error) {
+	return []byte(`{"status":"ok","slices":["gs://acme-bucket/media/slices/bot_slice/part_000.mp3","gs://acme-bucket/media/slices/bot_slice/part_001.mp3"]}`), nil
+}
+
+func TestAudioSliceFallback(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	mediaDir := t.TempDir()
+	audioPath := filepath.Join(mediaDir, "bot_slice.mp3")
+	if err := os.WriteFile(audioPath, []byte("fake-mp3-bytes"), 0o600); err != nil {
+		t.Fatalf("write fake mp3: %v", err)
+	}
+	if _, err := st.UpsertMeetingArtifact(context.Background(), store.MeetingArtifact{
+		BotID:     "bot_slice",
+		Title:     "Long Strategy Call",
+		AudioPath: audioPath,
+	}); err != nil {
+		t.Fatalf("seed artifact: %v", err)
+	}
+
+	synth := &fakeSlicingAudioSynth{TemplateSynthesizer: TemplateSynthesizer{BookURL: wl.GhostbookURL}}
+	jobs := &fakeSliceJobRunner{}
+	orch := New(Dependencies{
+		Whitelist:   wl,
+		Store:       st,
+		Policy:      pol,
+		Telegram:    tg,
+		Synthesizer: synth,
+		CloudRun:    jobs,
+		MediaDir:    mediaDir,
+	})
+	if err := orch.HandleRecallWebhook(context.Background(), recall.WebhookEvent{
+		BotID:      "bot_slice",
+		Event:      "recording.done",
+		Transcript: "Recall rough draft",
+	}); err != nil {
+		t.Fatalf("HandleRecallWebhook: %v", err)
+	}
+	if len(jobs.dispatched) != 1 || jobs.dispatched[0].Kind != "audio_slice" {
+		t.Fatalf("expected 1 audio_slice job dispatch, got %+v", jobs.dispatched)
+	}
+	art, err := st.GetMeetingArtifact(context.Background(), "bot_slice")
+	if err != nil {
+		t.Fatalf("GetMeetingArtifact: %v", err)
+	}
+	if !strings.Contains(art.Transcript, "First 20 minutes transcript.") || !strings.Contains(art.Transcript, "Second 20 minutes transcript.") {
+		t.Fatalf("expected stitched sliced transcript, got %q", art.Transcript)
 	}
 }

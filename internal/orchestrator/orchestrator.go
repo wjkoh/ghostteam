@@ -80,6 +80,8 @@ type MeetingAudioRequest struct {
 	BookTOC          string
 	AudioPath        string
 	AudioBytes       []byte
+	AudioGCSURI      string
+	PriorContext     string
 	MimeType         string
 }
 
@@ -87,6 +89,17 @@ type MeetingAudioRequest struct {
 // directly into Gemini (inlineData for short calls, GCS fileData for long calls) for maximum accuracy.
 type MeetingAudioTranscriber interface {
 	TranscribeMeetingAudio(ctx context.Context, req MeetingAudioRequest) (string, error)
+}
+
+// MeetingAudioUploader optionally uploads a raw MP3 to GCS so Cloud Run audio_slice can split very long calls.
+type MeetingAudioUploader interface {
+	UploadMeetingAudio(ctx context.Context, botID, mimeType string, data []byte) (string, error)
+}
+
+// CloudRunResultWaiter optionally polls GCS for a dispatched Cloud Run job's JSON manifest (used by audio_slice fallback).
+type CloudRunResultWaiter interface {
+	ResultBucket() string
+	WaitForResult(ctx context.Context, gsURI string, pollInterval, timeout time.Duration) ([]byte, error)
 }
 
 type OutreachDraftRequest struct {
@@ -1684,10 +1697,16 @@ func (o *Orchestrator) PrepareStagingProposal(ctx context.Context, req builder.P
 			Decision:  "verified",
 		})
 		o.notifyAdminsInfo(ctx, fmt.Sprintf("[Staging Verified] %s auto-deployed to %s; live and soak tests passed.", res.BranchName, res.TargetHost))
+		stagingURL := "https://" + strings.TrimPrefix(strings.TrimPrefix(res.TargetHost, "https://"), "http://")
 		o.NotifyInterestedTeammates(ctx, "staging_release", "rel:"+res.BranchName,
 			fmt.Sprintf("New staging release on %s (%s)", res.TargetHost, res.BranchName),
 			fmt.Sprintf("Branch %s passed all verification gates and live/soak checks on %s.", res.BranchName, res.TargetHost),
-			"https://"+strings.TrimPrefix(strings.TrimPrefix(res.TargetHost, "https://"), "http://"))
+			stagingURL)
+		o.QueueGroupRecapApproval(ctx, "staging_release", "grp:rel:"+res.BranchName,
+			fmt.Sprintf("Staging release live: %s", res.BranchName),
+			nil,
+			fmt.Sprintf("Branch %s passed verification gates and live/soak checks on %s.", res.BranchName, res.TargetHost),
+			stagingURL)
 		return "auto_deployed_and_verified", res, nil
 	}
 
@@ -2434,7 +2453,7 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 						toc = truncateRunes(strings.TrimSpace(t), 2000)
 					}
 				}
-				if refined, aErr := audioLLM.TranscribeMeetingAudio(ctx, MeetingAudioRequest{
+				req := MeetingAudioRequest{
 					BotID:            art.BotID,
 					Title:            art.Title,
 					Participants:     art.Participants,
@@ -2443,7 +2462,25 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 					AudioPath:        art.AudioPath,
 					AudioBytes:       mp3Bytes,
 					MimeType:         "audio/mpeg",
-				}); aErr == nil && strings.TrimSpace(refined) != "" {
+				}
+				var refined string
+				var aErr error
+				// Calls > 64 MiB (~75 min) go straight to 20-minute ffmpeg slicing via Cloud Run; shorter calls try single-shot first with automatic slice fallback on error.
+				const autoSliceThresholdBytes = 64 << 20
+				if len(mp3Bytes) > autoSliceThresholdBytes {
+					refined, aErr = o.transcribeViaCloudRunSlices(ctx, audioLLM, req)
+					if aErr != nil {
+						refined, aErr = audioLLM.TranscribeMeetingAudio(ctx, req)
+					}
+				} else {
+					refined, aErr = audioLLM.TranscribeMeetingAudio(ctx, req)
+					if aErr != nil {
+						if sliced, sErr := o.transcribeViaCloudRunSlices(ctx, audioLLM, req); sErr == nil && strings.TrimSpace(sliced) != "" {
+							refined, aErr = sliced, nil
+						}
+					}
+				}
+				if aErr == nil && strings.TrimSpace(refined) != "" {
 					art, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
 						BotID:              ev.BotID,
 						Transcript:         strings.TrimSpace(refined),
@@ -2577,6 +2614,76 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 			art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)
 	}
 	return nil
+}
+
+func (o *Orchestrator) transcribeViaCloudRunSlices(ctx context.Context, audioLLM MeetingAudioTranscriber, req MeetingAudioRequest) (string, error) {
+	if o.cloudrun == nil || len(req.AudioBytes) == 0 {
+		return "", errors.New("audio slice fallback unavailable")
+	}
+	uploader, okUp := o.synth.(MeetingAudioUploader)
+	waiter, okWait := o.cloudrun.(CloudRunResultWaiter)
+	if !okUp || !okWait || strings.TrimSpace(waiter.ResultBucket()) == "" {
+		return "", errors.New("audio slice fallback missing gcs uploader or result waiter")
+	}
+	srcURI, err := uploader.UploadMeetingAudio(ctx, req.BotID, req.MimeType, req.AudioBytes)
+	if err != nil {
+		return "", err
+	}
+	bucket := waiter.ResultBucket()
+	outPrefix := fmt.Sprintf("gs://%s/media/slices/%s", bucket, req.BotID)
+	payloadBytes, _ := json.Marshal(map[string]any{
+		"source_gcs_uri":    srcURI,
+		"output_gcs_prefix": outPrefix,
+		"segment_seconds":   1200,
+	})
+	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+		TaskID:      "slice_" + req.BotID,
+		Kind:        "audio_slice",
+		PayloadJSON: string(payloadBytes),
+	})
+	if err != nil {
+		return "", err
+	}
+	rawRes, err := waiter.WaitForResult(ctx, exec.ResultGCSURI, 5*time.Second, 3*time.Minute)
+	if err != nil {
+		return "", err
+	}
+	var manifest struct {
+		Status string   `json:"status"`
+		Slices []string `json:"slices"`
+	}
+	if err := json.Unmarshal(rawRes, &manifest); err != nil || len(manifest.Slices) == 0 {
+		return "", fmt.Errorf("audio slice manifest empty or invalid")
+	}
+	var stitched strings.Builder
+	var rollingTail string
+	for i, sliceURI := range manifest.Slices {
+		sliceReq := req
+		sliceReq.AudioBytes = nil
+		sliceReq.AudioGCSURI = sliceURI
+		sliceReq.PriorContext = rollingTail
+		partText, err := audioLLM.TranscribeMeetingAudio(ctx, sliceReq)
+		if err != nil {
+			return "", fmt.Errorf("slice %d (%s): %w", i, sliceURI, err)
+		}
+		partText = strings.TrimSpace(partText)
+		if partText == "" {
+			continue
+		}
+		if stitched.Len() > 0 {
+			stitched.WriteByte('\n')
+		}
+		stitched.WriteString(partText)
+		runes := []rune(partText)
+		if len(runes) > 1200 {
+			rollingTail = string(runes[len(runes)-1200:])
+		} else {
+			rollingTail = partText
+		}
+	}
+	o.log.Info("transcribed meeting via cloudrun ffmpeg audio_slice fallback",
+		"bot_id", req.BotID, "slices", len(manifest.Slices), "transcript_chars", stitched.Len())
+	return stitched.String(), nil
 }
 
 func buildArtifactGateText(art store.MeetingArtifact) string {

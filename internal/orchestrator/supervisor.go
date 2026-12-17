@@ -72,15 +72,46 @@ type PromotedTask struct {
 	Priority    int    `json:"priority,omitempty"`
 }
 
+// OpinionConflictProposal captures a strategic disagreement between two stakeholders across meetings,
+// DMs, or Master Book chapters that needs human mediation rather than silent overwriting.
+type OpinionConflictProposal struct {
+	Topic       string `json:"topic"`
+	Chapter     string `json:"chapter"`
+	PositionA   string `json:"position_a"`
+	SourceA     string `json:"source_a"`
+	UserA       string `json:"user_a,omitempty"`
+	PositionB   string `json:"position_b"`
+	SourceB     string `json:"source_b"`
+	UserB       string `json:"user_b,omitempty"`
+	Synthesis   string `json:"synthesis"`
+	AskQuestion string `json:"ask_question,omitempty"`
+}
+
+// OpinionReconciliationMeta is persisted in Approval.MetadataJSON for opinion_reconciliation cards.
+type OpinionReconciliationMeta struct {
+	Topic       string `json:"topic"`
+	Chapter     string `json:"chapter"`
+	PositionA   string `json:"position_a"`
+	SourceA     string `json:"source_a"`
+	UserA       string `json:"user_a,omitempty"`
+	PositionB   string `json:"position_b"`
+	SourceB     string `json:"source_b"`
+	UserB       string `json:"user_b,omitempty"`
+	Synthesis   string `json:"synthesis"`
+	AskQuestion string `json:"ask_question,omitempty"`
+	SourceRef   string `json:"source_ref,omitempty"`
+}
+
 // CompilationResult classifies newly extracted intelligence into Master Book new chapters, chapter patches,
-// private working notes, newly resolved tickets, and promoted next tasks for sub-agents.
+// private working notes, opinion conflicts, newly resolved tickets, and promoted next tasks for sub-agents.
 type CompilationResult struct {
-	NewChapters     []ChapterCreateProposal `json:"new_chapters,omitempty"`
-	BookPatches     []ChapterPatchProposal  `json:"book_patches"`
-	PrivateNotes    []PrivateNoteProposal   `json:"private_notes"`
-	ResolvedTickets []string                `json:"resolved_tickets,omitempty"`
-	PromotedTasks   []PromotedTask          `json:"promoted_tasks,omitempty"`
-	NewGoals        []string                `json:"new_goals,omitempty"`
+	NewChapters      []ChapterCreateProposal   `json:"new_chapters,omitempty"`
+	BookPatches      []ChapterPatchProposal    `json:"book_patches"`
+	PrivateNotes     []PrivateNoteProposal     `json:"private_notes"`
+	OpinionConflicts []OpinionConflictProposal `json:"opinion_conflicts,omitempty"`
+	ResolvedTickets  []string                  `json:"resolved_tickets,omitempty"`
+	PromotedTasks    []PromotedTask            `json:"promoted_tasks,omitempty"`
+	NewGoals         []string                  `json:"new_goals,omitempty"`
 }
 
 // EditorialDraftRequest asks Pass 2 of the editorial Compiler to write pure native Markdown (never JSON-escaped)
@@ -129,14 +160,15 @@ type bookPatchMeta struct {
 
 // CompileSummary reports the outcome of a Knowledge Compiler pass.
 type CompileSummary struct {
-	AutoPatched     int
-	QueuedPatches   int
-	HaltedPatches   int
-	PrivateNotes    int
-	ResolvedTickets int
-	NewGoals        int
-	UpdatedChapters []string
-	UpdatedLinks    []string
+	AutoPatched      int
+	QueuedPatches    int
+	HaltedPatches    int
+	PrivateNotes     int
+	OpinionConflicts int
+	ResolvedTickets  int
+	NewGoals         int
+	UpdatedChapters  []string
+	UpdatedLinks     []string
 }
 
 // CompileMeta bundles source metadata (including real event date and participant roster) for CompileAndApplyWithMeta.
@@ -480,7 +512,215 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		}
 	}
 
+	for _, oc := range res.OpinionConflicts {
+		topic := strings.TrimSpace(oc.Topic)
+		if topic == "" || strings.TrimSpace(oc.PositionA) == "" || strings.TrimSpace(oc.PositionB) == "" {
+			continue
+		}
+		refKey := "conflict:" + normalizeChapterSlug(topic)
+		if hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "opinion_reconciliation", refKey); hasPending {
+			continue
+		}
+		synth := strings.TrimSpace(oc.Synthesis)
+		if synth == "" {
+			synth = fmt.Sprintf("Reconcile %s between %s and %s.", topic, strings.TrimSpace(oc.SourceA), strings.TrimSpace(oc.SourceB))
+		}
+		metaBytes, _ := json.Marshal(OpinionReconciliationMeta{
+			Topic:       topic,
+			Chapter:     strings.TrimSpace(oc.Chapter),
+			PositionA:   strings.TrimSpace(oc.PositionA),
+			SourceA:     strings.TrimSpace(oc.SourceA),
+			UserA:       strings.TrimSpace(oc.UserA),
+			PositionB:   strings.TrimSpace(oc.PositionB),
+			SourceB:     strings.TrimSpace(oc.SourceB),
+			UserB:       strings.TrimSpace(oc.UserB),
+			Synthesis:   synth,
+			AskQuestion: strings.TrimSpace(oc.AskQuestion),
+			SourceRef:   fmt.Sprintf("%s %s", sourceKind, sourceRef),
+		})
+		if aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
+			Kind:         "opinion_reconciliation",
+			TicketID:     refKey,
+			Body:         synth,
+			MetadataJSON: string(metaBytes),
+		}); aErr == nil {
+			preview := fmt.Sprintf("Topic: %s\nA (%s): %s\nB (%s): %s",
+				topic, strings.TrimSpace(oc.SourceA), truncateRunes(oc.PositionA, 140),
+				strings.TrimSpace(oc.SourceB), truncateRunes(oc.PositionB, 140))
+			o.notifyAdminsApproval(ctx, aprID, "Opinion Reconciliation -> "+topic, preview)
+			out.OpinionConflicts++
+		}
+	}
+
 	return out, nil
+}
+
+// ResolveOpinionReconciliation executes an admin reconciliation choice (adopt_a, adopt_b, adopt_synthesis, ask_both, or reject).
+func (o *Orchestrator) ResolveOpinionReconciliation(ctx context.Context, aprID, choice, editedBody, reason string, actorID int64) (store.Approval, error) {
+	apr, err := o.store.GetApproval(ctx, aprID)
+	if err != nil {
+		return store.Approval{}, err
+	}
+	if apr.Kind != "opinion_reconciliation" {
+		return apr, fmt.Errorf("approval %s is not an opinion_reconciliation", aprID)
+	}
+	var meta OpinionReconciliationMeta
+	_ = json.Unmarshal([]byte(apr.MetadataJSON), &meta)
+
+	choice = strings.ToLower(strings.TrimSpace(choice))
+	if choice == "reject" {
+		return o.ReviewApproval(ctx, aprID, "reject", editedBody, reason, actorID)
+	}
+
+	decisionNote := strings.TrimSpace(reason)
+	if decisionNote == "" {
+		decisionNote = "choice=" + choice
+	} else {
+		decisionNote = fmt.Sprintf("choice=%s | %s", choice, decisionNote)
+	}
+
+	switch choice {
+	case "adopt_a", "adopt_b", "adopt_synthesis":
+		resolved := strings.TrimSpace(editedBody)
+		if resolved == "" {
+			switch choice {
+			case "adopt_a":
+				resolved = fmt.Sprintf("### Reconciled Decision: %s\n\nAdopted position from %s: %s", meta.Topic, meta.SourceA, meta.PositionA)
+			case "adopt_b":
+				resolved = fmt.Sprintf("### Reconciled Decision: %s\n\nAdopted position from %s: %s", meta.Topic, meta.SourceB, meta.PositionB)
+			default:
+				resolved = fmt.Sprintf("### Reconciled Decision: %s\n\n%s", meta.Topic, meta.Synthesis)
+			}
+		} else if !strings.HasPrefix(resolved, "#") {
+			resolved = fmt.Sprintf("### Reconciled Decision: %s\n\n%s", meta.Topic, resolved)
+		}
+
+		chapter := strings.TrimSpace(meta.Chapter)
+		if chapter != "" && o.book != nil {
+			check, gErr := o.gate.CheckContradiction(ctx, chapter, resolved)
+			if gErr != nil {
+				return apr, gErr
+			}
+			if check.Conflict {
+				return apr, fmt.Errorf("reconciled decision blocked by policy invariant: %s", check.Reason)
+			}
+			patch := ChapterPatchProposal{
+				Chapter: chapter,
+				Risk:    "high",
+				Summary: "Reconcile team alignment on " + meta.Topic,
+				NewText: resolved,
+			}
+			if err := o.applyPatchToGhostbook(ctx, patch, meta.SourceRef); err != nil {
+				return apr, err
+			}
+		}
+		if err := o.store.DecideApprovalFull(ctx, aprID, "approved", actorID, resolved, "", decisionNote); err != nil {
+			return apr, err
+		}
+		apr.Status = "approved"
+		apr.Body = resolved
+		apr.DecisionReason = decisionNote
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			TicketID:   apr.TicketID,
+			ActorID:    actorID,
+			EventType:  "opinion_reconciled",
+			BeforeText: meta.Topic,
+			AfterText:  truncateRunes(resolved, 500),
+			Decision:   choice,
+		})
+		return apr, nil
+
+	case "ask_both":
+		question := strings.TrimSpace(editedBody)
+		if question == "" {
+			question = strings.TrimSpace(meta.AskQuestion)
+		}
+		if question == "" {
+			question = fmt.Sprintf("%s 건에 대해 두 관점(%s vs %s)이 확인되어 정렬이 필요합니다. 선호하시는 방향을 알려주실 수 있을까요?",
+				meta.Topic, truncateRunes(meta.PositionA, 60), truncateRunes(meta.PositionB, 60))
+		}
+		targets := o.matchStakeholdersByName(meta.UserA, meta.UserB, meta.SourceA, meta.SourceB)
+		queued := 0
+		for _, u := range targets {
+			if u.Tier == config.TierNeverDM || u.Tier == config.TierPilotAdmin {
+				continue
+			}
+			opts := []string{"A안 지지", "B안 지지", "절충안 동의"}
+			dmMeta, _ := json.Marshal(ProactiveDMMeta{
+				Options:   opts,
+				Rationale: fmt.Sprintf("Clarifying team alignment conflict on %s", meta.Topic),
+			})
+			msg := truncateRunes(question, o.wl.MaxTelegramChars)
+			if o.canAutoSendProactiveDM(u) {
+				if _, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+					ChatID:          u.TelegramID,
+					Kind:            policy.KindProactiveQuestion,
+					Text:            msg,
+					AdminPreApprove: true,
+				}, buildOutreachMarkup(aprID, opts)); sErr == nil {
+					queued++
+				}
+			} else if _, cErr := o.store.CreateApproval(ctx, store.Approval{
+				Kind:         "proactive_dm",
+				TargetUserID: u.TelegramID,
+				TicketID:     fmt.Sprintf("%s:u%d", apr.TicketID, u.TelegramID),
+				Body:         msg,
+				MetadataJSON: string(dmMeta),
+			}); cErr == nil {
+				queued++
+			}
+		}
+		note := fmt.Sprintf("%s (stakeholders_contacted=%d)", decisionNote, queued)
+		if err := o.store.DecideApprovalFull(ctx, aprID, "approved", actorID, question, "", note); err != nil {
+			return apr, err
+		}
+		apr.Status = "approved"
+		apr.Body = question
+		apr.DecisionReason = note
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			TicketID:   apr.TicketID,
+			ActorID:    actorID,
+			EventType:  "opinion_reconciliation_ask_both",
+			BeforeText: meta.Topic,
+			AfterText:  note,
+			Decision:   "ask_both",
+		})
+		return apr, nil
+
+	default:
+		return apr, fmt.Errorf("unsupported reconciliation choice: %q", choice)
+	}
+}
+
+func (o *Orchestrator) matchStakeholdersByName(hints ...string) []config.User {
+	seen := make(map[int64]bool)
+	var out []config.User
+	for _, raw := range hints {
+		h := strings.ToLower(strings.TrimSpace(raw))
+		if h == "" {
+			continue
+		}
+		for _, u := range o.wl.Users {
+			if seen[u.TelegramID] {
+				continue
+			}
+			dn := strings.ToLower(strings.TrimSpace(u.DisplayName))
+			hn := strings.ToLower(strings.TrimSpace(u.Honorific))
+			handle := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(u.Handle), "@"))
+			if (dn != "" && (strings.Contains(h, dn) || strings.Contains(dn, h))) ||
+				(hn != "" && strings.Contains(h, hn)) ||
+				(handle != "" && strings.Contains(h, handle)) {
+				seen[u.TelegramID] = true
+				out = append(out, u)
+			}
+		}
+	}
+	return out
+}
+
+func (o *Orchestrator) canAutoSendProactiveDM(user config.User) bool {
+	return o.wl != nil && o.wl.AutoSendWorkingLevelDMs &&
+		user.Tier == config.TierProactivePilot && !user.RequireAdminApproval
 }
 
 func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterPatchProposal, citation string) error {
@@ -945,17 +1185,32 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 					hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "proactive_dm", t.ID)
 					if !hasPending {
 						draft := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
-						metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
-						if aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
-							Kind:         "proactive_dm",
-							TargetUserID: targetID,
-							TicketID:     t.ID,
-							Body:         draft.Message,
-							MetadataJSON: string(metaBytes),
-						}); aErr == nil {
-							o.notifyAdminsApproval(ctx, aprID, "Outreach Draft -> "+user.DisplayName, draft.Message)
-							queuedApprovals++
-							nextStatus = "blocked_human"
+						if o.canAutoSendProactiveDM(user) && o.tg != nil {
+							markup := buildOutreachMarkup("auto_"+t.ID, draft.Options)
+							if dec, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+								ChatID:          targetID,
+								Kind:            policy.KindProactiveQuestion,
+								Text:            draft.Message,
+								AdminPreApprove: true,
+							}, markup); sErr == nil && dec.Allow {
+								_ = o.store.UpdateTicketStatus(ctx, t.ID, "awaiting_reply", "")
+								o.notifyAdminsInfo(ctx, fmt.Sprintf("[Auto-Sent Working-Level DM -> %s] %s", user.DisplayName, truncateRunes(draft.Message, 160)))
+								nextStatus = "blocked_human"
+								notes = strings.TrimSpace(notes + " auto_sent_working_level_dm")
+							}
+						} else {
+							metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
+							if aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
+								Kind:         "proactive_dm",
+								TargetUserID: targetID,
+								TicketID:     t.ID,
+								Body:         draft.Message,
+								MetadataJSON: string(metaBytes),
+							}); aErr == nil {
+								o.notifyAdminsApproval(ctx, aprID, "Outreach Draft -> "+user.DisplayName, draft.Message)
+								queuedApprovals++
+								nextStatus = "blocked_human"
+							}
 						}
 					}
 				}
@@ -1210,6 +1465,26 @@ func (o *Orchestrator) NotifyInterestedTeammates(ctx context.Context, sourceKind
 		}
 
 		draft := o.draftInterestHeadsUp(ctx, user, sourceKind, title, summary, linkURL, "")
+		if o.canAutoSendProactiveDM(user) && o.tg != nil {
+			markup := buildOutreachMarkup("auto_"+refKey, draft.Options)
+			if dec, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+				ChatID:          user.TelegramID,
+				Kind:            policy.KindProactiveQuestion,
+				Text:            draft.Message,
+				AdminPreApprove: true,
+			}, markup); sErr == nil && dec.Allow {
+				_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+					TicketID:  refKey,
+					ActorID:   user.TelegramID,
+					EventType: "auto_sent_interest_share",
+					AfterText: fmt.Sprintf("score=%.2f %s", score, truncateRunes(draft.Message, 240)),
+					Decision:  "auto_sent",
+				})
+				o.notifyAdminsInfo(ctx, fmt.Sprintf("[Auto-Sent Interest Share p=%.2f -> %s] %s", score, user.DisplayName, truncateRunes(draft.Message, 160)))
+				queued++
+				continue
+			}
+		}
 		metaBytes, _ := json.Marshal(ProactiveDMMeta{
 			Options:        draft.Options,
 			Rationale:      draft.Rationale,

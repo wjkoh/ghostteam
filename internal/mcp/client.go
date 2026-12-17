@@ -31,14 +31,16 @@ type Tool struct {
 	ReadOnly    bool           `json:"read_only"`
 }
 
-// Client speaks JSON-RPC 2.0 Streamable HTTP MCP (tools/list and tools/call) to one server.
+// Client speaks JSON-RPC 2.0 Streamable HTTP MCP (initialize, tools/list, and tools/call) to one server.
 type Client struct {
 	cfg     ServerConfig
 	http    *http.Client
 	allowed map[string]struct{}
 
-	mu    sync.RWMutex
-	tools []Tool
+	mu          sync.RWMutex
+	sessionID   string
+	initialized bool
+	tools       []Tool
 }
 
 // NewClient constructs a generic Streamable HTTP MCP client.
@@ -76,12 +78,14 @@ func (c *Client) ReadOnly() bool {
 	return c.cfg.ReadOnly
 }
 
-// DiscoverTools calls tools/list on the MCP server, filters by AllowedTools when configured,
+// DiscoverTools performs a best-effort MCP initialize handshake (capturing Mcp-Session-Id for stateful
+// servers while remaining compatible with stateless endpoints), calls tools/list, filters by AllowedTools,
 // and normalizes JSON Schema parameters into Vertex AI compatible function declaration schemas.
 func (c *Client) DiscoverTools(ctx context.Context) ([]Tool, error) {
 	if c.cfg.URL == "" {
 		return nil, nil
 	}
+	c.ensureInitialized(ctx)
 	payload, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -247,6 +251,40 @@ func (r *Registry) Call(ctx context.Context, fullName string, args map[string]an
 	return cli.CallTool(ctx, t.Name, args)
 }
 
+func (c *Client) ensureInitialized(ctx context.Context) {
+	c.mu.RLock()
+	done := c.initialized
+	c.mu.RUnlock()
+	if done {
+		return
+	}
+	initPayload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      0,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-03-26",
+			"capabilities":    map[string]any{},
+			"clientInfo": map[string]any{
+				"name":    "ghostteam",
+				"version": "0.1.0",
+			},
+		},
+	})
+	if err == nil {
+		if _, err := c.postRPC(ctx, initPayload); err == nil {
+			notifyPayload, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/initialized",
+			})
+			_, _ = c.postRPC(ctx, notifyPayload)
+		}
+	}
+	c.mu.Lock()
+	c.initialized = true
+	c.mu.Unlock()
+}
+
 func (c *Client) postRPC(ctx context.Context, body []byte) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.URL, bytes.NewReader(body))
 	if err != nil {
@@ -257,6 +295,12 @@ func (c *Client) postRPC(ctx context.Context, body []byte) (string, error) {
 	if c.cfg.BearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.BearerToken)
 	}
+	c.mu.RLock()
+	sid := c.sessionID
+	c.mu.RUnlock()
+	if sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("mcp %s request: %w", c.cfg.Name, err)
@@ -265,6 +309,11 @@ func (c *Client) postRPC(ctx context.Context, body []byte) (string, error) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		_ = resp.Body.Close()
 	}()
+	if newSID := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); newSID != "" {
+		c.mu.Lock()
+		c.sessionID = newSID
+		c.mu.Unlock()
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return "", err

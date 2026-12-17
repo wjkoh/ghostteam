@@ -990,13 +990,13 @@ func (s *Synthesizer) RouteGroupRecap(ctx context.Context, req orchestrator.Grou
 }
 
 // TranscribeMeetingAudio ingests the raw mixed meeting MP3 directly into Gemini 4 Neon
-// (using inlineData for recordings <= 12 MiB and keyless GCS fileData URIs for longer calls)
+// (using inlineData for recordings <= 12 MiB and keyless GCS fileData URIs for longer calls or pre-sliced chunks)
 // anchored by Recall's speaker-diarized draft and participant names for maximum Korean/English accuracy.
 func (s *Synthesizer) TranscribeMeetingAudio(ctx context.Context, req orchestrator.MeetingAudioRequest) (string, error) {
 	if s.client == nil {
 		return "", ErrNotConfigured
 	}
-	if len(req.AudioBytes) == 0 {
+	if len(req.AudioBytes) == 0 && strings.TrimSpace(req.AudioGCSURI) == "" {
 		return "", errors.New("vertex: empty meeting audio payload")
 	}
 	mimeType := strings.TrimSpace(req.MimeType)
@@ -1005,20 +1005,22 @@ func (s *Synthesizer) TranscribeMeetingAudio(ctx context.Context, req orchestrat
 	}
 
 	var inlineBytes []byte
-	var fileURI string
-	if len(req.AudioBytes) <= inlineAudioThresholdBytes {
-		inlineBytes = req.AudioBytes
-	} else {
-		bucket := s.client.cfg.Normalized().MediaBucket
-		if bucket == "" {
-			return "", fmt.Errorf("vertex: meeting audio (%d bytes) exceeds 12 MiB inline limit and MEDIA_GCS_BUCKET is unset", len(req.AudioBytes))
+	fileURI := strings.TrimSpace(req.AudioGCSURI)
+	if fileURI == "" {
+		if len(req.AudioBytes) <= inlineAudioThresholdBytes {
+			inlineBytes = req.AudioBytes
+		} else {
+			bucket := s.client.cfg.Normalized().MediaBucket
+			if bucket == "" {
+				return "", fmt.Errorf("vertex: meeting audio (%d bytes) exceeds 12 MiB inline limit and MEDIA_GCS_BUCKET is unset", len(req.AudioBytes))
+			}
+			objName := fmt.Sprintf("media/%s.mp3", strings.TrimSpace(req.BotID))
+			u, err := s.client.UploadMediaToGCS(ctx, bucket, objName, mimeType, req.AudioBytes)
+			if err != nil {
+				return "", err
+			}
+			fileURI = u
 		}
-		objName := fmt.Sprintf("media/%s.mp3", strings.TrimSpace(req.BotID))
-		u, err := s.client.UploadMediaToGCS(ctx, bucket, objName, mimeType, req.AudioBytes)
-		if err != nil {
-			return "", err
-		}
-		fileURI = u
 	}
 
 	sysPrompt := "You are transcribing a real business meeting directly from its raw MP3 audio recording. " +
@@ -1037,6 +1039,9 @@ func (s *Synthesizer) TranscribeMeetingAudio(ctx context.Context, req orchestrat
 	if strings.TrimSpace(req.BookTOC) != "" {
 		fmt.Fprintf(&b, "\nProject domain glossary (Master Book TOC):\n%s\n", truncateRunes(strings.TrimSpace(req.BookTOC), 1800))
 	}
+	if strings.TrimSpace(req.PriorContext) != "" {
+		fmt.Fprintf(&b, "\nImmediately preceding audio slice transcript (continue speaker attribution seamlessly without repeating earlier lines):\n%s\n", truncateRunes(strings.TrimSpace(req.PriorContext), 1500))
+	}
 	if strings.TrimSpace(req.RecallTranscript) != "" {
 		fmt.Fprintf(&b, "\nRecall streaming diarization draft (for speaker attribution reference only; trust the raw audio over any STT mistakes):\n%s\n", truncateRunes(strings.TrimSpace(req.RecallTranscript), 32000))
 	}
@@ -1047,6 +1052,19 @@ func (s *Synthesizer) TranscribeMeetingAudio(ctx context.Context, req orchestrat
 		return "", err
 	}
 	return strings.TrimSpace(out), nil
+}
+
+// UploadMeetingAudio uploads a meeting MP3 to GCS and returns its gs:// URI for Cloud Run audio_slice fallback.
+func (s *Synthesizer) UploadMeetingAudio(ctx context.Context, botID, mimeType string, data []byte) (string, error) {
+	if s.client == nil {
+		return "", ErrNotConfigured
+	}
+	bucket := s.client.cfg.Normalized().MediaBucket
+	if bucket == "" {
+		return "", errors.New("vertex: MEDIA_GCS_BUCKET not configured")
+	}
+	objName := fmt.Sprintf("media/%s.mp3", strings.TrimSpace(botID))
+	return s.client.UploadMediaToGCS(ctx, bucket, objName, mimeType, data)
 }
 
 // TranscribeVoice transcribes a Telegram voice note (e.g. 20-second Korean or English audio) using Gemini 4 Neon.
@@ -1101,12 +1119,14 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 		"2) Thematic Chapter Patches (book_patches): Maintain Master Book neatness without rewriting human prose unprompted. Emit surgical book_patches ONLY for verified factual additions, cross-chapter consistency syncs, or answering open /board gaps. When a standalone briefing chapter is also created, keep thematic book_patches concise and cross-link the briefing. Tag risk='low' for routine factual notes/dates; risk='high' for architectural, regulatory, or commercial updates. " +
 		"3) Strictly follow STYLE_GUIDE prose standards: Strunk & White active voice, 12-20 word sentences, Markdown tables over nested bullets, zero inline parentheses, zero em dashes, zero scare quotes, zero backticks around prose/numbers/names. " +
 		"4) Keep immature, trivial, or strictly confidential internal organizational items OUT of new_chapters and book_patches; store them in private_notes. " +
-		"5) If the input definitively answers any open /board ticket ID, list that exact ticket ID in resolved_tickets. " +
-		"6) Promote ONLY concrete, high-leverage next tasks into promoted_tasks assigned to 'scout', 'builder', 'compiler', or 'coordinator'. " +
+		"5) Opinion Conflicts (opinion_conflicts): If this source reveals a meaningful strategic, product, or GTM disagreement between two teammates or against an existing Master Book stance (even when neither violates hard compliance invariants), emit an opinion_conflicts entry with both positions, exact sources, stakeholder names, a neutral recommended synthesis, and a short clarifying question instead of silently overwriting either side. " +
+		"6) If the input definitively answers any open /board ticket ID, list that exact ticket ID in resolved_tickets. " +
+		"7) Promote ONLY concrete, high-leverage next tasks into promoted_tasks assigned to 'scout', 'builder', 'compiler', or 'coordinator'. " +
 		"Respond ONLY with JSON matching: " +
 		"{\"new_chapters\":[{\"slug\":\"briefing-2026-12-16-topic\",\"title\":\"Briefing: Dec 16 Topic\",\"parent_slug\":\"appendix-g-alignment-and-archive-log\",\"part_title\":\"\",\"risk\":\"low|high\",\"citation\":\"string\",\"summary\":\"string\",\"content\":\"string\",\"ticket_id\":\"\"}]," +
 		"\"book_patches\":[{\"chapter\":\"slug\",\"risk\":\"low|high\",\"citation\":\"string\",\"old_text\":\"\",\"new_text\":\"string\",\"summary\":\"string\",\"ticket_id\":\"\"}]," +
 		"\"private_notes\":[{\"sensitivity\":\"private_only|working_draft|candidate_for_book\",\"chapter_hint\":\"\",\"content\":\"string\"}]," +
+		"\"opinion_conflicts\":[{\"topic\":\"string\",\"chapter\":\"slug\",\"position_a\":\"string\",\"source_a\":\"string\",\"user_a\":\"name\",\"position_b\":\"string\",\"source_b\":\"string\",\"user_b\":\"name\",\"synthesis\":\"string\",\"ask_question\":\"string\"}]," +
 		"\"resolved_tickets\":[\"T1-001\"]," +
 		"\"promoted_tasks\":[{\"role\":\"scout|builder|compiler|coordinator\",\"title\":\"string\",\"description\":\"string\",\"priority\":30}]," +
 		"\"new_goals\":[]}. If nothing actionable exists, return empty arrays."
