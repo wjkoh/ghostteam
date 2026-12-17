@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -164,11 +165,17 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		return res, nil
 	}
 
-	// Select up to 2 goals not worked in the last 30 minutes and run Scout + Compiler + Coordinator in parallel.
+	// Select up to 2 goals eligible to run: fresh goals run every 30m, while stalled goals with zero
+	// compiled patches or queued approvals back off exponentially (2h after 1 idle cycle, 6h after 2+ idle cycles)
+	// unless a new Master Book commit or group digest arrived on this tick.
+	freshSignals := res.BookCommits > 0 || res.GroupDigests > 0
 	var batch []store.Goal
 	for _, g := range activeGoals {
-		if !g.LastWorkedAt.IsZero() && now.Sub(g.LastWorkedAt) < 30*time.Minute {
-			continue
+		if !g.LastWorkedAt.IsZero() {
+			cooldown := o.goalCooldown(ctx, g.ID, freshSignals)
+			if now.Sub(g.LastWorkedAt) < cooldown {
+				continue
+			}
 		}
 		batch = append(batch, g)
 		if len(batch) >= 2 {
@@ -187,6 +194,7 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		go func() {
 			defer wg.Done()
 			worked, queued, compiled := o.workSingleGoal(ctx, goal, now)
+			o.updateGoalIdleStreak(ctx, goal.ID, queued > 0 || compiled > 0)
 			mu.Lock()
 			if worked {
 				res.GoalsWorked++
@@ -198,6 +206,42 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 	}
 	wg.Wait()
 	return res, nil
+}
+
+const goalIdleStreakPrefix = "goal_idle_streak:"
+
+func (o *Orchestrator) goalCooldown(ctx context.Context, goalID string, freshSignals bool) time.Duration {
+	if freshSignals {
+		return 30 * time.Minute
+	}
+	raw, ok, err := o.store.GetRuntimeValue(ctx, goalIdleStreakPrefix+goalID)
+	if err != nil || !ok {
+		return 30 * time.Minute
+	}
+	streak, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || streak <= 0 {
+		return 30 * time.Minute
+	}
+	if streak == 1 {
+		return 2 * time.Hour
+	}
+	return 6 * time.Hour
+}
+
+func (o *Orchestrator) updateGoalIdleStreak(ctx context.Context, goalID string, madeProgress bool) {
+	key := goalIdleStreakPrefix + goalID
+	if madeProgress {
+		_ = o.store.SetRuntimeValue(ctx, key, "0")
+		return
+	}
+	streak := 0
+	if raw, ok, err := o.store.GetRuntimeValue(ctx, key); err == nil && ok {
+		streak, _ = strconv.Atoi(strings.TrimSpace(raw))
+	}
+	if streak < 5 {
+		streak++
+	}
+	_ = o.store.SetRuntimeValue(ctx, key, strconv.Itoa(streak))
 }
 
 const passiveGroupDigestCursorKey = "passive_group_digest_rowid"

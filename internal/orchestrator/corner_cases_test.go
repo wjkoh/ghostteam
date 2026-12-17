@@ -243,3 +243,39 @@ func TestCornerCaseTelemetryToolAccessControlAndRichPayload(t *testing.T) {
 		t.Fatalf("expected rich telemetry snapshot for admin, got %s", string(rawAdmin))
 	}
 }
+
+func TestGoalIdleExponentialBackoffAndFreshSignalWakeup(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "backoff.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: policy.New(wl, st)})
+	ctx := context.Background()
+
+	if got := orch.goalCooldown(ctx, "g1", false); got != 30*time.Minute {
+		t.Fatalf("initial cooldown=%v want 30m", got)
+	}
+	orch.updateGoalIdleStreak(ctx, "g1", false)
+	if got := orch.goalCooldown(ctx, "g1", false); got != 2*time.Hour {
+		t.Fatalf("after 1 idle tick cooldown=%v want 2h", got)
+	}
+	orch.updateGoalIdleStreak(ctx, "g1", false)
+	if got := orch.goalCooldown(ctx, "g1", false); got != 6*time.Hour {
+		t.Fatalf("after 2 idle ticks cooldown=%v want 6h", got)
+	}
+	// Fresh Master Book commit or group digest immediately restores 30m cadence.
+	if got := orch.goalCooldown(ctx, "g1", true); got != 30*time.Minute {
+		t.Fatalf("freshSignals cooldown=%v want 30m", got)
+	}
+	// Making real progress resets streak to 0 (30m).
+	orch.updateGoalIdleStreak(ctx, "g1", true)
+	if got := orch.goalCooldown(ctx, "g1", false); got != 30*time.Minute {
+		t.Fatalf("after progress cooldown=%v want 30m", got)
+	}
+}

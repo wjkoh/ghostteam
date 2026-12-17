@@ -18,6 +18,8 @@ func TestCollectorRingBufferRedactionAndCounters(t *testing.T) {
 	logger.Info("startup", "api_key", "super-secret-value", "team_id", "acme")
 	logger.Warn("vertex retry", "status", 503, "bearer_token", "tok_123", "err", errors.New("permission denied on job"))
 	col.RecordHTTP(200)
+	col.RecordHTTP(401)
+	col.RecordHTTP(404)
 	col.RecordHTTP(500)
 	col.RecordLLMCall(LLMCallTrace{
 		Op:               "generate",
@@ -62,8 +64,8 @@ func TestCollectorRingBufferRedactionAndCounters(t *testing.T) {
 		snap.Counters.RosterRefreshes != 1 || snap.Counters.GroupDigests != 1 || snap.Counters.SelfImproveIdleSkips != 1 {
 		t.Fatalf("unexpected subsystem counters: %+v", snap.Counters)
 	}
-	if snap.Counters.HTTPRequests != 2 || snap.Counters.HTTPErrors != 1 {
-		t.Fatalf("unexpected HTTP counters: %+v", snap.Counters)
+	if snap.Counters.HTTPRequests != 4 || snap.Counters.HTTPErrors != 1 {
+		t.Fatalf("unexpected HTTP counters (401/404 should not count as 5xx server errors): %+v", snap.Counters)
 	}
 	if snap.Counters.LLMCalls != 2 || snap.Counters.LLMErrors != 1 || snap.Counters.PromptTokens != 5000 || snap.Counters.ThoughtsTokens != 1200 {
 		t.Fatalf("unexpected LLM counters: %+v", snap.Counters)

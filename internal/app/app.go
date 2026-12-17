@@ -333,6 +333,9 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
@@ -740,10 +743,10 @@ func loggingMiddleware(col *telemetry.Collector, log *slog.Logger, next http.Han
 		durMS := time.Since(start).Milliseconds()
 		col.RecordHTTP(rec.status)
 
-		if r.URL.Path == "/healthz" && rec.status < 400 {
+		if (r.URL.Path == "/healthz" || r.URL.Path == "/favicon.ico") && rec.status < 400 {
 			return
 		}
-		if rec.status >= 400 {
+		if rec.status >= 500 {
 			log.Warn("http request", "request_id", reqID, "method", r.Method, "path", r.URL.Path, "status", rec.status, "duration_ms", durMS)
 		} else {
 			log.Info("http request", "request_id", reqID, "method", r.Method, "path", r.URL.Path, "status", rec.status, "duration_ms", durMS)

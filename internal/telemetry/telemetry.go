@@ -208,14 +208,14 @@ func (c *Collector) RecordEvent(kind string, ok bool) {
 	}
 }
 
-// RecordHTTP increments HTTP request and error counters.
+// RecordHTTP increments HTTP request and server error (5xx) counters.
 func (c *Collector) RecordHTTP(statusCode int) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	c.counters.HTTPRequests++
-	if statusCode >= 400 {
+	if statusCode >= 500 {
 		c.counters.HTTPErrors++
 	}
 	c.mu.Unlock()
