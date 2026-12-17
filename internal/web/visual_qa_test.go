@@ -16,6 +16,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telemetry"
 )
 
 func findChromeBinary() string {
@@ -121,6 +122,19 @@ func TestDashboardVisualQAHeadlessChrome(t *testing.T) {
 	})
 
 	dash := NewDashboard("visual-qa-token", wl, st, orch)
+	col := telemetry.NewCollector()
+	col.RecordLLMCall(telemetry.LLMCallTrace{
+		Op:               "generate",
+		Model:            "gemini-4-neon",
+		ThinkingLevel:    "HIGH",
+		DurationMS:       1850,
+		PromptTokens:     4200,
+		CandidatesTokens: 640,
+		ThoughtsTokens:   980,
+		OK:               true,
+	})
+	col.RecordLog(telemetry.LogEntry{Level: "WARN", Msg: "sample retry warning for visual qa"})
+	dash.SetTelemetry(col)
 	mux := http.NewServeMux()
 	dash.Register(mux)
 	srv := httptest.NewServer(mux)

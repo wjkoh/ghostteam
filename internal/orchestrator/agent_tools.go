@@ -12,6 +12,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/ghostbook"
 	"github.com/wjkoh/ghostteam/internal/scout"
 	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telemetry"
 )
 
 // AgentToolSpec declares one callable tool exposed to the multi-turn gemini-4-neon function-calling loop.
@@ -119,6 +120,11 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 				"required": []string{"query"},
 			},
 		},
+		{
+			Name:        "get_system_telemetry",
+			Description: "Inspect GhostTeam's own runtime health, LLM token/error counters, recent warnings/errors, and recent slow tool calls for self-debugging (admin or supervisor only).",
+			Parameters:  map[string]any{"type": "OBJECT", "properties": map[string]any{}},
+		},
 	}
 
 	if o.scout != nil && o.scout.BrightDataEnabled() {
@@ -193,7 +199,27 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 	return tools
 }
 
-func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, caller config.User, name string, args map[string]any) (map[string]any, error) {
+func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, caller config.User, name string, args map[string]any) (res map[string]any, err error) {
+	start := time.Now()
+	defer func() {
+		durMS := time.Since(start).Milliseconds()
+		tr := telemetry.ToolCallTrace{
+			Tool:       name,
+			DurationMS: durMS,
+			OK:         err == nil,
+		}
+		if err != nil {
+			tr.Error = truncateRunes(err.Error(), 240)
+		}
+		if o.telemetry != nil {
+			o.telemetry.RecordToolCall(tr)
+		}
+		if err != nil {
+			o.log.Warn("agent tool failed", "tool", name, "duration_ms", durMS, "err", err)
+		} else {
+			o.log.Info("agent tool executed", "tool", name, "duration_ms", durMS)
+		}
+	}()
 	strArg := func(k string) string {
 		if v, ok := args[k].(string); ok {
 			return strings.TrimSpace(v)
@@ -331,6 +357,27 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			return nil, err
 		}
 		return map[string]any{"hits": hits, "count": len(hits)}, nil
+
+	case "get_system_telemetry":
+		isAdmin := caller.Tier == config.TierPilotAdmin || (!readOnly && caller.TelegramID == 0)
+		if !isAdmin {
+			return map[string]any{"error": "restricted to pilot_admin or autonomous supervisor"}, nil
+		}
+		if o.telemetry == nil {
+			return map[string]any{"status": "telemetry collector not attached"}, nil
+		}
+		snap := o.telemetry.Snapshot()
+		if len(snap.RecentErrors) > 15 {
+			snap.RecentErrors = snap.RecentErrors[:15]
+		}
+		if len(snap.RecentLLMCalls) > 15 {
+			snap.RecentLLMCalls = snap.RecentLLMCalls[:15]
+		}
+		if len(snap.RecentToolCalls) > 15 {
+			snap.RecentToolCalls = snap.RecentToolCalls[:15]
+		}
+		snap.RecentLogs = nil
+		return map[string]any{"telemetry": snap}, nil
 
 	case "search_web_brightdata":
 		if o.scout == nil || !o.scout.BrightDataEnabled() {

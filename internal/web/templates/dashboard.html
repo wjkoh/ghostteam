@@ -239,6 +239,50 @@
     </tbody>
   </table>
   {{end}}
+  {{if .Telemetry}}
+  <h2>
+    <span>System Telemetry &amp; Diagnostics</span>
+    <a href="/api/telemetry" target="_blank" rel="noopener" style="font-size:13px;font-weight:500">Open JSON</a>
+  </h2>
+  <div class="bar">
+    <div class="stat"><div class="v">{{.Telemetry.AllocMiB}} MiB</div><div class="k">Heap ({{.Telemetry.Goroutines}} goroutines)</div></div>
+    <div class="stat"><div class="v">{{.Telemetry.Counters.LLMCalls}}</div><div class="k">LLM Calls ({{.Telemetry.Counters.LLMErrors}} err)</div></div>
+    <div class="stat"><div class="v">{{.Telemetry.Counters.PromptTokens}}</div><div class="k">Prompt Tokens</div></div>
+    <div class="stat"><div class="v">{{.Telemetry.Counters.ToolCalls}}</div><div class="k">Tool Calls ({{.Telemetry.Counters.ToolErrors}} err)</div></div>
+  </div>
+  {{if .RecentErrors}}
+  <div class="card">
+    <div class="meta"><strong>Recent Warnings &amp; Errors ({{len .RecentErrors}})</strong></div>
+    {{range .RecentErrors}}
+    <div style="font-size:13px;padding:6px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere">
+      <span class="pill rejected">{{.Level}}</span> <code>{{.Time}}</code> <strong>{{.Msg}}</strong>
+    </div>
+    {{end}}
+  </div>
+  {{end}}
+  {{if .RecentLLMCalls}}
+  <details class="card">
+    <summary style="cursor:pointer;font-weight:600;font-size:14px">Recent Vertex LLM Calls ({{len .RecentLLMCalls}})</summary>
+    <div style="overflow-x:auto;margin-top:10px">
+      <table>
+        <thead><tr><th>Time</th><th>Op</th><th>Model</th><th>Latency</th><th>Tokens (in/out/think)</th><th>Status</th></tr></thead>
+        <tbody>
+          {{range .RecentLLMCalls}}
+          <tr>
+            <td style="white-space:nowrap"><code>{{.Time}}</code></td>
+            <td><code>{{.Op}}</code></td>
+            <td><code>{{.Model}}</code></td>
+            <td style="white-space:nowrap">{{.DurationMS}} ms</td>
+            <td style="white-space:nowrap">{{.PromptTokens}} / {{.CandidatesTokens}} / {{.ThoughtsTokens}}</td>
+            <td>{{if .OK}}<span class="pill approved">OK</span>{{else}}<span class="pill rejected">ERR</span>{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {{end}}
+  {{end}}
 </div>
 </body>
 </html>

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
+	"github.com/wjkoh/ghostteam/internal/telemetry"
 )
 
 const (
@@ -113,9 +115,11 @@ func NewMetadataTokenProvider() *MetadataTokenProvider {
 
 // Client invokes Gemini models on keyless Vertex AI (preferred when VertexProject is set) or Developer API.
 type Client struct {
-	cfg    Config
-	http   *http.Client
-	tokens TokenSource
+	cfg       Config
+	http      *http.Client
+	tokens    TokenSource
+	telemetry *telemetry.Collector
+	log       *slog.Logger
 }
 
 // NewClient constructs a Vertex AI / Gemini HTTP client with GCE workload-identity tokens.
@@ -124,6 +128,46 @@ func NewClient(cfg Config) *Client {
 		cfg:    cfg.Normalized(),
 		http:   &http.Client{Timeout: 180 * time.Second},
 		tokens: NewMetadataTokenProvider(),
+	}
+}
+
+// SetTelemetry attaches a telemetry collector and structured logger for LLM latency and token accounting.
+func (c *Client) SetTelemetry(col *telemetry.Collector, lg *slog.Logger) {
+	c.telemetry = col
+	c.log = lg
+}
+
+type usageMetadata struct {
+	PromptTokenCount     int `json:"promptTokenCount"`
+	CandidatesTokenCount int `json:"candidatesTokenCount"`
+	ThoughtsTokenCount   int `json:"thoughtsTokenCount"`
+}
+
+func (c *Client) recordLLM(op, model, thinking string, start time.Time, usage usageMetadata, callErr error) {
+	durMS := time.Since(start).Milliseconds()
+	tr := telemetry.LLMCallTrace{
+		Op:               op,
+		Model:            model,
+		ThinkingLevel:    thinking,
+		DurationMS:       durMS,
+		PromptTokens:     usage.PromptTokenCount,
+		CandidatesTokens: usage.CandidatesTokenCount,
+		ThoughtsTokens:   usage.ThoughtsTokenCount,
+		OK:               callErr == nil,
+	}
+	if callErr != nil {
+		tr.Error = truncateRunes(callErr.Error(), 240)
+	}
+	if c.telemetry != nil {
+		c.telemetry.RecordLLMCall(tr)
+	}
+	if c.log != nil {
+		if callErr != nil {
+			c.log.Warn("vertex llm call failed", "op", op, "model", model, "thinking", thinking, "duration_ms", durMS, "err", callErr)
+		} else {
+			c.log.Info("vertex llm call complete", "op", op, "model", model, "thinking", thinking, "duration_ms", durMS,
+				"prompt_tokens", usage.PromptTokenCount, "output_tokens", usage.CandidatesTokenCount, "thoughts_tokens", usage.ThoughtsTokenCount)
+		}
 	}
 }
 
@@ -307,9 +351,12 @@ func (c *Client) generateWithMedia(
 		req.Header.Set("x-goog-api-key", apiKeyHeader)
 	}
 
+	start := time.Now()
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrUpstream, err)
+		retErr := fmt.Errorf("%w: %v", ErrUpstream, err)
+		c.recordLLM("generate", model, thinkingLevel, start, usageMetadata{}, retErr)
+		return "", retErr
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
@@ -317,10 +364,13 @@ func (c *Client) generateWithMedia(
 	}()
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
+		c.recordLLM("generate", model, thinkingLevel, start, usageMetadata{}, err)
 		return "", err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%w: status %d: %s", ErrUpstream, resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		retErr := fmt.Errorf("%w: status %d: %s", ErrUpstream, resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		c.recordLLM("generate", model, thinkingLevel, start, usageMetadata{}, retErr)
+		return "", retErr
 	}
 
 	var parsed struct {
@@ -332,9 +382,12 @@ func (c *Client) generateWithMedia(
 				} `json:"parts"`
 			} `json:"content"`
 		} `json:"candidates"`
+		UsageMetadata usageMetadata `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(rawResp, &parsed); err != nil || len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content.Parts) == 0 {
-		return "", fmt.Errorf("%w: empty model response", ErrUpstream)
+		retErr := fmt.Errorf("%w: empty model response", ErrUpstream)
+		c.recordLLM("generate", model, thinkingLevel, start, parsed.UsageMetadata, retErr)
+		return "", retErr
 	}
 
 	var out strings.Builder
@@ -349,8 +402,11 @@ func (c *Client) generateWithMedia(
 		text = stripCodeFence(text)
 	}
 	if text == "" {
-		return "", fmt.Errorf("%w: blank candidate text", ErrUpstream)
+		retErr := fmt.Errorf("%w: blank candidate text", ErrUpstream)
+		c.recordLLM("generate", model, thinkingLevel, start, parsed.UsageMetadata, retErr)
+		return "", retErr
 	}
+	c.recordLLM("generate", model, thinkingLevel, start, parsed.UsageMetadata, nil)
 	return text, nil
 }
 
@@ -395,9 +451,12 @@ func (c *Client) Decide(ctx context.Context, model, input string, questions map[
 	if apiKeyHeader != "" {
 		req.Header.Set("x-goog-api-key", apiKeyHeader)
 	}
+	start := time.Now()
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrUpstream, err)
+		retErr := fmt.Errorf("%w: %v", ErrUpstream, err)
+		c.recordLLM("decide", model, "", start, usageMetadata{}, retErr)
+		return nil, retErr
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
@@ -405,25 +464,35 @@ func (c *Client) Decide(ctx context.Context, model, input string, questions map[
 	}()
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
+		c.recordLLM("decide", model, "", start, usageMetadata{}, err)
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: decisions status %d: %s", ErrUpstream, resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		retErr := fmt.Errorf("%w: decisions status %d: %s", ErrUpstream, resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		c.recordLLM("decide", model, "", start, usageMetadata{}, retErr)
+		return nil, retErr
 	}
 	var parsed struct {
-		Answers   map[string]DecisionAnswer `json:"answers"`
-		Decisions map[string]DecisionAnswer `json:"decisions"`
+		Answers       map[string]DecisionAnswer `json:"answers"`
+		Decisions     map[string]DecisionAnswer `json:"decisions"`
+		UsageMetadata usageMetadata             `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(rawResp, &parsed); err != nil {
-		return nil, fmt.Errorf("vertex decisions parse: %w", err)
+		retErr := fmt.Errorf("vertex decisions parse: %w", err)
+		c.recordLLM("decide", model, "", start, parsed.UsageMetadata, retErr)
+		return nil, retErr
 	}
 	if len(parsed.Answers) > 0 {
+		c.recordLLM("decide", model, "", start, parsed.UsageMetadata, nil)
 		return parsed.Answers, nil
 	}
 	if len(parsed.Decisions) > 0 {
+		c.recordLLM("decide", model, "", start, parsed.UsageMetadata, nil)
 		return parsed.Decisions, nil
 	}
-	return nil, fmt.Errorf("%w: empty decisions response", ErrUpstream)
+	retErr := fmt.Errorf("%w: empty decisions response", ErrUpstream)
+	c.recordLLM("decide", model, "", start, parsed.UsageMetadata, retErr)
+	return nil, retErr
 }
 
 func (c *Client) resolveDecisionsEndpoint(ctx context.Context, cfg Config) (endpoint, authHeader, apiKeyHeader string, err error) {

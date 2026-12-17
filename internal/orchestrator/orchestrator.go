@@ -23,6 +23,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/scout"
 	"github.com/wjkoh/ghostteam/internal/store"
 	"github.com/wjkoh/ghostteam/internal/telegram"
+	"github.com/wjkoh/ghostteam/internal/telemetry"
 )
 
 type Orchestrator struct {
@@ -45,6 +46,7 @@ type Orchestrator struct {
 	compiler      KnowledgeCompiler
 	agentLoop     AgentLoopRunner
 	mcp           *mcp.Registry
+	telemetry     *telemetry.Collector
 	otpGen        func() (string, error)
 	log           *slog.Logger
 	botLocks      sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id
@@ -70,6 +72,7 @@ type Dependencies struct {
 	Compiler        KnowledgeCompiler
 	AgentLoop       AgentLoopRunner
 	MCPRegistry     *mcp.Registry
+	Telemetry       *telemetry.Collector
 	OTPGenerator    func() (string, error)
 	Logger          *slog.Logger
 }
@@ -125,6 +128,7 @@ func New(deps Dependencies) *Orchestrator {
 		compiler:      compiler,
 		agentLoop:     deps.AgentLoop,
 		mcp:           deps.MCPRegistry,
+		telemetry:     deps.Telemetry,
 		otpGen:        otpGen,
 		log:           lg,
 	}

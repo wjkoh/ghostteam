@@ -214,6 +214,25 @@ func TestHermeticEndToEndServerWebhookApprovalAndGracefulDrain(t *testing.T) {
 		t.Fatalf("expected 1 Telegram sendMessage dispatched end-to-end, got %d", sentCount)
 	}
 
+	// 3b. Verify /api/telemetry rejects unauthenticated requests and returns live HTTP + X-Request-ID telemetry when authenticated.
+	unauthTel, _ := hc.Get(baseURL + "/api/telemetry")
+	if unauthTel.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /api/telemetry without auth, got %d", unauthTel.StatusCode)
+	}
+	_ = unauthTel.Body.Close()
+
+	telReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/telemetry", nil)
+	telReq.AddCookie(cookie)
+	telResp, err := hc.Do(telReq)
+	if err != nil || telResp.StatusCode != http.StatusOK || telResp.Header.Get("X-Request-ID") == "" {
+		t.Fatalf("GET /api/telemetry failed: err=%v status=%d req_id=%q", err, telResp.StatusCode, telResp.Header.Get("X-Request-ID"))
+	}
+	telBody, _ := io.ReadAll(telResp.Body)
+	_ = telResp.Body.Close()
+	if !strings.Contains(string(telBody), `"http_requests"`) || !strings.Contains(string(telBody), `"goroutines"`) {
+		t.Fatalf("unexpected /api/telemetry payload: %q", string(telBody))
+	}
+
 	// 4. Graceful shutdown drains cleanly with nil error.
 	hc.CloseIdleConnections()
 	cancel()

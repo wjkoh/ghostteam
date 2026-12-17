@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -31,6 +33,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/scout"
 	"github.com/wjkoh/ghostteam/internal/store"
 	"github.com/wjkoh/ghostteam/internal/telegram"
+	"github.com/wjkoh/ghostteam/internal/telemetry"
 	"github.com/wjkoh/ghostteam/internal/vertex"
 	"github.com/wjkoh/ghostteam/internal/web"
 )
@@ -130,16 +133,20 @@ type Runtime struct {
 	Telegram     *telegram.Client
 	Email        *email.ResendClient
 	Recall       *recall.Client
+	Telemetry    *telemetry.Collector
 	Mux          *http.ServeMux
+	Handler      http.Handler
 	Logger       *slog.Logger
 }
 
 // BuildRuntime initializes SQLite, policy, external adapters, orchestrator, and HTTP routes without binding a port.
 func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(func())) (*Runtime, error) {
-	logger := cfg.Logger
-	if logger == nil {
-		logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	col := telemetry.NewCollector()
+	baseLogger := cfg.Logger
+	if baseLogger == nil {
+		baseLogger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	}
+	logger := slog.New(col.WrapHandler(baseLogger.Handler()))
 	wl, err := config.LoadWhitelist(cfg.WhitelistPath)
 	if err != nil {
 		return nil, err
@@ -223,6 +230,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	vCfg := vertex.ConfigFromEnv()
 	if vCfg.Enabled() {
 		vClient := vertex.NewClient(vCfg)
+		vClient.SetTelemetry(col, logger)
 		gate = vertex.NewDecisionGate(vClient)
 		synth = vertex.NewSynthesizer(vClient, wl.GhostbookURL)
 		compiler = vertex.NewCompiler(vClient)
@@ -306,6 +314,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		Compiler:        compiler,
 		AgentLoop:       agentLoop,
 		MCPRegistry:     mcpRegistry,
+		Telemetry:       col,
 		Logger:          logger,
 	})
 	if n, err := orch.SeedInitialGaps(context.Background()); err == nil {
@@ -331,8 +340,25 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 			http.Error(w, "metrics error", http.StatusInternalServerError)
 			return
 		}
+		snap := col.Snapshot()
+		payload := map[string]any{
+			"EventsTotal":       m.EventsTotal,
+			"OpenTickets":       m.OpenTickets,
+			"ConflictTickets":   m.ConflictTickets,
+			"ResolvedTickets":   m.ResolvedTickets,
+			"PendingApprovals":  m.PendingApprovals,
+			"Trajectories":      m.Trajectories,
+			"DynamicUsers":      m.DynamicUsers,
+			"ScheduledMeetings": m.ScheduledMeetings,
+			"Paused":            m.Paused,
+			"uptime_sec":        snap.UptimeSec,
+			"goroutines":        snap.Goroutines,
+			"alloc_mib":         snap.AllocMiB,
+			"sys_mib":           snap.SysMiB,
+			"counters":          snap.Counters,
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(m)
+		_ = json.NewEncoder(w).Encode(payload)
 	})
 	mux.Handle("/webhooks/resend", mailClient.WebhookHandler(orch.HandleInboundEmail))
 
@@ -362,7 +388,9 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	})
 
 	dashToken := strings.TrimSpace(os.Getenv("DASHBOARD_TOKEN"))
-	web.NewDashboard(dashToken, wl, st, orch).Register(mux)
+	dash := web.NewDashboard(dashToken, wl, st, orch)
+	dash.SetTelemetry(col)
+	dash.Register(mux)
 	if dashToken != "" {
 		logger.Info("web approval dashboard enabled at /")
 	}
@@ -394,7 +422,9 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		Telegram:     tgClient,
 		Email:        mailClient,
 		Recall:       recallClient,
+		Telemetry:    col,
 		Mux:          mux,
+		Handler:      loggingMiddleware(col, logger, mux),
 		Logger:       logger,
 	}, nil
 }
@@ -443,14 +473,14 @@ func RunServe(ctx context.Context, cfg ServerConfig, onReady func(addr string)) 
 	supervisorMinutes := envInt("SUPERVISOR_INTERVAL_MINUTES", 15)
 	if supervisorMinutes > 0 {
 		startWorker(func() {
-			runGoalSupervisor(ctx, workCtx, rt.Orchestrator, time.Duration(supervisorMinutes)*time.Minute, rt.Logger)
+			runGoalSupervisor(ctx, workCtx, rt.Orchestrator, rt.Telemetry, time.Duration(supervisorMinutes)*time.Minute, rt.Logger)
 		})
 		rt.Logger.Info("24/7 autonomous goal supervisor enabled", "interval_minutes", supervisorMinutes)
 	}
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           rt.Mux,
+		Handler:           rt.Handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
@@ -598,7 +628,7 @@ func reconcileRecallMeetings(stopCtx, workCtx context.Context, orch *orchestrato
 	}
 }
 
-func runGoalSupervisor(stopCtx, workCtx context.Context, orch *orchestrator.Orchestrator, interval time.Duration, log *slog.Logger) {
+func runGoalSupervisor(stopCtx, workCtx context.Context, orch *orchestrator.Orchestrator, col *telemetry.Collector, interval time.Duration, log *slog.Logger) {
 	select {
 	case <-stopCtx.Done():
 		return
@@ -618,16 +648,20 @@ func runGoalSupervisor(stopCtx, workCtx context.Context, orch *orchestrator.Orch
 			if !errors.Is(err, policy.ErrSystemPaused) {
 				log.Warn("goal supervisor tick error", "err", err)
 			}
-		} else if res.GoalsWorked > 0 || res.PromptedForGoal || res.QueuedApprovals > 0 || res.CompiledPatches > 0 || res.BookCommits > 0 || res.PromotedGoals > 0 || res.GroupDigests > 0 {
-			log.Info("goal supervisor tick complete",
-				"goals_worked", res.GoalsWorked,
-				"prompted_for_goal", res.PromptedForGoal,
-				"queued_approvals", res.QueuedApprovals,
-				"compiled_patches", res.CompiledPatches,
-				"book_commits", res.BookCommits,
-				"promoted_goals", res.PromotedGoals,
-				"group_digests", res.GroupDigests,
-			)
+		} else {
+			summary := fmt.Sprintf("goals=%d patches=%d digests=%d commits=%d", res.GoalsWorked, res.CompiledPatches, res.GroupDigests, res.BookCommits)
+			col.RecordSupervisorTick(summary)
+			if res.GoalsWorked > 0 || res.PromptedForGoal || res.QueuedApprovals > 0 || res.CompiledPatches > 0 || res.BookCommits > 0 || res.PromotedGoals > 0 || res.GroupDigests > 0 {
+				log.Info("goal supervisor tick complete",
+					"goals_worked", res.GoalsWorked,
+					"prompted_for_goal", res.PromptedForGoal,
+					"queued_approvals", res.QueuedApprovals,
+					"compiled_patches", res.CompiledPatches,
+					"book_commits", res.BookCommits,
+					"promoted_goals", res.PromotedGoals,
+					"group_digests", res.GroupDigests,
+				)
+			}
 		}
 		select {
 		case <-stopCtx.Done():
@@ -635,6 +669,40 @@ func runGoalSupervisor(stopCtx, workCtx context.Context, orch *orchestrator.Orch
 		case <-ticker.C:
 		}
 	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func loggingMiddleware(col *telemetry.Collector, log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		var reqIDBytes [4]byte
+		_, _ = rand.Read(reqIDBytes[:])
+		reqID := hex.EncodeToString(reqIDBytes[:])
+		w.Header().Set("X-Request-ID", reqID)
+
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		durMS := time.Since(start).Milliseconds()
+		col.RecordHTTP(rec.status)
+
+		if r.URL.Path == "/healthz" && rec.status < 400 {
+			return
+		}
+		if rec.status >= 400 {
+			log.Warn("http request", "request_id", reqID, "method", r.Method, "path", r.URL.Path, "status", rec.status, "duration_ms", durMS)
+		} else {
+			log.Info("http request", "request_id", reqID, "method", r.Method, "path", r.URL.Path, "status", rec.status, "duration_ms", durMS)
+		}
+	})
 }
 
 func envInt(key string, fallback int) int {

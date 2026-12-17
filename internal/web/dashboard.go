@@ -21,17 +21,24 @@ import (
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
 	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telemetry"
 )
 
 const cookieName = "ghostteam_admin"
 
 // Dashboard renders the token-gated HTML approval inbox and operations overview at "/".
 type Dashboard struct {
-	token string
-	wl    *config.Whitelist
-	store *store.Store
-	orch  *orchestrator.Orchestrator
-	tmpl  *template.Template
+	token     string
+	wl        *config.Whitelist
+	store     *store.Store
+	orch      *orchestrator.Orchestrator
+	telemetry *telemetry.Collector
+	tmpl      *template.Template
+}
+
+// SetTelemetry attaches the process telemetry collector for /api/telemetry and the diagnostics panel.
+func (d *Dashboard) SetTelemetry(col *telemetry.Collector) {
+	d.telemetry = col
 }
 
 // NewDashboard constructs the fail-closed HTML approval dashboard. If token is empty, all routes return 404.
@@ -45,11 +52,26 @@ func NewDashboard(token string, wl *config.Whitelist, st *store.Store, orch *orc
 	}
 }
 
-// Register attaches the dashboard handlers to mux on "/", "/approvals/decide", and "/runtime/pause".
+// Register attaches the dashboard handlers to mux on "/", "/approvals/decide", "/runtime/pause", and "/api/telemetry".
 func (d *Dashboard) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/", d.handleIndex)
 	mux.HandleFunc("/approvals/decide", d.handleDecide)
 	mux.HandleFunc("/runtime/pause", d.handlePause)
+	mux.HandleFunc("/api/telemetry", d.handleTelemetry)
+}
+
+func (d *Dashboard) handleTelemetry(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ok, redirected := d.authenticate(w, r)
+	if !ok || redirected {
+		return
+	}
+	snap := d.telemetry.Snapshot()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(snap)
 }
 
 func (d *Dashboard) csrfToken() string {
@@ -168,6 +190,9 @@ type dashboardData struct {
 	Flash          string
 	FlashError     string
 	TimezoneLabel  string
+	Telemetry      *telemetry.Snapshot
+	RecentErrors   []telemetry.LogEntry
+	RecentLLMCalls []telemetry.LLMCallTrace
 }
 
 func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -252,6 +277,22 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	var snapPtr *telemetry.Snapshot
+	var recentErrs []telemetry.LogEntry
+	var recentLLM []telemetry.LLMCallTrace
+	if d.telemetry != nil {
+		snap := d.telemetry.Snapshot()
+		snapPtr = &snap
+		recentErrs = snap.RecentErrors
+		if len(recentErrs) > 10 {
+			recentErrs = recentErrs[:10]
+		}
+		recentLLM = snap.RecentLLMCalls
+		if len(recentLLM) > 10 {
+			recentLLM = recentLLM[:10]
+		}
+	}
+
 	data := dashboardData{
 		TeamID:         d.wl.TeamID,
 		GhostbookURL:   d.wl.GhostbookURL,
@@ -267,6 +308,9 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 		Flash:          strings.TrimSpace(r.URL.Query().Get("msg")),
 		FlashError:     strings.TrimSpace(r.URL.Query().Get("err")),
 		TimezoneLabel:  loc.String(),
+		Telemetry:      snapPtr,
+		RecentErrors:   recentErrs,
+		RecentLLMCalls: recentLLM,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

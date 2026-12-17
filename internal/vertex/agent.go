@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
 )
@@ -209,9 +210,12 @@ func (r *AgentRunner) callGenerateRaw(ctx context.Context, cfg Config, model str
 	if apiKeyHeader != "" {
 		httpReq.Header.Set("x-goog-api-key", apiKeyHeader)
 	}
+	start := time.Now()
 	resp, err := r.client.http.Do(httpReq)
 	if err != nil {
-		return nil, nil, fmt.Errorf("vertex agent loop request: %w", err)
+		retErr := fmt.Errorf("vertex agent loop request: %w", err)
+		r.client.recordLLM("agent_turn", model, "", start, usageMetadata{}, retErr)
+		return nil, nil, retErr
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
@@ -219,27 +223,38 @@ func (r *AgentRunner) callGenerateRaw(ctx context.Context, cfg Config, model str
 	}()
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
+		r.client.recordLLM("agent_turn", model, "", start, usageMetadata{}, err)
 		return nil, nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, nil, fmt.Errorf("vertex agent loop status %d: %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		retErr := fmt.Errorf("vertex agent loop status %d: %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+		r.client.recordLLM("agent_turn", model, "", start, usageMetadata{}, retErr)
+		return nil, nil, retErr
 	}
 	var parsed struct {
 		Candidates []struct {
 			Content json.RawMessage `json:"content"`
 		} `json:"candidates"`
+		UsageMetadata usageMetadata `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(rawResp, &parsed); err != nil {
-		return nil, nil, fmt.Errorf("vertex agent loop decode: %w", err)
+		retErr := fmt.Errorf("vertex agent loop decode: %w", err)
+		r.client.recordLLM("agent_turn", model, "", start, parsed.UsageMetadata, retErr)
+		return nil, nil, retErr
 	}
 	if len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content) == 0 {
-		return nil, nil, fmt.Errorf("vertex agent loop returned empty candidates")
+		retErr := fmt.Errorf("vertex agent loop returned empty candidates")
+		r.client.recordLLM("agent_turn", model, "", start, parsed.UsageMetadata, retErr)
+		return nil, nil, retErr
 	}
 	var contentObj struct {
 		Parts []rawModelPart `json:"parts"`
 	}
 	if err := json.Unmarshal(parsed.Candidates[0].Content, &contentObj); err != nil {
-		return nil, nil, fmt.Errorf("vertex agent loop parts decode: %w", err)
+		retErr := fmt.Errorf("vertex agent loop parts decode: %w", err)
+		r.client.recordLLM("agent_turn", model, "", start, parsed.UsageMetadata, retErr)
+		return nil, nil, retErr
 	}
+	r.client.recordLLM("agent_turn", model, "", start, parsed.UsageMetadata, nil)
 	return parsed.Candidates[0].Content, contentObj.Parts, nil
 }
