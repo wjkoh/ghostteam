@@ -251,24 +251,47 @@ func (c *PRReviewClient) fetchCIStatus(ctx context.Context, owner, repo, sha str
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/commits/%s/check-runs", c.apiBase, owner, repo, sha)
 	status, raw, err := c.do(ctx, http.MethodGet, endpoint, "application/vnd.github+json", nil, 256<<10)
-	if err != nil || status < 200 || status >= 300 {
+	if err == nil && status >= 200 && status < 300 {
+		var resp struct {
+			CheckRuns []struct {
+				Name       string `json:"name"`
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+			} `json:"check_runs"`
+		}
+		if json.Unmarshal(raw, &resp) == nil && len(resp.CheckRuns) > 0 {
+			return summarizeCIChecks(resp.CheckRuns)
+		}
+	}
+	// Fallback to GitHub Actions workflow runs (works with Workflows: Read PATs even without Checks: Read).
+	runsURL := fmt.Sprintf("%s/repos/%s/%s/actions/runs?head_sha=%s&per_page=20", c.apiBase, owner, repo, sha)
+	rStatus, rRaw, rErr := c.do(ctx, http.MethodGet, runsURL, "application/vnd.github+json", nil, 256<<10)
+	if rErr != nil || rStatus < 200 || rStatus >= 300 {
 		return "none", "check runs unavailable"
 	}
-	var resp struct {
-		CheckRuns []struct {
+	var runsResp struct {
+		WorkflowRuns []struct {
 			Name       string `json:"name"`
 			Status     string `json:"status"`
 			Conclusion string `json:"conclusion"`
-		} `json:"check_runs"`
+		} `json:"workflow_runs"`
 	}
-	if err := json.Unmarshal(raw, &resp); err != nil || len(resp.CheckRuns) == 0 {
-		return "none", "no CI check runs reported"
+	if err := json.Unmarshal(rRaw, &runsResp); err != nil || len(runsResp.WorkflowRuns) == 0 {
+		return "none", "no CI runs reported"
 	}
+	return summarizeCIChecks(runsResp.WorkflowRuns)
+}
+
+func summarizeCIChecks(runs []struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+}) (string, string) {
 	pending := 0
 	failed := 0
 	passed := 0
 	var parts []string
-	for _, run := range resp.CheckRuns {
+	for _, run := range runs {
 		st := strings.ToLower(strings.TrimSpace(run.Status))
 		conc := strings.ToLower(strings.TrimSpace(run.Conclusion))
 		if st != "completed" {

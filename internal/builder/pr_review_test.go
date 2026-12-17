@@ -133,3 +133,39 @@ func TestPRReviewClientEndToEnd(t *testing.T) {
 		t.Fatalf("ClosePullRequest failed: state=%q err=%v", closedState, err)
 	}
 }
+
+func TestPRReviewClientActionsRunsCIFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/ghostteam/pulls/9":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   9,
+				"html_url": "https://github.com/acme/ghostteam/pull/9",
+				"title":    "CI fallback check",
+				"state":    "open",
+				"head":     map[string]any{"ref": "agent/pr-9", "sha": "sha999"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/ghostteam/commits/sha999/check-runs":
+			// Simulate PAT without Checks: Read permission.
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/ghostteam/actions/runs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"workflow_runs": []map[string]any{
+					{"name": "CI", "status": "completed", "conclusion": "success"},
+				},
+			})
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	client := NewPRReviewClient("gh-tok", srv.URL)
+	snap, err := client.GetPullRequest(context.Background(), "acme", "ghostteam", 9)
+	if err != nil {
+		t.Fatalf("GetPullRequest: %v", err)
+	}
+	if snap.CIStatus != "success" || !strings.Contains(snap.CISummary, "CI: success") {
+		t.Fatalf("expected /actions/runs fallback to report CI success, got status=%q summary=%q", snap.CIStatus, snap.CISummary)
+	}
+}

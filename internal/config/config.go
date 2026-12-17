@@ -46,6 +46,7 @@ type Whitelist struct {
 	SelfImproveMaxPRsPerDay     int                `json:"self_improve_max_prs_per_day,omitempty"`
 	SelfImproveMinScore         float64            `json:"self_improve_min_score,omitempty"`
 	SelfImproveRequireApproval  bool               `json:"self_improve_require_approval,omitempty"`
+	PRCommitAuthor              string             `json:"pr_commit_author,omitempty"`
 	PRCoAuthor                  string             `json:"pr_co_author,omitempty"`
 	PRReviewers                 []string           `json:"pr_reviewers,omitempty"`
 	PRGeminiCodeAssist          bool               `json:"pr_gemini_code_assist,omitempty"`

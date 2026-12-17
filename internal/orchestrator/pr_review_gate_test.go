@@ -193,8 +193,14 @@ func TestPRReviewGateWaitForCIGeminiAndRecommendApprove(t *testing.T) {
 	if !strings.Contains(panel.lastReq.GeminiComments, "nil telemetry guard") {
 		t.Fatalf("expected Gemini comment forwarded to 3-persona panel, got %q", panel.lastReq.GeminiComments)
 	}
-	if len(gh.comments) != 2 || !strings.Contains(gh.comments[1], "Recommend Approve: Ready for Human Merge") {
-		t.Fatalf("expected consolidated GitHub review comment posted, got %+v", gh.comments)
+	if len(gh.comments) != 5 {
+		t.Fatalf("expected /gemini review + 3 individual persona comments + 1 Master Coordinator comment (5 total), got %d: %+v", len(gh.comments), gh.comments)
+	}
+	if !strings.Contains(gh.comments[1], "### Architect & Security Reviewer · Round 1") ||
+		!strings.Contains(gh.comments[2], "### Simplicity & ROI Reviewer · Round 1") ||
+		!strings.Contains(gh.comments[3], "### Product & Operator Reviewer · Round 1") ||
+		!strings.Contains(gh.comments[4], "### Master Coordinator · Round 1 Decision: GO — Ready for Human Merge") {
+		t.Fatalf("unexpected individual reviewer / coordinator comments: %+v", gh.comments)
 	}
 	pending, _ := st.ListApprovals(ctx, "pending", 10)
 	if len(pending) != 1 || pending[0].Kind != "draft_pr_review" || !strings.Contains(pending[0].Body, "3-of-3 Unanimous Approve") {
@@ -211,6 +217,7 @@ func TestPRReviewGateAutoFixRoundThenSelfReject(t *testing.T) {
 		t.Fatalf("LoadWhitelist: %v", err)
 	}
 	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.PRCommitAuthor = "Alice Smith <alice@example.com>"
 	wl.PRCoAuthor = "Acme GhostTeam <agent@example.com>"
 	wl.PRGeminiCodeAssist = true
 	if err := wl.Validate(); err != nil {
@@ -288,8 +295,12 @@ func TestPRReviewGateAutoFixRoundThenSelfReject(t *testing.T) {
 	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(5*time.Minute)); n != 1 {
 		t.Fatalf("expected round 1 review + auto-fix dispatch, got n=%d", n)
 	}
-	if len(cr.dispatched) != 1 || !strings.Contains(cr.dispatched[0].PayloadJSON, "AUTO-FIX ROUND 1") || !strings.Contains(cr.dispatched[0].PayloadJSON, "Co-authored-by: Acme GhostTeam") {
-		t.Fatalf("expected 1 auto-fix dispatch with co-author trailer, got %+v", cr.dispatched)
+	if len(cr.dispatched) != 1 ||
+		!strings.Contains(cr.dispatched[0].PayloadJSON, "CODE WRITER AUTO-FIX ROUND 1 (of 2)") ||
+		!strings.Contains(cr.dispatched[0].PayloadJSON, "### Code Writer · Fix Round 1 Applied") ||
+		!strings.Contains(cr.dispatched[0].PayloadJSON, "alice@example.com") ||
+		!strings.Contains(cr.dispatched[0].PayloadJSON, "Co-authored-by: Acme GhostTeam") {
+		t.Fatalf("expected Fix Round 1 dispatch with Code Writer reply rule, distinct git author, and co-author trailer, got %+v", cr.dispatched)
 	}
 	if gh.closed != 0 {
 		t.Fatalf("PR must remain open during fix round 1")
@@ -300,13 +311,22 @@ func TestPRReviewGateAutoFixRoundThenSelfReject(t *testing.T) {
 		t.Fatalf("expected skip while awaiting new commit SHA, got n=%d calls=%d", n, panel.calls)
 	}
 
-	// Worker pushes fix commit (new SHA), wait past Gemini grace, CI still failing -> hard 1-round cap closes PR!
+	// Worker pushes fix commit 1 (new SHA), still failing -> dispatches Fix Round 2 (of 2).
 	gh.snap.HeadSHA = "sha_bad_2"
-	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(15*time.Minute)); n != 1 || panel.calls != 2 {
-		t.Fatalf("expected final rejection after fix round 1, got n=%d calls=%d", n, panel.calls)
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(15*time.Minute)); n != 1 || panel.calls != 2 || len(cr.dispatched) != 2 {
+		t.Fatalf("expected fix round 2 dispatch on still-failing sha_bad_2, got n=%d calls=%d dispatched=%d", n, panel.calls, len(cr.dispatched))
+	}
+	if gh.closed != 0 {
+		t.Fatalf("PR must remain open during fix round 2")
+	}
+
+	// Worker pushes fix commit 2 (new SHA), still failing -> Master Coordinator issues CLOSE after exhausting 2 fix rounds!
+	gh.snap.HeadSHA = "sha_bad_3"
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(20*time.Minute)); n != 1 || panel.calls != 3 {
+		t.Fatalf("expected final CLOSE rejection after fix round 2, got n=%d calls=%d", n, panel.calls)
 	}
 	if gh.closed != 1 {
-		t.Fatalf("expected agent-rejected PR to be closed automatically, closed=%d", gh.closed)
+		t.Fatalf("expected agent-rejected PR to be closed automatically after max fix rounds, closed=%d", gh.closed)
 	}
 	if pending, _ := st.ListApprovals(ctx, "pending", 10); len(pending) != 0 {
 		t.Fatalf("expected ZERO noisy dashboard approval cards for rejected PR, got %+v", pending)
@@ -374,16 +394,16 @@ func TestNormalizePRDiffReviewQuorumAndVetoMatrix(t *testing.T) {
 		t.Fatalf("architect_security must NOT be outvoted by 2-of-3, got %+v", rSecBlocked)
 	}
 
-	// 5. 1-of-3 (below quorum) -> request_fix on round 0, reject on round 1
+	// 5. 1-of-3 (below quorum) -> request_fix on rounds 0..1, reject on round 2 (max fix rounds exhausted)
 	rOneOfThree := NormalizePRDiffReview(PRDiffReviewResult{
 		Reviews: []PRPersonaVerdict{
 			{Persona: "architect_security", Score: 0.88, Verdict: "approve", Findings: "Safe"},
 			{Persona: "simplicity_roi", Score: 0.70, Verdict: "request_changes", Findings: "Complex"},
 			{Persona: "product_operator", Score: 0.72, Verdict: "request_changes", Findings: "Missing Why section"},
 		},
-	}, "success", 1)
+	}, "success", prReviewMaxFixRounds)
 	if rOneOfThree.Decision != "reject" || rOneOfThree.ApproveCount != 1 {
-		t.Fatalf("expected 1-of-3 on round 1 to reject, got %+v", rOneOfThree)
+		t.Fatalf("expected 1-of-3 after exhausting max fix rounds to reject, got %+v", rOneOfThree)
 	}
 
 	// 6. Hard veto ("reject") -> immediate reject even on round 0

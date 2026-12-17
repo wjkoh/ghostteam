@@ -503,7 +503,20 @@ type selfImprovePRMeta struct {
 	Rationale     string  `json:"rationale"`
 }
 
+func parseNameEmail(spec string) (name, email string) {
+	s := strings.TrimSpace(spec)
+	if lt := strings.Index(s, "<"); lt >= 0 {
+		if gt := strings.Index(s[lt:], ">"); gt > 1 {
+			name = strings.TrimSpace(s[:lt])
+			email = strings.TrimSpace(s[lt+1 : lt+gt])
+			return name, email
+		}
+	}
+	return s, ""
+}
+
 func (o *Orchestrator) prAuthorshipAndBodyRules() string {
+	commitAuthor := strings.TrimSpace(o.wl.PRCommitAuthor)
 	coAuthor := strings.TrimSpace(o.wl.PRCoAuthor)
 	var b strings.Builder
 	b.WriteString("MANDATORY PR BODY STRUCTURE (write all 5 sections cleanly in Strunk & White active prose):\n")
@@ -512,6 +525,9 @@ func (o *Orchestrator) prAuthorshipAndBodyRules() string {
 	b.WriteString("## 3. Expected Outcome & Net Positive vs. Net Negative\nExplain the tangible user/team benefit, measurable impact, and an honest net-positive vs. net-negative trade-off check.\n")
 	b.WriteString("## 4. Complexity Audit (Is the Added Complexity Worth It?)\nState the exact files touched, LOC delta, any new state or surface area, and why the payoff clearly justifies the added complexity.\n")
 	b.WriteString("## 5. Four-Persona Scorecard & Test Verification\nInclude the persona scorecard and exact `go vet` / `go test -race` verification output.\n")
+	if name, email := parseNameEmail(commitAuthor); name != "" && email != "" {
+		fmt.Fprintf(&b, "\nGIT COMMIT AUTHOR (REQUIRED before committing): Run `git config user.name %q && git config user.email %q` so the primary git author is distinct from the co-author trailer and GitHub displays both authors.", name, email)
+	}
 	if coAuthor != "" {
 		fmt.Fprintf(&b, "\nCOMMIT CO-AUTHOR TRAILER (REQUIRED on every git commit): Append a blank line followed by `Co-authored-by: %s` at the end of every commit message.", coAuthor)
 	}

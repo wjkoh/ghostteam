@@ -19,7 +19,7 @@ const (
 	prReviewGeminiNudgeAt  = 1 * time.Minute
 	prReviewGeminiWaitMax  = 4 * time.Minute
 	prReviewFixWaitMax     = 25 * time.Minute
-	prReviewMaxFixRounds   = 1
+	prReviewMaxFixRounds   = 2
 	prReviewMinPassScore   = 0.80
 	prReviewMildDissentMin = 0.65
 )
@@ -249,9 +249,18 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 			continue
 		}
 		review := NormalizePRDiffReview(rawReview, snap.CIStatus, item.FixRounds)
-		commentBody := formatGitHubPRReviewComment(review, snap, item.FixRounds)
-		if pErr := o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber, commentBody); pErr != nil {
-			o.log.Warn("failed posting consolidated PR review comment", "repo", item.Repo, "pr", item.PRNumber, "err", pErr)
+		reviewRound := item.FixRounds + 1
+		// Post each blind reviewer's independent comment separately so the PR thread reflects real multi-persona review.
+		for _, rv := range review.Reviews {
+			personaComment := formatPersonaReviewComment(rv, reviewRound, snap.HeadSHA)
+			if pErr := o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber, personaComment); pErr != nil {
+				o.log.Warn("failed posting persona PR review comment", "repo", item.Repo, "pr", item.PRNumber, "persona", rv.Persona, "err", pErr)
+			}
+		}
+		// Post the Master Coordinator's deterministic GO / ITERATE / CLOSE verdict comment after all blind reviewers weigh in.
+		coordComment := formatMasterCoordinatorComment(review, snap, reviewRound, item.FixRounds)
+		if pErr := o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber, coordComment); pErr != nil {
+			o.log.Warn("failed posting master coordinator PR verdict comment", "repo", item.Repo, "pr", item.PRNumber, "err", pErr)
 		}
 
 		switch review.Decision {
@@ -518,31 +527,38 @@ func (o *Orchestrator) escalateReviewedPRToHuman(ctx context.Context, item track
 }
 
 func (o *Orchestrator) dispatchPRFixRound(ctx context.Context, item trackedPRReview, snap builder.PRSnapshot, review PRDiffReviewResult, geminiText string) error {
+	nextFixRound := item.FixRounds + 1
 	var findings strings.Builder
 	for _, r := range review.Reviews {
 		fmt.Fprintf(&findings, "- %s (%.2f, %s): %s\n", r.Persona, r.Score, r.Verdict, r.Findings)
+		if strings.TrimSpace(r.FixSuggestions) != "" {
+			fmt.Fprintf(&findings, "  Fix suggestion: %s\n", strings.TrimSpace(r.FixSuggestions))
+		}
 	}
 	fixInstr := strings.TrimSpace(review.FixInstructions)
 	if fixInstr == "" {
 		fixInstr = review.Summary
 	}
 	taskPrompt := fmt.Sprintf(
-		"AUTO-FIX ROUND 1 for Pull Request #%d (%s) on repository https://github.com/%s.git.\n"+
+		"CODE WRITER AUTO-FIX ROUND %d (of %d) for Pull Request #%d (%s) on repository https://github.com/%s.git.\n"+
 			"Existing branch: %s\n"+
 			"CI status: %s (%s)\n\n"+
-			"3-Persona Review Findings:\n%s\n"+
-			"Required Fixes:\n%s\n\n"+
-			"Gemini Code Assist Comments:\n%s\n\n"+
+			"Independent Blind Reviewer Comments:\n%s\n"+
+			"Required Fixes to Integrate:\n%s\n\n"+
+			"External Automated Reviewer Comments:\n%s\n\n"+
 			"STRICT RULES:\n"+
-			"1) Shallow-clone https://x-access-token:${GITHUB_TOKEN}@github.com/%s.git into /workspace/repo and checkout existing branch %s (NEVER commit or push to main).\n"+
-			"2) Fix every bug, CI failure, or valid Gemini Code Assist finding cleanly with unit tests and zero real PII.\n"+
+			"1) Shallow-clone https://x-access-token:${GITHUB_TOKEN}@github.com/%s.git into /workspace/repo and checkout existing branch %s (NEVER commit or push to main, NEVER merge).\n"+
+			"2) Address every security, correctness, CI, or valid reviewer finding cleanly with deterministic offline unit tests and zero real PII.\n"+
 			"3) Run full repository verification (go vet, go test, static build) and confirm 100%% green.\n"+
 			"4) Push one clean fix-up commit to branch %s.\n"+
-			"5) If the PR description is missing any of the 5 mandatory sections, update the PR body via PATCH https://api.github.com/repos/%s/pulls/%d using Bearer ${GITHUB_TOKEN}.\n"+
-			"6) Include %s verbatim in your final answer.\n\n%s",
-		item.PRNumber, snap.URL, item.Repo, item.Branch, snap.CIStatus, snap.CISummary,
+			"5) Post your own concise Code Writer reply comment on PR #%d via POST https://api.github.com/repos/%s/issues/%d/comments using Authorization: Bearer ${GITHUB_TOKEN} titled `### Code Writer · Fix Round %d Applied` explaining point-by-point how you addressed each reviewer's feedback and citing the new commit SHA.\n"+
+			"6) If the PR description LOC counts or 5 mandatory sections are now out of date, update the PR body via PATCH https://api.github.com/repos/%s/pulls/%d using Bearer ${GITHUB_TOKEN}.\n"+
+			"7) Include %s verbatim in your final answer.\n\n%s",
+		nextFixRound, prReviewMaxFixRounds, item.PRNumber, snap.URL, item.Repo, item.Branch, snap.CIStatus, snap.CISummary,
 		findings.String(), fixInstr, truncateRunes(geminiText, 2000),
-		item.Repo, item.Branch, item.Branch, item.Repo, item.PRNumber, snap.URL, o.prAuthorshipAndBodyRules(),
+		item.Repo, item.Branch, item.Branch,
+		item.PRNumber, item.Repo, item.PRNumber, nextFixRound,
+		item.Repo, item.PRNumber, snap.URL, o.prAuthorshipAndBodyRules(),
 	)
 	payload, _ := json.Marshal(map[string]any{
 		"repo":      item.Repo,
@@ -608,41 +624,65 @@ func formatGeminiComments(comments []builder.PRComment) string {
 	return strings.TrimSpace(b.String())
 }
 
-func formatGitHubPRReviewComment(review PRDiffReviewResult, snap builder.PRSnapshot, fixRounds int) string {
-	var headline string
+func personaDisplayTitle(persona string) string {
+	switch strings.ToLower(strings.TrimSpace(persona)) {
+	case "architect_security":
+		return "Architect & Security Reviewer"
+	case "simplicity_roi":
+		return "Simplicity & ROI Reviewer"
+	case "product_operator":
+		return "Product & Operator Reviewer"
+	default:
+		return strings.TrimSpace(persona)
+	}
+}
+
+func formatPersonaReviewComment(r PRPersonaVerdict, round int, headSHA string) string {
+	shortSHA := strings.TrimSpace(headSHA)
+	if len(shortSHA) > 7 {
+		shortSHA = shortSHA[:7]
+	}
+	verdictLabel := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(r.Verdict), "_", " "))
+	var b strings.Builder
+	fmt.Fprintf(&b, "### %s · Round %d\n\n", personaDisplayTitle(r.Persona), round)
+	fmt.Fprintf(&b, "**Vote:** `%s` · **Score:** `%.2f`", verdictLabel, r.Score)
+	if shortSHA != "" {
+		fmt.Fprintf(&b, " · **Commit:** `%s`", shortSHA)
+	}
+	fmt.Fprintf(&b, "\n\n%s\n", strings.TrimSpace(r.Findings))
+	if fix := strings.TrimSpace(r.FixSuggestions); fix != "" {
+		fmt.Fprintf(&b, "\n**Requested Change:** %s\n", fix)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatMasterCoordinatorComment(review PRDiffReviewResult, snap builder.PRSnapshot, round, priorFixRounds int) string {
+	var decisionHeadline string
 	switch review.Decision {
 	case "recommend_approve":
-		headline = "Recommend Approve: Ready for Human Merge"
+		decisionHeadline = "GO — Ready for Human Merge"
 	case "request_fix":
-		headline = fmt.Sprintf("Changes Requested: Dispatching Auto-Fix Round %d", fixRounds+1)
+		decisionHeadline = fmt.Sprintf("ITERATE — Dispatching Code Writer (Fix Round %d of %d)", priorFixRounds+1, prReviewMaxFixRounds)
 	default:
-		headline = "Agent-Rejected: Closing Pull Request"
+		decisionHeadline = "CLOSE — Agent-Rejected"
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "## GhostTeam 3-Persona Blind PR Review\n\n")
-	fmt.Fprintf(&b, "**Verdict:** %s\n", headline)
+	fmt.Fprintf(&b, "### Master Coordinator · Round %d Decision: %s\n\n", round, decisionHeadline)
 	if strings.TrimSpace(review.QuorumLabel) != "" {
 		fmt.Fprintf(&b, "**Blind Vote Quorum:** `%s`\n", review.QuorumLabel)
 	}
 	fmt.Fprintf(&b, "**CI Status:** `%s` (%s)\n", snap.CIStatus, snap.CISummary)
-	fmt.Fprintf(&b, "**Gemini Code Assist:** %d comment(s) inspected\n", len(snap.GeminiComments))
-	fmt.Fprintf(&b, "**Scorecard:** min `%.2f`, avg `%.2f`\n\n", review.MinScore, review.AvgScore)
-	fmt.Fprintf(&b, "%s\n\n", strings.TrimSpace(review.Summary))
-	if review.DissentSummary != "" && review.Decision == "recommend_approve" {
-		fmt.Fprintf(&b, "> **Dissenting Minority Note:** %s\n\n", review.DissentSummary)
+	if len(snap.GeminiComments) > 0 {
+		fmt.Fprintf(&b, "**External Automated Reviewers:** %d comment(s) reviewed\n", len(snap.GeminiComments))
 	}
-	if len(review.Reviews) > 0 {
-		b.WriteString("| Persona | Score | Verdict | Findings |\n")
-		b.WriteString("| :--- | :--- | :--- | :--- |\n")
-		for _, r := range review.Reviews {
-			cleanFindings := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(r.Findings), "\n", " "), "|", "/")
-			fmt.Fprintf(&b, "| **%s** | `%.2f` | `%s` | %s |\n", r.Persona, r.Score, r.Verdict, cleanFindings)
-		}
-		b.WriteString("\n")
+	fmt.Fprintf(&b, "**Scorecard:** min `%.2f`, avg `%.2f`\n\n", review.MinScore, review.AvgScore)
+	fmt.Fprintf(&b, "%s\n", strings.TrimSpace(review.Summary))
+	if review.DissentSummary != "" && review.Decision == "recommend_approve" {
+		fmt.Fprintf(&b, "\n> **Dissenting Minority Note:** %s\n", review.DissentSummary)
 	}
 	if review.Decision == "request_fix" && strings.TrimSpace(review.FixInstructions) != "" {
-		fmt.Fprintf(&b, "### Required Fix Checklist\n%s\n", strings.TrimSpace(review.FixInstructions))
+		fmt.Fprintf(&b, "\n**Handoff Checklist for Code Writer:**\n%s\n", strings.TrimSpace(review.FixInstructions))
 	}
 	return strings.TrimSpace(b.String())
 }
