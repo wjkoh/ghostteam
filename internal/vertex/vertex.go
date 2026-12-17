@@ -780,6 +780,106 @@ func (s *Synthesizer) SummarizeEmail(ctx context.Context, msg email.InboundEmail
 	return truncateRunes(strings.TrimSpace(out), maxChars), nil
 }
 
+// TelegramStyleRules defines the shared Strunk & White style guide enforced across every GhostTeam Telegram prompt.
+const TelegramStyleRules = "Apply Strunk & White prose standards across both English and Korean: active voice, crisp 12-20 word sentences, omit needless words, positive form, and plain builder language over consultant fluff. " +
+	"In Korean, use respectful honorifics with zero flattering adjectives or defensive preambles (never use 꼼꼼히, 무척, 귀중한, 이미 잘 알고 계시겠지만, or 관심 있으실 만한). " +
+	"STRICT PUNCTUATION HYGIENE: ZERO inline parentheses (...), ZERO single quotes or scare quotes, ZERO em dashes (—), and ZERO middots (·) — use natural commas or conjunctions instead. Never mix Korean and English mid-sentence with parenthetical glosses. " +
+	"Never expose internal ticket IDs or raw Markdown asterisks/backticks."
+
+// SanitizeTelegramStyle deterministically enforces Telegram punctuation hygiene (no em dashes, no middots,
+// no scare single quotes, and no inline parentheses) on prose segments while preserving HTML tags and URLs intact.
+func SanitizeTelegramStyle(text string) string {
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	i := 0
+	for i < len(text) {
+		if text[i] == '<' {
+			if end := strings.IndexByte(text[i:], '>'); end > 0 {
+				out.WriteString(text[i : i+end+1])
+				i += end + 1
+				continue
+			}
+		}
+		if strings.HasPrefix(text[i:], "https://") || strings.HasPrefix(text[i:], "http://") {
+			end := i
+			for end < len(text) && !strings.ContainsRune(" \t\r\n<>\"'", rune(text[end])) {
+				end++
+			}
+			out.WriteString(text[i:end])
+			i = end
+			continue
+		}
+		next := i + 1
+		for next < len(text) {
+			if text[next] == '<' || strings.HasPrefix(text[next:], "https://") || strings.HasPrefix(text[next:], "http://") {
+				break
+			}
+			next++
+		}
+		out.WriteString(cleanTelegramProseChunk(text[i:next]))
+		i = next
+	}
+	lines := strings.Split(out.String(), "\n")
+	for idx, line := range lines {
+		lines[idx] = strings.TrimRight(line, " \t")
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func cleanTelegramProseChunk(s string) string {
+	replacer := strings.NewReplacer(
+		" — ", ", ",
+		"—", ", ",
+		" – ", ", ",
+		" · ", ", ",
+		"·", ", ",
+		"ㆍ", ", ",
+		"‘", "",
+		"’", "'",
+		"“", "",
+		"”", "",
+	)
+	s = replacer.Replace(s)
+	s = strings.ReplaceAll(s, " (", ", ")
+	s = strings.ReplaceAll(s, "(", ", ")
+	s = strings.ReplaceAll(s, ")", "")
+
+	runes := []rune(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for i, r := range runes {
+		if r == '\'' {
+			prevLetter := i > 0 && ((runes[i-1] >= 'a' && runes[i-1] <= 'z') || (runes[i-1] >= 'A' && runes[i-1] <= 'Z'))
+			nextLetter := i+1 < len(runes) && ((runes[i+1] >= 'a' && runes[i+1] <= 'z') || (runes[i+1] >= 'A' && runes[i+1] <= 'Z'))
+			if prevLetter && nextLetter {
+				b.WriteRune(r)
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := b.String()
+	for strings.Contains(out, "  ") {
+		out = strings.ReplaceAll(out, "  ", " ")
+	}
+	for _, pair := range [][2]string{
+		{", ,", ","},
+		{",,", ","},
+		{" ,", ","},
+		{",.", "."},
+		{",:", ":"},
+		{": ,", ":"},
+		{"\n, ", "\n"},
+	} {
+		out = strings.ReplaceAll(out, pair[0], pair[1])
+	}
+	out = strings.TrimPrefix(out, ", ")
+	return out
+}
+
 // ReplyDM answers a teammate's Telegram DM directly in their language using clean Telegram HTML formatting,
 // grounded strictly in live GhostBook search results, open /board gap tickets, and scheduled meetings.
 func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyRequest, maxChars int) (string, error) {
@@ -792,6 +892,7 @@ func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyReque
 	sysPrompt := fmt.Sprintf(
 		"You are an internal AI agent team replying to a teammate in Telegram DM. "+
 			"Reply in the exact same language as the user message (Korean or English) with crisp, scannable formatting. "+
+			TelegramStyleRules+" "+
 			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
 			"Use a short bold header line, then clean newline bullet lines starting with '• ', and end with clickable links to the exact related Master Book chapter page(s) (<MasterBookURL>/chapters/<slug>) found in the search context or tickets rather than the bare homepage whenever specific chapters apply. "+
 			"Escape literal ampersands as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags. "+
@@ -823,7 +924,7 @@ func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyReque
 	if err != nil {
 		return "", err
 	}
-	return truncateRunes(strings.TrimSpace(out), maxChars), nil
+	return truncateRunes(SanitizeTelegramStyle(out), maxChars), nil
 }
 
 // DraftOutreach writes a natural, polite, context-aware Telegram DM draft plus 3 tailored one-tap
@@ -839,12 +940,13 @@ func (s *Synthesizer) DraftOutreach(ctx context.Context, req orchestrator.Outrea
 	if req.Purpose == "interest_share" {
 		sysPrompt = fmt.Sprintf(
 			"You are drafting a short, personalized proactive Telegram heads-up plus 3 fixed one-tap reply buttons from an internal AI project assistant to a teammate. "+
-				"Match the recipient's natural working language (natural Korean business etiquette with proper honorifics if their honorific/name is Korean; crisp executive English if English). "+
+				"Match the recipient's natural working language. "+
+				TelegramStyleRules+" "+
 				"Rules: "+
-				"1) Open warmly with their honorific and IMMEDIATELY include a customized, personalized rationale explaining specifically WHY this update matters to THEIR exact focus areas and work (connect concrete details from the update directly to their listed interests; never use generic filler like '관심 있으실 만한 업데이트' or 'thought you might find this interesting'). "+
+				"1) Open warmly with their honorific and IMMEDIATELY include a customized, personalized rationale explaining specifically WHY this update matters to THEIR exact focus areas and work. "+
 				"2) Summarize the concrete takeaway in 1 crisp sentence and include the share URL if provided. "+
-				"3) NEVER include internal ticket codes, markdown asterisks, bullet lists, quotes, or robotic boilerplate. "+
-				"4) Provide 3 short one-tap feedback buttons in `options` (each <= 20 chars, in the recipient's language, e.g. '확인했습니다', '의견 남기기', '이 주제 덜 받기' or 'Got it', 'Share feedback', 'Less on this topic'). "+
+				"3) NEVER include internal ticket codes, markdown asterisks, bullet lists, inline parentheses, single quotes, em dashes, middots, or robotic boilerplate. "+
+				"4) Provide 3 short one-tap feedback buttons in `options` (each <= 20 chars, in the recipient's language). "+
 				"5) Also return a concise 1-sentence `rationale` summarizing why this specific teammate was chosen for the admin review card. "+
 				"6) Honor any past admin feedback or extra guidance strictly. "+
 				"7) Keep `message` strictly under %d characters. "+
@@ -854,14 +956,15 @@ func (s *Synthesizer) DraftOutreach(ctx context.Context, req orchestrator.Outrea
 	} else {
 		sysPrompt = fmt.Sprintf(
 			"You are drafting a short, natural, polite Telegram DM plus 3 fixed one-tap multiple-choice reply buttons from an internal AI project assistant to a teammate. "+
-				"Match the exact language of the question (natural Korean business etiquette with proper honorifics when Korean; crisp executive English when English). "+
+				"Match the exact language of the question. "+
+				TelegramStyleRules+" "+
 				"Rules: "+
-				"1) Open warmly with the recipient's honorific (e.g. '안녕하세요, OO 과장님/소장님.'). "+
+				"1) Open warmly with their honorific. "+
 				"2) Give brief context showing we already reviewed existing project notes, then ask ONE crisp, concrete question. "+
-				"3) Mention they can simply tap one of the buttons below or leave a quick voice/text note. "+
-				"4) NEVER include internal ticket codes like [T1-001], markdown asterisks, bullet lists, quotes, or robotic boilerplate. "+
-				"5) Provide 3 concrete, mutually clear one-tap button labels in `options` (each <= 20 chars, in the same language, e.g. two specific substantive answers plus one '확인 후 회신' or '진행 전 / 예정' option). "+
-				"6) EPISTEMIC HUMILITY: NEVER assume a meeting, call, or external milestone has already occurred unless the provided Master Book context or captured meeting transcripts explicitly confirm it happened with a date. If unconfirmed, ask neutrally about current status and include '아직 진행 전 / 예정' (or 'Not happened yet') as an option. "+
+				"3) Mention they can tap one of the buttons below or leave a quick voice or text note. "+
+				"4) NEVER include internal ticket codes, markdown asterisks, bullet lists, inline parentheses, single quotes, em dashes, middots, or robotic boilerplate. "+
+				"5) Provide 3 concrete, mutually clear one-tap button labels in `options` (each <= 20 chars, in the same language). "+
+				"6) EPISTEMIC HUMILITY: NEVER assume a meeting, call, or external milestone has already occurred unless the provided Master Book context or captured meeting transcripts explicitly confirm it happened with a date. "+
 				"7) Honor any past admin feedback or extra guidance strictly. "+
 				"8) Keep `message` strictly under %d characters. "+
 				"Respond ONLY with JSON: {\"message\": \"string\", \"options\": [\"opt1\", \"opt2\", \"opt3\"]}.",
@@ -910,10 +1013,10 @@ func (s *Synthesizer) DraftOutreach(ctx context.Context, req orchestrator.Outrea
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 		// Graceful fallback if model returned plain text instead of JSON.
 		return orchestrator.OutreachDraftResult{
-			Message: truncateRunes(strings.TrimSpace(raw), maxChars),
+			Message: truncateRunes(SanitizeTelegramStyle(raw), maxChars),
 		}, nil
 	}
-	parsed.Message = truncateRunes(strings.TrimSpace(parsed.Message), maxChars)
+	parsed.Message = truncateRunes(SanitizeTelegramStyle(parsed.Message), maxChars)
 	cleanOpts := make([]string, 0, len(parsed.Options))
 	for _, opt := range parsed.Options {
 		if t := truncateRunes(strings.TrimSpace(opt), 32); t != "" {
@@ -939,9 +1042,10 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 	sysPrompt := fmt.Sprintf(
 		"You are an internal AI agent team sending a post-meeting recap to the pilot admin on Telegram. "+
 			"Write in the primary language spoken in the meeting (Korean or English; bilingual if mixed). "+
+			TelegramStyleRules+" "+
 			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
 			"Use a short bold header line with the meeting title, then clean newline bullet lines starting with '• ' covering: "+
-			"1) key decisions and takeaways, 2) action items with owners if mentioned, 3) any links or notes shared in meeting chat, and 4) confirmation that audio/transcript is archived. "+
+			"1) key decisions and takeaways, 2) action items with owners if mentioned, 3) any links or notes shared in meeting chat, and 4) confirmation that audio and transcript are archived. "+
 			"Escape literal ampersands as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags. "+
 			"Use ONLY facts from the provided transcript and chat log. Keep the entire recap strictly under %d characters.",
 		maxChars,
@@ -977,7 +1081,7 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 	if err != nil {
 		return "", err
 	}
-	return truncateRunes(strings.TrimSpace(out), maxChars), nil
+	return truncateRunes(SanitizeTelegramStyle(out), maxChars), nil
 }
 
 var _ orchestrator.GroupRecapRouter = (*Synthesizer)(nil)
@@ -1000,7 +1104,7 @@ func (s *Synthesizer) RouteGroupRecap(ctx context.Context, req orchestrator.Grou
 			"Rules: "+
 			"1) Pick the single best candidate `chat_id` matching the scope and audience of this update. If this is a solo test call, private 1:1, or cross-team platform/tooling adoption demo that does NOT belong in any listed business project group, return `chat_id: 0`. "+
 			"2) Write `rationale`: 1 crisp sentence explaining WHY this specific room fits (or why none fits). "+
-			"3) Write `message`: a clean, scannable Telegram HTML recap for the whole group (use ONLY <b>, <code>, <a href=\"URL\"> tags and '• ' bullet lines; match the meeting language — natural Korean or English; escape literal & as &amp;; never use Markdown asterisks or backticks; link directly to the specific related Master Book chapter page URL(s) provided, and omit any Master Book link if Share link URL is empty; keep strictly under %d characters). "+
+			"3) Write `message`: a clean, scannable Telegram HTML recap for the whole group obeying these style rules strictly: "+TelegramStyleRules+" Use ONLY <b>, <code>, <a href=\"URL\"> tags and '• ' bullet lines; match the meeting language; escape literal & as &amp;; never use Markdown asterisks, backticks, inline parentheses, single quotes, em dashes, or middots; link directly to the specific related Master Book chapter page URL(s) provided, and omit any Master Book link if Share link URL is empty; keep strictly under %d characters. "+
 			"4) Honor any extra admin guidance strictly. "+
 			"Respond ONLY with JSON: {\"chat_id\": -123456, \"rationale\": \"string\", \"message\": \"string\"}.",
 		maxChars,
@@ -1032,7 +1136,7 @@ func (s *Synthesizer) RouteGroupRecap(ctx context.Context, req orchestrator.Grou
 		return orchestrator.GroupRouteResult{}, fmt.Errorf("vertex route group parse: %w", err)
 	}
 	parsed.Rationale = strings.TrimSpace(parsed.Rationale)
-	parsed.Message = truncateRunes(strings.TrimSpace(parsed.Message), maxChars)
+	parsed.Message = truncateRunes(SanitizeTelegramStyle(parsed.Message), maxChars)
 	return parsed, nil
 }
 

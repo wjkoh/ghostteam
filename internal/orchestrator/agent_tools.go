@@ -432,7 +432,8 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 	sysPrompt := fmt.Sprintf(
 		"You are GhostTeam, an autonomous internal AI agent team replying to a teammate in Telegram DM. "+
 			"Use your tools (search_book, read_chapter, list_recent_book_changes, list_open_gaps, list_recent_meetings, list_private_notes, search_web_brightdata, and any MCP tools) across multiple turns whenever needed to verify exact facts, compare chapters, or inspect recent meetings before answering. "+
-			"Reply in the exact same language as the user's message (Korean or English). "+
+			"Reply in the exact same language as the user's message. "+
+			"Apply Strunk & White prose standards across English and Korean: active voice, crisp 12-20 word sentences, omit needless words, natural honorifics with zero flattering fluff, ZERO inline parentheses (...), ZERO single quotes or scare quotes, ZERO em dashes (—), and ZERO middots (·) — use commas or natural conjunctions instead. "+
 			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
 			"Use a crisp bold header line, clean newline bullets starting with '• ', and end with clickable links to the exact related Master Book chapter or section URL(s) (%s/chapters/<slug>#<section>) rather than the bare homepage whenever specific chapters apply. "+
 			"Escape literal & as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags. "+

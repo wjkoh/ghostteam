@@ -318,3 +318,20 @@ func TestUnconfiguredClientFailsClosed(t *testing.T) {
 		t.Fatalf("expected ErrNotConfigured, got %v", err)
 	}
 }
+
+func TestSanitizeTelegramStyle(t *testing.T) {
+	t.Parallel()
+	raw := "<b>Discovery Call (Acme)</b>\n• <b>요약:</b> 부동산·채권 — ‘핵심’ 딜 검토 (팀원 확인). Don't miss <a href=\"https://book.example.com/chapters/briefing-1#sec-1\">링크</a> https://book.example.com/chapters/a-b"
+	got := SanitizeTelegramStyle(raw)
+	for _, forbidden := range []string{"(", ")", "—", "·", "‘", "’"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("expected %q stripped from Telegram message, got: %q", forbidden, got)
+		}
+	}
+	if !strings.Contains(got, "Don't miss") {
+		t.Fatalf("expected English contraction preserved, got: %q", got)
+	}
+	if !strings.Contains(got, `<a href="https://book.example.com/chapters/briefing-1#sec-1">링크</a>`) || !strings.Contains(got, "https://book.example.com/chapters/a-b") {
+		t.Fatalf("expected HTML tags and URLs preserved verbatim, got: %q", got)
+	}
+}
