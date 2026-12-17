@@ -406,26 +406,35 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 			if idxErr == nil && idx >= 0 {
 				var ticketID, promptBody, chosen string
 				var expectedOwnerID int64
+				var allOpts []string
 				if apr, aErr := o.store.GetApproval(ctx, refID); aErr == nil {
 					ticketID = apr.TicketID
 					promptBody = apr.Body
 					if apr.TargetUserID > 0 {
 						expectedOwnerID = apr.TargetUserID
 					}
-					opts := parseProactiveDMOptions(apr.MetadataJSON)
-					if idx < len(opts) {
-						chosen = opts[idx]
+					allOpts = parseProactiveDMOptions(apr.MetadataJSON)
+					if idx < len(allOpts) {
+						chosen = allOpts[idx]
 					}
 				} else if strings.HasPrefix(refID, "t:") {
 					ticketID = strings.TrimPrefix(refID, "t:")
-					defaults := []string{"확인 완료", "추가 확인 필요"}
-					if idx < len(defaults) {
-						chosen = defaults[idx]
+					allOpts = []string{"확인 완료", "추가 확인 필요"}
+					if idx < len(allOpts) {
+						chosen = allOpts[idx]
 					}
 				}
 				if chosen != "" {
+					if cb.Message != nil && strings.Contains(cb.Message.Text, "✅ ") {
+						_ = o.tg.AnswerCallback(ctx, cb.ID, "이미 선택이 완료된 항목입니다.")
+						return nil
+					}
 					inGroup := cb.Message != nil && cb.Message.Chat.ID < 0
 					isPeerInput := inGroup && expectedOwnerID > 0 && user.TelegramID != expectedOwnerID && user.Tier != config.TierPilotAdmin
+					actorLabel := user.Honorific
+					if actorLabel == "" {
+						actorLabel = user.DisplayName
+					}
 					if isPeerInput {
 						ownerName := fmt.Sprintf("#%d", expectedOwnerID)
 						if ownerUser, ok := o.lookupUser(ctx, expectedOwnerID); ok {
@@ -433,6 +442,16 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 							if ownerName == "" {
 								ownerName = ownerUser.DisplayName
 							}
+						}
+						// Instant UX feedback first: toast + append peer note while keeping buttons live for named owner.
+						_ = o.tg.AnswerCallback(ctx, cb.ID, fmt.Sprintf("%s 님 의견으로 기록했습니다. 최종 확인은 %s 님께 유지합니다.", user.DisplayName, ownerName))
+						if editor, ok := o.tg.(telegram.MessageEditor); ok && cb.Message != nil && cb.Message.MessageID > 0 {
+							baseText := strings.TrimSpace(cb.Message.Text)
+							if baseText == "" {
+								baseText = promptBody
+							}
+							updated := baseText + fmt.Sprintf("\n\n💬 %s 의견: %s", actorLabel, chosen)
+							_ = editor.EditMessageText(ctx, cb.Message.Chat.ID, cb.Message.MessageID, updated, "", buildGroupOutreachMarkup(refID, allOpts))
 						}
 						_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 							TicketID:   ticketID,
@@ -451,8 +470,22 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 							Content:     fmt.Sprintf("%s tapped %q on %s question: %s", user.DisplayName, chosen, ownerName, truncateRunes(promptBody, 220)),
 						})
 						o.notifyAdminsInfo(ctx, fmt.Sprintf("[Group Peer Input] %s tapped %q on %s's question (%s)", user.DisplayName, chosen, ownerName, ticketID))
-						_ = o.tg.AnswerCallback(ctx, cb.ID, fmt.Sprintf("%s 님 의견으로 기록했습니다. 최종 확인은 %s 님께 유지합니다.", user.DisplayName, ownerName))
 						return nil
+					}
+					// Instant UX feedback BEFORE any multi-second LLM compilation:
+					// 1) Acknowledge Telegram callback immediately so the button spinner clears with a toast.
+					// 2) Edit the message in place to show the recorded checkmark and clear buttons against double-clicks.
+					_ = o.tg.AnswerCallback(ctx, cb.ID, "기록되었습니다: "+chosen)
+					if editor, ok := o.tg.(telegram.MessageEditor); ok && cb.Message != nil && cb.Message.MessageID > 0 {
+						baseText := strings.TrimSpace(cb.Message.Text)
+						if baseText == "" {
+							baseText = promptBody
+						}
+						updated := baseText + fmt.Sprintf("\n\n✅ %s 선택: %s", actorLabel, chosen)
+						emptyKeyboard := &telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{}}
+						if eErr := editor.EditMessageText(ctx, cb.Message.Chat.ID, cb.Message.MessageID, updated, "", emptyKeyboard); eErr != nil {
+							o.log.Warn("failed to edit telegram message after button click", "chat_id", cb.Message.Chat.ID, "message_id", cb.Message.MessageID, "err", eErr)
+						}
 					}
 					_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 						TicketID:   ticketID,
@@ -464,7 +497,6 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 					})
 					if check, cErr := o.gate.CheckContradiction(ctx, "", chosen); cErr == nil && check.Conflict {
 						_ = o.escalateConflict(ctx, user, ticketID, fmt.Sprintf("%s selected: %s", user.DisplayName, chosen), check.Reason)
-						_ = o.tg.AnswerCallback(ctx, cb.ID, "응답을 기록하고 관리자에게 확인을 요청했습니다.")
 						return nil
 					}
 					if ticketID != "" && !isPendingChoice(chosen) {
@@ -472,7 +504,6 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 					}
 					_, _ = o.CompileAndApply(ctx, "telegram_option_reply", refID, user.TelegramID, ticketID, fmt.Sprintf("%s answered %q to question: %s", user.DisplayName, chosen, promptBody))
 					o.notifyAdminsInfo(ctx, fmt.Sprintf("[Button Reply] %s selected %q (%s)", user.DisplayName, chosen, ticketID))
-					_ = o.tg.AnswerCallback(ctx, cb.ID, "기록되었습니다: "+chosen)
 					return nil
 				}
 			}

@@ -159,6 +159,9 @@ func TestClientGetUpdatesCallbackHTMLFallbackAndMimeInference(t *testing.T) {
 			gotCallbackText = "acked"
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		case "/bottest-token/editMessageText":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":9}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -196,6 +199,12 @@ func TestClientGetUpdatesCallbackHTMLFallbackAndMimeInference(t *testing.T) {
 
 	if err := cli.AnswerCallback(context.Background(), "cb_1", "Saved"); err != nil || gotCallbackText != "acked" {
 		t.Fatalf("AnswerCallback: err=%v got=%q", err, gotCallbackText)
+	}
+	if err := cli.EditMessageText(context.Background(), -1001000001, 9, "blocked silent edit", "", nil); !errors.Is(err, policy.ErrSilentGroupWriteBlocked) {
+		t.Fatalf("expected silent group EditMessageText blocked, got %v", err)
+	}
+	if err := cli.EditMessageText(context.Background(), 10001, 9, "Updated ✅", "", &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{}}); err != nil {
+		t.Fatalf("EditMessageText admin DM failed: %v", err)
 	}
 
 	cases := map[string]string{

@@ -125,6 +125,11 @@ type ChatActionSender interface {
 	SendChatAction(ctx context.Context, chatID int64, action string) error
 }
 
+// MessageEditor updates an existing bot message and its inline keyboard in place (for instant button click feedback).
+type MessageEditor interface {
+	EditMessageText(ctx context.Context, chatID, messageID int64, text, parseMode string, markup *InlineKeyboardMarkup) error
+}
+
 type Client struct {
 	baseURL string
 	token   string
@@ -243,6 +248,67 @@ func (c *Client) AnswerCallback(ctx context.Context, callbackID, text string) er
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	return nil
+}
+
+// EditMessageText updates a previously sent bot message and its inline keyboard in place
+// (passing an empty InlineKeyboardMarkup clears buttons once answered). Fail-closed via policy.Engine.
+func (c *Client) EditMessageText(ctx context.Context, chatID, messageID int64, text, parseMode string, markup *InlineKeyboardMarkup) error {
+	if c.token == "" || chatID == 0 || messageID <= 0 || strings.TrimSpace(text) == "" {
+		return nil
+	}
+	kind := policy.KindDirectReply
+	adminPreApprove := false
+	if chatID < 0 {
+		kind = policy.KindGroupRecap
+		adminPreApprove = true
+	}
+	dec, err := c.policy.CheckTelegramSend(ctx, policy.TelegramRequest{
+		ChatID:          chatID,
+		Kind:            kind,
+		Text:            text,
+		AdminPreApprove: adminPreApprove,
+	})
+	if err != nil {
+		return err
+	}
+	if !dec.Allow {
+		return nil
+	}
+	payload := map[string]any{
+		"chat_id":    chatID,
+		"message_id": messageID,
+		"text":       text,
+	}
+	if parseMode != "" {
+		payload["parse_mode"] = parseMode
+		payload["disable_web_page_preview"] = true
+	}
+	if markup != nil {
+		payload["reply_markup"] = markup
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("%s/bot%s/editMessageText", c.baseURL, c.token)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("telegram editMessageText status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
 	return nil
 }
 

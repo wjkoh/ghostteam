@@ -29,9 +29,15 @@ type fakeTG struct {
 	store   *store.Store
 	sent    []policy.TelegramRequest
 	markups []*telegram.InlineKeyboardMarkup
+	edits   []string
 	acks    []string
 	files   map[string][]byte
 	sendErr error
+}
+
+func (f *fakeTG) EditMessageText(_ context.Context, _, _ int64, text, _ string, _ *telegram.InlineKeyboardMarkup) error {
+	f.edits = append(f.edits, text)
+	return nil
 }
 
 func (f *fakeTG) DownloadFile(_ context.Context, fileID string) ([]byte, string, error) {
@@ -2271,11 +2277,14 @@ func TestGroupMentionButtonsHybridOwnerAndSendRollback(t *testing.T) {
 		CallbackQuery: &telegram.CallbackQuery{
 			ID:      "cb_peer",
 			From:    telegram.User{ID: 10003},
-			Message: &telegram.Message{Chat: telegram.Chat{ID: -99010, Type: "supergroup"}},
+			Message: &telegram.Message{MessageID: 55, Chat: telegram.Chat{ID: -99010, Type: "supergroup"}, Text: "@bob_exec Bob님, PB 직접 송금 규칙 확인 부탁드립니다."},
 			Data:    "opt:" + aprID + ":1",
 		},
 	}); err != nil {
 		t.Fatalf("peer callback: %v", err)
+	}
+	if len(tg.edits) != 1 || !strings.Contains(tg.edits[0], "💬") {
+		t.Fatalf("expected peer callback to append peer note via EditMessageText, got %+v", tg.edits)
 	}
 	ticketAfterPeer, err := st.GetTicket(ctx, "T1-001")
 	if err != nil || ticketAfterPeer.Status == "resolved" {
@@ -2295,16 +2304,19 @@ func TestGroupMentionButtonsHybridOwnerAndSendRollback(t *testing.T) {
 		t.Fatalf("expected group_button_peer_input private note for peer 10003, got %+v", peerNotes)
 	}
 
-	// 5. Named owner (10002) clicking in group resolves the ticket authoritatively.
+	// 5. Named owner (10002) clicking in group resolves the ticket authoritatively and marks message resolved.
 	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
 		CallbackQuery: &telegram.CallbackQuery{
 			ID:      "cb_owner",
 			From:    telegram.User{ID: 10002},
-			Message: &telegram.Message{Chat: telegram.Chat{ID: -99010, Type: "supergroup"}},
+			Message: &telegram.Message{MessageID: 55, Chat: telegram.Chat{ID: -99010, Type: "supergroup"}, Text: "@bob_exec Bob님, PB 직접 송금 규칙 확인 부탁드립니다."},
 			Data:    "opt:" + aprID + ":0",
 		},
 	}); err != nil {
 		t.Fatalf("owner callback: %v", err)
+	}
+	if len(tg.edits) != 2 || !strings.Contains(tg.edits[1], "✅") {
+		t.Fatalf("expected owner callback to edit message with ✅ confirmation, got %+v", tg.edits)
 	}
 	ticketAfterOwner, err := st.GetTicket(ctx, "T1-001")
 	if err != nil || ticketAfterOwner.Status != "resolved" {
