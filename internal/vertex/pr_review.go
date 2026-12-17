@@ -41,7 +41,7 @@ var blindPRReviewers = []blindReviewerSpec{
 		persona:  "product_operator",
 		thinking: "MEDIUM",
 		roleRule: "You are the independent Product and Operator reviewer auditing this PR BLIND (you cannot see any other reviewer). " +
-			"Your sole focus is whether the actual git diff genuinely solves the stated user or operator problem AND whether the 5-section PR description (Why, Before vs. After, Expected Outcome / Net Positive vs. Net Negative, Complexity Audit, Verification) honestly matches the real diff without exaggeration or missing trade-offs. " +
+			"Your sole focus is whether the actual git diff genuinely solves the stated user or operator problem AND whether the 5-section PR description (Why, Before and After, Impact and Trade-Offs, Complexity Audit, Verification) honestly matches the real diff without exaggeration or missing trade-offs. " +
 			"Use verdict=\"request_changes\" if the PR description misstates behavior, hides meaningful edge cases, or omits required sections; use verdict=\"reject\" if the PR solves the wrong problem.",
 	},
 }

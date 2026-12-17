@@ -519,14 +519,14 @@ func (o *Orchestrator) prAuthorshipAndBodyRules() string {
 	commitAuthor := strings.TrimSpace(o.wl.PRCommitAuthor)
 	coAuthor := strings.TrimSpace(o.wl.PRCoAuthor)
 	var b strings.Builder
-	b.WriteString("MANDATORY PR BODY STRUCTURE (tight, scannable Strunk & White prose for a busy human reviewer):\n")
+	b.WriteString("MANDATORY PR BODY STRUCTURE (tight, scannable Strunk & White prose for a busy human reviewer; zero middots, em dashes, or filler):\n")
 	b.WriteString("Start with a 5-row At-a-Glance table BEFORE Section 1:\n")
-	b.WriteString("| Field | Summary |\n| :--- | :--- |\n| **Problem** | 1-sentence defect or trigger |\n| **Change** | 1-sentence before -> after |\n| **Scope** | Exact files + `git diff --stat` LOC delta |\n| **Net Trade-Off** | Concise net-positive vs. net-negative verdict |\n| **Verification** | `go vet`, `CGO_ENABLED=1 go test -race`, and static build status |\n\n")
+	b.WriteString("| Field | Summary |\n| :--- | :--- |\n| **Problem** | 1-sentence defect or trigger |\n| **Change** | 1-sentence before to after |\n| **Scope** | Exact files and `git diff --stat` LOC delta |\n| **Trade-Off** | Net-positive vs. net-negative verdict |\n| **Verification** | `go vet`, `CGO_ENABLED=1 go test -race`, and static build status |\n\n")
 	b.WriteString("## 1. Why\n2-3 sentences stating the concrete defect, telemetry signal, or Master Book trigger.\n")
-	b.WriteString("## 2. How: Before vs. After\nConcise before vs. after bullets contrasting exact previous behavior against the new behavior.\n")
-	b.WriteString("## 3. Expected Outcome and Net Positive vs. Net Negative\nTangible user/operator benefit and an honest net-positive vs. net-negative check.\n")
-	b.WriteString("## 4. Complexity Audit\nExact files touched, exact LOC delta from `git diff --stat`, any new state/flags/dependencies, and why payoff justifies complexity.\n")
-	b.WriteString("## 5. Scorecard and Verification\nBrief persona scorecard and exact `go vet ./...` / `CGO_ENABLED=1 go test -race -count=1 ./...` output.\n")
+	b.WriteString("## 2. Before and After\nCrisp bullets contrasting previous behavior against new behavior.\n")
+	b.WriteString("## 3. Impact and Trade-Offs\nTangible user or operator benefit plus an honest net-positive vs. net-negative check.\n")
+	b.WriteString("## 4. Complexity Audit\nExact files touched, `git diff --stat` LOC delta, any new state or dependencies, and why payoff justifies complexity.\n")
+	b.WriteString("## 5. Verification\nExact `go vet ./...`, `CGO_ENABLED=1 go test -race -count=1 ./...`, and static build pass output.\n")
 	if name, email := parseNameEmail(commitAuthor); name != "" && email != "" {
 		fmt.Fprintf(&b, "\nGIT COMMIT AUTHOR (REQUIRED before committing): Run `git config user.name %q && git config user.email %q` so the primary git author is distinct from the co-author trailer and GitHub displays both authors.", name, email)
 	}

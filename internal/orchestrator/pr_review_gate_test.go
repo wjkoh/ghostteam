@@ -196,11 +196,16 @@ func TestPRReviewGateWaitForCIGeminiAndRecommendApprove(t *testing.T) {
 	if len(gh.comments) != 5 {
 		t.Fatalf("expected /gemini review + 3 individual persona comments + 1 Master Coordinator comment (5 total), got %d: %+v", len(gh.comments), gh.comments)
 	}
-	if !strings.Contains(gh.comments[1], "### Architect & Security Reviewer · Round 1 — ✅ APPROVE") ||
-		!strings.Contains(gh.comments[2], "### Simplicity & ROI Reviewer · Round 1 — ✅ APPROVE") ||
-		!strings.Contains(gh.comments[3], "### Product & Operator Reviewer · Round 1 — ✅ APPROVE") ||
-		!strings.Contains(gh.comments[4], "### Master Coordinator · Round 1 Decision: ✅ GO — Ready for Human Merge") {
+	if !strings.Contains(gh.comments[1], "### ✅ Architect and Security, Round 1: APPROVE 0.92") ||
+		!strings.Contains(gh.comments[2], "### ✅ Simplicity and ROI, Round 1: APPROVE 0.90") ||
+		!strings.Contains(gh.comments[3], "### ✅ Product and Operator, Round 1: APPROVE 0.91") ||
+		!strings.Contains(gh.comments[4], "### ✅ Master Coordinator, Round 1: GO for Merge") {
 		t.Fatalf("unexpected individual reviewer / coordinator comments: %+v", gh.comments)
+	}
+	for i := 1; i < len(gh.comments); i++ {
+		if strings.Contains(gh.comments[i], "·") || strings.Contains(gh.comments[i], "—") {
+			t.Fatalf("PR comment %d must not contain middots or em dashes: %s", i, gh.comments[i])
+		}
 	}
 	pending, _ := st.ListApprovals(ctx, "pending", 10)
 	if len(pending) != 1 || pending[0].Kind != "draft_pr_review" || !strings.Contains(pending[0].Body, "3-of-3 Unanimous Approve") {
@@ -297,7 +302,7 @@ func TestPRReviewGateAutoFixRoundThenSelfReject(t *testing.T) {
 	}
 	if len(cr.dispatched) != 1 ||
 		!strings.Contains(cr.dispatched[0].PayloadJSON, "CODE WRITER AUTO-FIX ROUND 1 (of 2)") ||
-		!strings.Contains(cr.dispatched[0].PayloadJSON, "### Code Writer · Fix Round 1 Applied") ||
+		!strings.Contains(cr.dispatched[0].PayloadJSON, "### 🛠️ Code Writer, Fix Round 1") ||
 		!strings.Contains(cr.dispatched[0].PayloadJSON, "alice@example.com") ||
 		!strings.Contains(cr.dispatched[0].PayloadJSON, "Co-authored-by: Acme GhostTeam") {
 		t.Fatalf("expected Fix Round 1 dispatch with Code Writer reply rule, distinct git author, and co-author trailer, got %+v", cr.dispatched)
@@ -366,7 +371,7 @@ func TestNormalizePRDiffReviewQuorumAndVetoMatrix(t *testing.T) {
 			{Persona: "product_operator", Score: 0.89, Verdict: "approve", Findings: "Clear"},
 		},
 	}, "success", 0)
-	if rMildSplit.Decision != "recommend_approve" || rMildSplit.ApproveCount != 2 || rMildSplit.QuorumLabel != "2-of-3 Approved (With Dissent)" || !strings.Contains(rMildSplit.DissentSummary, "simplicity_roi") {
+	if rMildSplit.Decision != "recommend_approve" || rMildSplit.ApproveCount != 2 || rMildSplit.QuorumLabel != "2-of-3 Approved with Dissent" || !strings.Contains(rMildSplit.DissentSummary, "simplicity_roi") {
 		t.Fatalf("unexpected 2-of-3 mild dissent result: %+v", rMildSplit)
 	}
 
@@ -416,5 +421,81 @@ func TestNormalizePRDiffReviewQuorumAndVetoMatrix(t *testing.T) {
 	}, "success", 0)
 	if rHardVeto.Decision != "reject" || !rHardVeto.HardVetoed {
 		t.Fatalf("expected hard veto to reject immediately on round 0, got %+v", rHardVeto)
+	}
+}
+
+func TestPRReviewGatePostPushCIRegisterGraceWait(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.PRGeminiCodeAssist = false
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "pr_gate_ci_grace.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	gh := &fakePRGitHub{
+		snap: builder.PRSnapshot{
+			Owner:     "acme",
+			Repo:      "ghostteam",
+			Number:    15,
+			URL:       "https://github.com/acme/ghostteam/pull/15",
+			Title:     "Tighten PR headings",
+			State:     "open",
+			Author:    "alice",
+			HeadRef:   "agent/pr-15",
+			HeadSHA:   "sha_fresh_push",
+			Diff:      "+// clean diff",
+			CIStatus:  "none",
+			CISummary: "none",
+		},
+	}
+	panel := &fakePRReviewPanel{
+		results: []PRDiffReviewResult{{
+			Reviews: []PRPersonaVerdict{
+				{Persona: "architect_security", Score: 0.91, Verdict: "approve", Findings: "Safe."},
+				{Persona: "simplicity_roi", Score: 0.90, Verdict: "approve", Findings: "Minimal."},
+				{Persona: "product_operator", Score: 0.92, Verdict: "approve", Findings: "Clear."},
+			},
+			Decision: "recommend_approve",
+		}},
+	}
+	orch := New(Dependencies{
+		Whitelist:  wl,
+		Store:      st,
+		Policy:     pol,
+		Telegram:   tg,
+		PRGitHub:   gh,
+		PRReviewer: panel,
+	})
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+
+	if !orch.EnqueuePRForReview(ctx, "acme/ghostteam", "Tighten PR headings", "agent/pr-15", gh.snap.URL, "task_15", "Opened", t0) {
+		t.Fatalf("EnqueuePRForReview failed")
+	}
+
+	// First observation of fresh HeadSHA with CIStatus=="none": waits within 90s grace window at $0 LLM spend.
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(10*time.Second)); n != 0 || panel.calls != 0 {
+		t.Fatalf("expected wait during 90s post-push CI registration grace window, got n=%d calls=%d", n, panel.calls)
+	}
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(75*time.Second)); n != 0 || panel.calls != 0 {
+		t.Fatalf("expected continued wait at +65s since first observation, got n=%d calls=%d", n, panel.calls)
+	}
+
+	// Once GitHub Actions registers and completes green, review runs immediately.
+	gh.snap.CIStatus = "success"
+	gh.snap.CISummary = "CI: success"
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(85*time.Second)); n != 1 || panel.calls != 1 {
+		t.Fatalf("expected review to proceed once CI succeeded, got n=%d calls=%d", n, panel.calls)
 	}
 }

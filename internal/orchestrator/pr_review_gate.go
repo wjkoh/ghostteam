@@ -325,7 +325,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 //   - Failed CI, architect_security non-approval, or <=1-of-3 approvals -> auto-fix round 1, then reject.
 //   - 2-of-3 approvals (with architect_security approving & CI not failing):
 //   - Severe non-security dissent (score < 0.65) on round 0 -> auto-fix round 1.
-//   - Mild non-security dissent (score >= 0.65) or round 1 -> recommend_approve labeled "2-of-3 Approved (With Dissent)".
+//   - Mild non-security dissent (score >= 0.65) or round 1 -> recommend_approve labeled "2-of-3 Approved with Dissent".
 //   - 3-of-3 unanimous approvals with CI not failing -> recommend_approve labeled "3-of-3 Unanimous Approve".
 func NormalizePRDiffReview(res PRDiffReviewResult, ciStatus string, priorFixRounds int) PRDiffReviewResult {
 	total := len(res.Reviews)
@@ -336,7 +336,7 @@ func NormalizePRDiffReview(res PRDiffReviewResult, ciStatus string, priorFixRoun
 		res.AvgScore = 0
 		res.ApproveCount = 0
 		res.HardVetoed = true
-		res.QuorumLabel = "0-of-0 Approved (Missing Reviews)"
+		res.QuorumLabel = "0-of-0 Approved: Missing Reviews"
 		if strings.TrimSpace(res.Summary) == "" {
 			res.Summary = "Missing blind 3-persona diff review verdicts."
 		}
@@ -411,7 +411,7 @@ func NormalizePRDiffReview(res PRDiffReviewResult, ciStatus string, priorFixRoun
 	ciFailed := strings.EqualFold(strings.TrimSpace(ciStatus), "failure")
 	if hardVeto {
 		res.Decision = "reject"
-		res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (Hard Veto)", approveCount, total)
+		res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Hard Veto", approveCount, total)
 		if strings.TrimSpace(res.Summary) == "" {
 			res.Summary = fmt.Sprintf("Hard veto triggered during blind review: %s", truncateRunes(res.DissentSummary, 220))
 		}
@@ -422,15 +422,15 @@ func NormalizePRDiffReview(res PRDiffReviewResult, ciStatus string, priorFixRoun
 	if ciFailed || securityBlocked || approveCount < majorityMin {
 		if priorFixRounds >= prReviewMaxFixRounds {
 			res.Decision = "reject"
-			res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (Rejected After Fix Round)", approveCount, total)
+			res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Rejected After Fix Rounds", approveCount, total)
 		} else {
 			res.Decision = "request_fix"
 			if ciFailed {
-				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (CI Failed — Auto-Fix)", approveCount, total)
+				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: CI Failed, Auto-Fix", approveCount, total)
 			} else if securityBlocked {
-				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (Security Blocked — Auto-Fix)", approveCount, total)
+				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Security Blocked, Auto-Fix", approveCount, total)
 			} else {
-				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (Below Quorum — Auto-Fix)", approveCount, total)
+				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Below Quorum, Auto-Fix", approveCount, total)
 			}
 		}
 		if strings.TrimSpace(res.Summary) == "" {
@@ -447,14 +447,14 @@ func NormalizePRDiffReview(res PRDiffReviewResult, ciStatus string, priorFixRoun
 	if approveCount < total {
 		if minDissentScore < prReviewMildDissentMin && priorFixRounds < prReviewMaxFixRounds {
 			res.Decision = "request_fix"
-			res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (Severe Dissent — Auto-Fix)", approveCount, total)
+			res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Severe Dissent, Auto-Fix", approveCount, total)
 			if strings.TrimSpace(res.Summary) == "" {
 				res.Summary = fmt.Sprintf("2-of-3 approved, but dissenting reviewer raised a severe concern (%.2f): %s", minDissentScore, truncateRunes(res.DissentSummary, 200))
 			}
 			return res
 		}
 		res.Decision = "recommend_approve"
-		res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved (With Dissent)", approveCount, total)
+		res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved with Dissent", approveCount, total)
 		if strings.TrimSpace(res.Summary) == "" {
 			res.Summary = fmt.Sprintf("Security and majority approved (%d-of-%d) with one non-blocking dissent: %s", approveCount, total, truncateRunes(res.DissentSummary, 200))
 		}
@@ -566,7 +566,7 @@ func (o *Orchestrator) dispatchPRFixRound(ctx context.Context, item trackedPRRev
 			"2) Address every security, correctness, CI, or valid reviewer finding cleanly with deterministic offline unit tests and zero real PII.\n"+
 			"3) Run full repository verification (go vet, go test, static build) and confirm 100%% green.\n"+
 			"4) Push one clean fix-up commit to branch %s.\n"+
-			"5) Post your own concise Code Writer reply comment on PR #%d via POST https://api.github.com/repos/%s/issues/%d/comments using Authorization: Bearer ${GITHUB_TOKEN} titled `### Code Writer · Fix Round %d Applied` explaining point-by-point how you addressed each reviewer's feedback and citing the new commit SHA.\n"+
+			"5) Post a tight Code Writer reply comment on PR #%d via POST https://api.github.com/repos/%s/issues/%d/comments using Authorization: Bearer ${GITHUB_TOKEN} with exact heading `### 🛠️ Code Writer, Fix Round %d`, followed by `Commit \\`<short_sha>\\``, `**Fixes Applied:**` with 1 crisp bullet per addressed finding, and `**Verification:**` with exact command pass results.\n"+
 			"6) If the PR description LOC counts or 5 mandatory sections are now out of date, update the PR body via PATCH https://api.github.com/repos/%s/pulls/%d using Bearer ${GITHUB_TOKEN}.\n"+
 			"7) Include %s verbatim in your final answer.\n\n%s",
 		nextFixRound, prReviewMaxFixRounds, item.PRNumber, snap.URL, item.Repo, item.Branch, snap.CIStatus, snap.CISummary,
@@ -642,25 +642,30 @@ func formatGeminiComments(comments []builder.PRComment) string {
 func personaDisplayTitle(persona string) string {
 	switch strings.ToLower(strings.TrimSpace(persona)) {
 	case "architect_security":
-		return "Architect & Security Reviewer"
+		return "Architect and Security"
 	case "simplicity_roi":
-		return "Simplicity & ROI Reviewer"
+		return "Simplicity and ROI"
 	case "product_operator":
-		return "Product & Operator Reviewer"
+		return "Product and Operator"
 	default:
 		return strings.TrimSpace(persona)
 	}
 }
 
-func verdictBadge(verdict string) string {
+func verdictParts(verdict string) (emoji, label string) {
 	switch strings.ToLower(strings.TrimSpace(verdict)) {
 	case "approve":
-		return "✅ APPROVE"
+		return "✅", "APPROVE"
 	case "reject":
-		return "🛑 REJECT"
+		return "🛑", "REJECT"
 	default:
-		return "🔧 REQUEST CHANGES"
+		return "🔧", "REQUEST CHANGES"
 	}
+}
+
+func verdictBadge(verdict string) string {
+	emoji, label := verdictParts(verdict)
+	return emoji + " " + label
 }
 
 func formatPersonaReviewComment(r PRPersonaVerdict, round int, headSHA string) string {
@@ -668,27 +673,28 @@ func formatPersonaReviewComment(r PRPersonaVerdict, round int, headSHA string) s
 	if len(shortSHA) > 7 {
 		shortSHA = shortSHA[:7]
 	}
+	emoji, label := verdictParts(r.Verdict)
 	var b strings.Builder
-	fmt.Fprintf(&b, "### %s · Round %d — %s (`%.2f`)\n\n", personaDisplayTitle(r.Persona), round, verdictBadge(r.Verdict), r.Score)
+	fmt.Fprintf(&b, "### %s %s, Round %d: %s %.2f\n\n", emoji, personaDisplayTitle(r.Persona), round, label, r.Score)
 	if shortSHA != "" {
-		fmt.Fprintf(&b, "_Commit `%s`_\n\n", shortSHA)
+		fmt.Fprintf(&b, "Commit `%s`\n\n", shortSHA)
 	}
 	fmt.Fprintf(&b, "%s\n", strings.TrimSpace(r.Findings))
 	if fix := strings.TrimSpace(r.FixSuggestions); fix != "" {
-		fmt.Fprintf(&b, "\n**Action Required:** %s\n", fix)
+		fmt.Fprintf(&b, "\n**Required Fix:** %s\n", fix)
 	}
 	return strings.TrimSpace(b.String())
 }
 
 func formatMasterCoordinatorComment(review PRDiffReviewResult, snap builder.PRSnapshot, round, priorFixRounds int) string {
-	var decisionHeadline string
+	var heading string
 	switch review.Decision {
 	case "recommend_approve":
-		decisionHeadline = "✅ GO — Ready for Human Merge"
+		heading = fmt.Sprintf("### ✅ Master Coordinator, Round %d: GO for Merge", round)
 	case "request_fix":
-		decisionHeadline = fmt.Sprintf("🔧 ITERATE — Dispatching Code Writer (Fix Round %d of %d)", priorFixRounds+1, prReviewMaxFixRounds)
+		heading = fmt.Sprintf("### 🔧 Master Coordinator, Round %d: Fix Round %d of %d", round, priorFixRounds+1, prReviewMaxFixRounds)
 	default:
-		decisionHeadline = "🛑 CLOSE — Agent-Rejected"
+		heading = fmt.Sprintf("### 🛑 Master Coordinator, Round %d: Closed", round)
 	}
 	shortSHA := strings.TrimSpace(snap.HeadSHA)
 	if len(shortSHA) > 7 {
@@ -705,26 +711,35 @@ func formatMasterCoordinatorComment(review PRDiffReviewResult, snap builder.PRSn
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "### Master Coordinator · Round %d Decision: %s\n\n", round, decisionHeadline)
-	fmt.Fprintf(&b, "| Check | Status |\n| :--- | :--- |\n")
+	fmt.Fprintf(&b, "%s\n\n", heading)
+	fmt.Fprintf(&b, "| Check | Result |\n| :--- | :--- |\n")
 	if strings.TrimSpace(review.QuorumLabel) != "" {
-		fmt.Fprintf(&b, "| **Blind Quorum** | `%s` (min `%.2f`, avg `%.2f`) |\n", review.QuorumLabel, review.MinScore, review.AvgScore)
+		fmt.Fprintf(&b, "| **Quorum** | %s, min %.2f, avg %.2f |\n", review.QuorumLabel, review.MinScore, review.AvgScore)
 	}
-	fmt.Fprintf(&b, "| **CI** | %s (`%s`) |\n", ciBadge, snap.CISummary)
+	ciSummary := strings.TrimSpace(snap.CISummary)
+	if ciSummary != "" && !strings.EqualFold(ciSummary, snap.CIStatus) {
+		fmt.Fprintf(&b, "| **CI** | %s, %s |\n", ciBadge, ciSummary)
+	} else {
+		fmt.Fprintf(&b, "| **CI** | %s |\n", ciBadge)
+	}
 	if shortSHA != "" {
-		fmt.Fprintf(&b, "| **Reviewed Commit** | `%s` (Round %d) |\n", shortSHA, round)
+		fmt.Fprintf(&b, "| **Commit** | `%s` |\n", shortSHA)
 	}
 	for _, r := range review.Reviews {
-		fmt.Fprintf(&b, "| **%s** | %s (`%.2f`) |\n", personaDisplayTitle(r.Persona), verdictBadge(r.Verdict), r.Score)
+		fmt.Fprintf(&b, "| **%s** | %s, %.2f |\n", personaDisplayTitle(r.Persona), verdictBadge(r.Verdict), r.Score)
 	}
 	if len(snap.GeminiComments) > 0 {
-		fmt.Fprintf(&b, "| **External Reviewers** | %d comment(s) reviewed |\n", len(snap.GeminiComments))
+		noun := "comments"
+		if len(snap.GeminiComments) == 1 {
+			noun = "comment"
+		}
+		fmt.Fprintf(&b, "| **External Reviews** | %d %s audited |\n", len(snap.GeminiComments), noun)
 	}
 	if review.DissentSummary != "" && review.Decision == "recommend_approve" {
-		fmt.Fprintf(&b, "\n> **Minority Note:** %s\n", review.DissentSummary)
+		fmt.Fprintf(&b, "\n> **Dissent Note:** %s\n", review.DissentSummary)
 	}
 	if review.Decision == "request_fix" && strings.TrimSpace(review.FixInstructions) != "" {
-		fmt.Fprintf(&b, "\n**Code Writer Fix Checklist:**\n%s\n", strings.TrimSpace(review.FixInstructions))
+		fmt.Fprintf(&b, "\n**Fix Checklist:**\n%s\n", strings.TrimSpace(review.FixInstructions))
 	}
 	return strings.TrimSpace(b.String())
 }

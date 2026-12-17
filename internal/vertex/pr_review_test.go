@@ -104,7 +104,7 @@ func TestBlindParallelPRReviewersIndependentCallsAndSplitVote(t *testing.T) {
 	if res.Decision != "recommend_approve" || res.ApproveCount != 2 || res.TotalReviewers != 3 {
 		t.Fatalf("expected 2-of-3 recommend_approve with mild non-security dissent, got %+v", res)
 	}
-	if res.QuorumLabel != "2-of-3 Approved (With Dissent)" || !strings.Contains(res.DissentSummary, "simplicity_roi") {
+	if res.QuorumLabel != "2-of-3 Approved with Dissent" || !strings.Contains(res.DissentSummary, "simplicity_roi") {
 		t.Fatalf("expected explicit dissent metadata, got quorum=%q dissent=%q", res.QuorumLabel, res.DissentSummary)
 	}
 }

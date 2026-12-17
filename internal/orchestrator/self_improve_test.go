@@ -273,7 +273,7 @@ func TestAutonomousSelfImprovementIdleGateApprovalGateAndAutonomousModes(t *test
 		if !strings.Contains(job.PayloadJSON, `"objective":`) || strings.Contains(job.PayloadJSON, `"task":`) {
 			t.Fatalf("dispatched job %d missing required payload.objective contract: %s", i, job.PayloadJSON)
 		}
-		if !strings.Contains(job.PayloadJSON, "Complexity Audit") || !strings.Contains(job.PayloadJSON, "Net Positive vs. Net Negative") || !strings.Contains(job.PayloadJSON, "Co-authored-by: Acme GhostTeam") {
+		if !strings.Contains(job.PayloadJSON, "Impact and Trade-Offs") || !strings.Contains(job.PayloadJSON, "Complexity Audit") || !strings.Contains(job.PayloadJSON, "Co-authored-by: Acme GhostTeam") {
 			t.Fatalf("dispatched job %d missing 5-section PR template or Co-authored-by trailer: %s", i, job.PayloadJSON)
 		}
 	}
