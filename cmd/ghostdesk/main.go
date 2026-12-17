@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/wjkoh/ghostdesk/internal/builder"
+	"github.com/wjkoh/ghostdesk/internal/cloudrun"
 	"github.com/wjkoh/ghostdesk/internal/config"
 	"github.com/wjkoh/ghostdesk/internal/email"
 	"github.com/wjkoh/ghostdesk/internal/ghostbook"
@@ -238,6 +239,13 @@ func runServe(args []string) error {
 		recallPort = recallClient
 	}
 
+	var crRunner cloudrun.JobRunner
+	crCfg := cloudrun.ConfigFromEnv()
+	if crCfg.Enabled() {
+		crRunner = cloudrun.NewClient(crCfg)
+		logger.Info("cloud run worker job dispatch enabled", "job", crCfg.JobName, "region", crCfg.Region)
+	}
+
 	mediaDir := strings.TrimSpace(os.Getenv("MEDIA_DIR"))
 	if mediaDir == "" {
 		mediaDir = filepath.Join(filepath.Dir(*dbPath), "media")
@@ -253,6 +261,7 @@ func runServe(args []string) error {
 		Ghostbook:       bookClient,
 		Scout:           scoutWorker,
 		Builder:         builderWorker,
+		CloudRun:        crRunner,
 		Recall:          recallPort,
 		MediaDir:        mediaDir,
 		PublicBaseURL:   strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")),

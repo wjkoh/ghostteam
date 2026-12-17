@@ -1,0 +1,87 @@
+package cloudrun
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+type staticToken string
+
+func (s staticToken) Token(context.Context) (string, error) { return string(s), nil }
+
+func TestCloudRunDispatchJobAndFailClosed(t *testing.T) {
+	t.Parallel()
+
+	unconfigured := NewClient(Config{})
+	if _, err := unconfigured.DispatchJob(context.Background(), JobRequest{Kind: "ping"}); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("expected ErrNotConfigured, got %v", err)
+	}
+
+	var gotPath string
+	var gotEnv map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok_run" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		gotPath = r.URL.Path
+		var body struct {
+			Overrides struct {
+				ContainerOverrides []struct {
+					Env []struct {
+						Name  string `json:"name"`
+						Value string `json:"value"`
+					} `json:"env"`
+				} `json:"containerOverrides"`
+			} `json:"overrides"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		gotEnv = make(map[string]string)
+		for _, kv := range body.Overrides.ContainerOverrides[0].Env {
+			gotEnv[kv.Name] = kv.Value
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"name":"projects/acme/locations/us-west1/operations/op1","metadata":{"name":"projects/acme/locations/us-west1/jobs/ghostdesk-worker/executions/exec-1"}}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{
+		Project:      "acme",
+		Region:       "us-west1",
+		JobName:      "ghostdesk-worker",
+		ResultBucket: "acme-backups",
+		BaseURL:      srv.URL,
+	})
+	cli.SetHTTPClient(srv.Client())
+	cli.SetTokenSource(staticToken("tok_run"))
+
+	if _, err := cli.DispatchJob(context.Background(), JobRequest{Kind: "shell_exec"}); !errors.Is(err, ErrInvalidTask) {
+		t.Fatalf("expected ErrInvalidTask for unsupported kind, got %v", err)
+	}
+
+	exec, err := cli.DispatchJob(context.Background(), JobRequest{
+		TaskID:      "task_ping_1",
+		Kind:        "ping",
+		PayloadJSON: `{}`,
+	})
+	if err != nil {
+		t.Fatalf("DispatchJob: %v", err)
+	}
+	if gotPath != "/v2/projects/acme/locations/us-west1/jobs/ghostdesk-worker:run" {
+		t.Fatalf("unexpected endpoint path: %q", gotPath)
+	}
+	if gotEnv["TASK_ID"] != "task_ping_1" || gotEnv["TASK_KIND"] != "ping" || !strings.Contains(gotEnv["RESULT_GCS_URI"], "gs://acme-backups/worker-results/task_ping_1.json") {
+		t.Fatalf("unexpected container env overrides: %+v", gotEnv)
+	}
+	if !strings.HasSuffix(exec.Name, "/executions/exec-1") {
+		t.Fatalf("unexpected execution name: %+v", exec)
+	}
+}

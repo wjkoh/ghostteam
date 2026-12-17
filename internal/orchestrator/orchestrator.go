@@ -23,6 +23,7 @@ import (
 
 	"github.com/wjkoh/ghostdesk/internal/builder"
 	"github.com/wjkoh/ghostdesk/internal/calendar"
+	"github.com/wjkoh/ghostdesk/internal/cloudrun"
 	"github.com/wjkoh/ghostdesk/internal/config"
 	"github.com/wjkoh/ghostdesk/internal/email"
 	"github.com/wjkoh/ghostdesk/internal/ghostbook"
@@ -215,6 +216,7 @@ type Orchestrator struct {
 	book          ghostbook.BookClient
 	scout         *scout.Scout
 	builder       builder.StagingWorker
+	cloudrun      cloudrun.JobRunner
 	recall        recall.MeetingClient
 	mediaDir      string
 	publicBaseURL string
@@ -235,6 +237,7 @@ type Dependencies struct {
 	Ghostbook       ghostbook.BookClient
 	Scout           *scout.Scout
 	Builder         builder.StagingWorker
+	CloudRun        cloudrun.JobRunner
 	Recall          recall.MeetingClient
 	MediaDir        string
 	PublicBaseURL   string
@@ -282,6 +285,7 @@ func New(deps Dependencies) *Orchestrator {
 		book:          deps.Ghostbook,
 		scout:         deps.Scout,
 		builder:       deps.Builder,
+		cloudrun:      deps.CloudRun,
 		recall:        deps.Recall,
 		mediaDir:      strings.TrimSpace(deps.MediaDir),
 		publicBaseURL: strings.TrimRight(strings.TrimSpace(deps.PublicBaseURL), "/"),
@@ -428,6 +432,9 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 		}
 		if strings.HasPrefix(text, "/goal") {
 			return o.handleGoalCommand(ctx, user, text)
+		}
+		if strings.HasPrefix(text, "/run") {
+			return o.handleRunWorkerCommand(ctx, user, text)
 		}
 	}
 
@@ -1942,6 +1949,57 @@ func (o *Orchestrator) ScheduleUpcomingRecurringBots(ctx context.Context, now ti
 type meetingJoinMeta struct {
 	MeetingURL  string `json:"meeting_url"`
 	RequestedBy int64  `json:"requested_by"`
+}
+
+func (o *Orchestrator) handleRunWorkerCommand(ctx context.Context, admin config.User, text string) error {
+	if o.cloudrun == nil {
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   "Cloud Run Job worker is not configured (set CLOUDRUN_JOB_NAME).",
+		}, nil)
+		return err
+	}
+	if paused, err := o.store.IsPaused(ctx); err != nil {
+		return err
+	} else if paused {
+		return policy.ErrSystemPaused
+	}
+	parts := strings.Fields(strings.TrimSpace(text))
+	kind := "ping"
+	payloadJSON := "{}"
+	if len(parts) >= 2 {
+		kind = strings.ToLower(strings.TrimSpace(parts[1]))
+	}
+	if kind == "web_snapshot" && len(parts) >= 3 {
+		b, _ := json.Marshal(map[string]string{"url": strings.TrimSpace(parts[2])})
+		payloadJSON = string(b)
+	}
+	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+		Kind:        kind,
+		PayloadJSON: payloadJSON,
+	})
+	if err != nil {
+		_, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   fmt.Sprintf("Cloud Run dispatch failed: %v", err),
+		}, nil)
+		return sErr
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:   admin.TelegramID,
+		EventType: "cloudrun_job_dispatched",
+		AfterText: fmt.Sprintf("kind=%s exec=%s result=%s", exec.Kind, exec.Name, exec.ResultGCSURI),
+		Decision:  "dispatched",
+	})
+	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+		ChatID:    admin.TelegramID,
+		Kind:      policy.KindAdminControl,
+		Text:      fmt.Sprintf("<b>Cloud Run Worker Dispatched</b>\n• Kind: <code>%s</code>\n• Task: <code>%s</code>\n• Execution: <code>%s</code>", html.EscapeString(exec.Kind), html.EscapeString(exec.TaskID), html.EscapeString(exec.Name)),
+		ParseMode: "HTML",
+	}, nil)
+	return err
 }
 
 func (o *Orchestrator) handleAskCommand(ctx context.Context, admin config.User, text string) error {
