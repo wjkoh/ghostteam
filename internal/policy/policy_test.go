@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wjkoh/ghostdesk/internal/config"
-	"github.com/wjkoh/ghostdesk/internal/store"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
 func setupPolicyTest(t *testing.T) (*Engine, *store.Store) {

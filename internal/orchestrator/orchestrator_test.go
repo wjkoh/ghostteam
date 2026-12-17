@@ -11,14 +11,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wjkoh/ghostdesk/internal/builder"
-	"github.com/wjkoh/ghostdesk/internal/config"
-	"github.com/wjkoh/ghostdesk/internal/email"
-	"github.com/wjkoh/ghostdesk/internal/ghostbook"
-	"github.com/wjkoh/ghostdesk/internal/policy"
-	"github.com/wjkoh/ghostdesk/internal/recall"
-	"github.com/wjkoh/ghostdesk/internal/store"
-	"github.com/wjkoh/ghostdesk/internal/telegram"
+	"github.com/wjkoh/ghostteam/internal/builder"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/ghostbook"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/recall"
+	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telegram"
 )
 
 type fakeTG struct {
@@ -1249,7 +1249,7 @@ func TestMasterBookGuardianResolvesTicketAndPromotesSubAgentTasks(t *testing.T) 
 	// 2. New human commit + agent self-commit arrive: agent commit is skipped, human commit resolves T1-001,
 	// cancels stale approval aprID, and promotes [scout] + [builder] goals.
 	wb.commits = []ghostbook.CommitSummary{
-		{CommitSHA: "sha_bot_3", FullSHA: "sha_bot_3", AuthorEmail: wl.EmailAddress, CommitMessage: "ghostdesk(compiler): auto"},
+		{CommitSHA: "sha_bot_3", FullSHA: "sha_bot_3", AuthorEmail: wl.EmailAddress, CommitMessage: "ghostteam(compiler): auto"},
 		{CommitSHA: "sha_human_2", FullSHA: "sha_human_2", AuthorName: "Alice Smith", AuthorEmail: "alice@example.com", CommitMessage: "Update wire rail and custodian idea", FilesChanged: []string{"04-rails.md"}},
 		{CommitSHA: "sha_init", FullSHA: "sha_init", AuthorEmail: "alice@example.com", CommitMessage: "Initial"},
 	}

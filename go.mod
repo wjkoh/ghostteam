@@ -1,4 +1,4 @@
-module github.com/wjkoh/ghostdesk
+module github.com/wjkoh/ghostteam
 
 go 1.26.2
 

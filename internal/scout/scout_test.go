@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wjkoh/ghostdesk/internal/store"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
 type fakeBook struct {

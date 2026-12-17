@@ -12,8 +12,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/wjkoh/ghostdesk/internal/email"
-	"github.com/wjkoh/ghostdesk/internal/orchestrator"
+	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/orchestrator"
 )
 
 func TestMetadataTokenProviderCachingAndFailure(t *testing.T) {

@@ -10,11 +10,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wjkoh/ghostdesk/internal/config"
-	"github.com/wjkoh/ghostdesk/internal/ghostbook"
-	"github.com/wjkoh/ghostdesk/internal/policy"
-	"github.com/wjkoh/ghostdesk/internal/scout"
-	"github.com/wjkoh/ghostdesk/internal/store"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/ghostbook"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/scout"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
 // CompileKnowledgeRequest supplies raw meeting, email, or Scout material to the high-thinking Knowledge Compiler.
@@ -40,7 +40,7 @@ type ChapterPatchProposal struct {
 	TicketID string `json:"ticket_id,omitempty"`
 }
 
-// PrivateNoteProposal is a sensitive, early, or trivial insight routed strictly into GhostDesk private SQLite storage.
+// PrivateNoteProposal is a sensitive, early, or trivial insight routed strictly into GhostTeam private SQLite storage.
 type PrivateNoteProposal struct {
 	Sensitivity string `json:"sensitivity"` // "private_only" | "working_draft" | "candidate_for_book"
 	ChapterHint string `json:"chapter_hint,omitempty"`
@@ -98,7 +98,7 @@ type CompileSummary struct {
 }
 
 // CompileAndApply runs the HIGH-thinking Knowledge Compiler on raw content, stores private or immature notes
-// strictly in GhostDesk SQLite, auto-patches low-risk cited facts to Ghostbook, and queues 1-tap pilot_admin
+// strictly in GhostTeam SQLite, auto-patches low-risk cited facts to Ghostbook, and queues 1-tap pilot_admin
 // Telegram approval for high-risk or architectural Master Book edits.
 func (o *Orchestrator) CompileAndApply(
 	ctx context.Context,
@@ -291,9 +291,9 @@ func (o *Orchestrator) CompileAndApply(
 func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterPatchProposal, citation string) error {
 	chapter := strings.TrimSpace(patch.Chapter)
 	citedNew := fmt.Sprintf("%s\n\nSource: %s (%s)", strings.TrimSpace(patch.NewText), citation, time.Now().UTC().Format("2006-01-02"))
-	commitMsg := fmt.Sprintf("ghostdesk(compiler): update %s", chapter)
+	commitMsg := fmt.Sprintf("ghostteam(compiler): update %s", chapter)
 	if strings.TrimSpace(patch.Summary) != "" {
-		commitMsg = fmt.Sprintf("ghostdesk(compiler): %s", truncateRunes(strings.TrimSpace(patch.Summary), 72))
+		commitMsg = fmt.Sprintf("ghostteam(compiler): %s", truncateRunes(strings.TrimSpace(patch.Summary), 72))
 	}
 	if o.book != nil {
 		patched := false
@@ -518,7 +518,7 @@ func (o *Orchestrator) RunBookGuardian(ctx context.Context) (GuardianResult, err
 	for _, c := range unseen {
 		// Prevent self-editing loops: skip commits authored by this agent.
 		if strings.EqualFold(strings.TrimSpace(c.AuthorEmail), strings.TrimSpace(o.wl.EmailAddress)) ||
-			strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.CommitMessage)), "ghostdesk") {
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.CommitMessage)), "ghostteam") {
 			continue
 		}
 		sha := strings.TrimSpace(c.CommitSHA)

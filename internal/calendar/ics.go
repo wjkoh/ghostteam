@@ -193,7 +193,7 @@ func BuildReplyICS(ev Event, attendeeEmail, partstat string, now time.Time) stri
 		b.WriteString("\r\n")
 	}
 	writeLine("BEGIN:VCALENDAR")
-	writeLine("PRODID:-//GhostDesk//iMIP Calendar 1.0//EN")
+	writeLine("PRODID:-//GhostTeam//iMIP Calendar 1.0//EN")
 	writeLine("VERSION:2.0")
 	writeLine("CALSCALE:GREGORIAN")
 	writeLine("METHOD:REPLY")
@@ -230,7 +230,7 @@ func BuildFeedICS(calendarName string, events []Event, now time.Time) string {
 		now = time.Now().UTC()
 	}
 	if strings.TrimSpace(calendarName) == "" {
-		calendarName = "GhostDesk Agent Schedule"
+		calendarName = "GhostTeam Agent Schedule"
 	}
 	var b strings.Builder
 	writeLine := func(s string) {
@@ -238,7 +238,7 @@ func BuildFeedICS(calendarName string, events []Event, now time.Time) string {
 		b.WriteString("\r\n")
 	}
 	writeLine("BEGIN:VCALENDAR")
-	writeLine("PRODID:-//GhostDesk//iMIP Calendar 1.0//EN")
+	writeLine("PRODID:-//GhostTeam//iMIP Calendar 1.0//EN")
 	writeLine("VERSION:2.0")
 	writeLine("CALSCALE:GREGORIAN")
 	writeLine("METHOD:PUBLISH")

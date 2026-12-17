@@ -20,6 +20,6 @@ jobs:
       - name: Race tests
         run: go test -race -count=1 ./...
       - name: Validate example whitelist
-        run: go run ./cmd/ghostdesk validate-config --whitelist examples/whitelist.example.json
+        run: go run ./cmd/ghostteam validate-config --whitelist examples/whitelist.example.json
       - name: Build static Linux amd64 binary
-        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/ghostdesk-linux-amd64 ./cmd/ghostdesk
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/ghostteam-linux-amd64 ./cmd/ghostteam

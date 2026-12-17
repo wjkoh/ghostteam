@@ -9,11 +9,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/wjkoh/ghostdesk/internal/config"
-	"github.com/wjkoh/ghostdesk/internal/orchestrator"
-	"github.com/wjkoh/ghostdesk/internal/policy"
-	"github.com/wjkoh/ghostdesk/internal/store"
-	"github.com/wjkoh/ghostdesk/internal/telegram"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/orchestrator"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telegram"
 )
 
 type fakeSender struct {

@@ -16,8 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/wjkoh/ghostdesk/internal/email"
-	"github.com/wjkoh/ghostdesk/internal/orchestrator"
+	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/orchestrator"
 )
 
 const (
@@ -1096,7 +1096,7 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 		"Responsibilities: " +
 		"1) Maintain Master Book neatness without ever rewriting human prose style unprompted: emit book_patches ONLY for verified factual additions, cross-chapter consistency syncs, or answering open gaps. Tag risk='low' ONLY for routine factual notes or dates; tag risk='high' for architectural, regulatory, commercial, or cross-chapter structural edits. " +
 		"2) Keep immature, trivial, or sensitive items strictly out of book_patches; put them in private_notes (private_only or working_draft). " +
-		"3) If the input definitively answers any open /board ticket ID, list that exact ticket ID in resolved_tickets so GhostDesk closes the ticket and cancels stale outreach drafts. " +
+		"3) If the input definitively answers any open /board ticket ID, list that exact ticket ID in resolved_tickets so GhostTeam closes the ticket and cancels stale outreach drafts. " +
 		"4) Promote ONLY concrete, high-leverage ideas or core kill-or-scale follow-ups discovered in the input into promoted_tasks assigned to the right sub-agent role: 'scout' (public/regulatory/market research), 'builder' (code/UI prototype or staging test), 'compiler' (cross-chapter reconciliation), or 'coordinator' (only when a binary human decision is truly required). Never promote shallow status check-ins. " +
 		"Respond ONLY with JSON matching: " +
 		"{\"book_patches\":[{\"chapter\":\"slug\",\"risk\":\"low|high\",\"citation\":\"string\",\"old_text\":\"\",\"new_text\":\"string\",\"summary\":\"string\",\"ticket_id\":\"\"}]," +

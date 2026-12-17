@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wjkoh/ghostdesk/internal/ghostbook"
-	"github.com/wjkoh/ghostdesk/internal/store"
+	"github.com/wjkoh/ghostteam/internal/ghostbook"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
 const (
@@ -95,7 +95,7 @@ func (c Config) normalized() Config {
 		c.BrightDataURL = "https://api.brightdata.com/request"
 	}
 	if strings.TrimSpace(c.UserAgent) == "" {
-		c.UserAgent = "GhostDeskScout/0.1 (contact@example.com)"
+		c.UserAgent = "GhostTeamScout/0.1 (contact@example.com)"
 	}
 	return c
 }

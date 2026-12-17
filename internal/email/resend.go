@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wjkoh/ghostdesk/internal/policy"
-	"github.com/wjkoh/ghostdesk/internal/store"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
 const svixMaxSkew = 5 * time.Minute
@@ -94,7 +94,7 @@ func (c *ResendClient) SetAPIBase(u string) {
 }
 
 // SetFromName configures an optional RFC 5322 display name for outbound emails
-// (e.g. "GhostDesk Agent <desk@example.com>") while keeping inbound matching on the bare address.
+// (e.g. "GhostTeam Agent <desk@example.com>") while keeping inbound matching on the bare address.
 func (c *ResendClient) SetFromName(name string) {
 	clean := strings.NewReplacer("\r", "", "\n", "", "<", "", ">", "", `"`, "").Replace(strings.TrimSpace(name))
 	c.fromName = strings.TrimSpace(clean)
@@ -221,7 +221,7 @@ func (c *ResendClient) verifyInboundRequest(h http.Header, raw []byte) error {
 	if svixID != "" || svixTS != "" || svixSig != "" {
 		return c.verifySvix(svixID, svixTS, svixSig, raw)
 	}
-	sig := strings.TrimSpace(h.Get("X-GhostDesk-Signature"))
+	sig := strings.TrimSpace(h.Get("X-GhostTeam-Signature"))
 	if !verifyHMAC(raw, sig, c.webhookSecret) {
 		return errors.New("hmac signature mismatch")
 	}

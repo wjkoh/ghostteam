@@ -20,7 +20,7 @@ const (
 )
 
 // GitHubConfig configures a lightweight GitHub PR and Actions dispatch worker
-// that runs zero local Chromium or heavy builds on the GhostDesk VM.
+// that runs zero local Chromium or heavy builds on the GhostTeam VM.
 type GitHubConfig struct {
 	Owner             string
 	Repo              string

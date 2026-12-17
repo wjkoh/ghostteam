@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wjkoh/ghostdesk/internal/config"
-	"github.com/wjkoh/ghostdesk/internal/policy"
-	"github.com/wjkoh/ghostdesk/internal/store"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
 func TestResendExternalBecomesDraftAndWebhookVerifiesHMAC(t *testing.T) {
@@ -89,7 +89,7 @@ func TestResendExternalBecomesDraftAndWebhookVerifiesHMAC(t *testing.T) {
 	payload := []byte(`{"from":"alice@example.com","subject":"Fwd: Memo","text":"Summary please"}`)
 
 	reqBad := httptest.NewRequest(http.MethodPost, "/webhooks/resend", bytes.NewReader(payload))
-	reqBad.Header.Set("X-GhostDesk-Signature", "deadbeef")
+	reqBad.Header.Set("X-GhostTeam-Signature", "deadbeef")
 	recBad := httptest.NewRecorder()
 	h.ServeHTTP(recBad, reqBad)
 	if recBad.Code != http.StatusUnauthorized {
@@ -97,7 +97,7 @@ func TestResendExternalBecomesDraftAndWebhookVerifiesHMAC(t *testing.T) {
 	}
 
 	reqOK := httptest.NewRequest(http.MethodPost, "/webhooks/resend", bytes.NewReader(payload))
-	reqOK.Header.Set("X-GhostDesk-Signature", ComputeSignature(payload, "topsecret"))
+	reqOK.Header.Set("X-GhostTeam-Signature", ComputeSignature(payload, "topsecret"))
 	recOK := httptest.NewRecorder()
 	h.ServeHTTP(recOK, reqOK)
 	if recOK.Code != http.StatusAccepted {

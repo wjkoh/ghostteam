@@ -15,12 +15,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wjkoh/ghostdesk/internal/config"
-	"github.com/wjkoh/ghostdesk/internal/orchestrator"
-	"github.com/wjkoh/ghostdesk/internal/store"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/orchestrator"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
-const cookieName = "ghostdesk_admin"
+const cookieName = "ghostteam_admin"
 
 // Dashboard renders the token-gated HTML approval inbox and operations overview at "/".
 type Dashboard struct {
@@ -51,7 +51,7 @@ func (d *Dashboard) Register(mux *http.ServeMux) {
 
 func (d *Dashboard) csrfToken() string {
 	mac := hmac.New(sha256.New, []byte(d.token))
-	_, _ = mac.Write([]byte("ghostdesk-csrf-v1"))
+	_, _ = mac.Write([]byte("ghostteam-csrf-v1"))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -91,7 +91,7 @@ func (d *Dashboard) authenticate(w http.ResponseWriter, r *http.Request) (ok boo
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusUnauthorized)
-	_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GhostDesk Login</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:420px;margin:80px auto;padding:0 20px;color:#111;background:#fafafa}form{background:#fff;padding:24px;border-radius:12px;border:1px solid #e5e7eb}input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #d1d5db;border-radius:8px;margin:12px 0;font-size:15px}button{width:100%;padding:10px;border:0;border-radius:8px;background:#111827;color:#fff;font-weight:600;cursor:pointer}</style></head><body><form method="GET" action="/"><h2 style="margin:0 0 8px">GhostDesk Admin</h2><p style="margin:0 0 12px;color:#6b7280;font-size:14px">Enter your dashboard token to review pending agent messages.</p><input type="password" name="token" placeholder="Dashboard token" required autofocus><button type="submit">Unlock Inbox</button></form></body></html>`))
+	_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GhostTeam Login</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:420px;margin:80px auto;padding:0 20px;color:#111;background:#fafafa}form{background:#fff;padding:24px;border-radius:12px;border:1px solid #e5e7eb}input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #d1d5db;border-radius:8px;margin:12px 0;font-size:15px}button{width:100%;padding:10px;border:0;border-radius:8px;background:#111827;color:#fff;font-weight:600;cursor:pointer}</style></head><body><form method="GET" action="/"><h2 style="margin:0 0 8px">GhostTeam Admin</h2><p style="margin:0 0 12px;color:#6b7280;font-size:14px">Enter your dashboard token to review pending agent messages.</p><input type="password" name="token" placeholder="Dashboard token" required autofocus><button type="submit">Unlock Inbox</button></form></body></html>`))
 	return false, false
 }
 
@@ -357,9 +357,9 @@ func (d *Dashboard) handlePause(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/?err="+url.QueryEscape(err.Error()), http.StatusSeeOther)
 		return
 	}
-	label := "Resumed GhostDesk outbound traffic."
+	label := "Resumed GhostTeam outbound traffic."
 	if pause {
-		label = "Paused GhostDesk outbound traffic."
+		label = "Paused GhostTeam outbound traffic."
 	}
 	http.Redirect(w, r, "/?msg="+url.QueryEscape(label), http.StatusSeeOther)
 }
@@ -473,7 +473,7 @@ const dashboardHTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>GhostDesk Approval Inbox · {{.TeamID}}</title>
+<title>GhostTeam Approval Inbox · {{.TeamID}}</title>
 <style>
   :root { --bg:#f8fafc; --card:#ffffff; --ink:#0f172a; --muted:#475569; --line:#e2e8f0; --accent:#0f172a; --ok:#059669; --warn:#b45309; --bad:#dc2626; }
   * { box-sizing:border-box; }
@@ -521,7 +521,7 @@ const dashboardHTML = `<!doctype html>
 <div class="wrap">
   <header>
     <div>
-      <h1>GhostDesk Approval Inbox</h1>
+      <h1>GhostTeam Approval Inbox</h1>
       <div class="sub">Team <code>{{.TeamID}}</code>{{if .GhostbookURL}} · <a href="{{.GhostbookURL}}" target="_blank" rel="noopener">Open Master Book</a>{{end}} · Times in {{.TimezoneLabel}}</div>
     </div>
     <div style="display:flex;align-items:center;gap:10px">

@@ -22,17 +22,17 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/wjkoh/ghostdesk/internal/builder"
-	"github.com/wjkoh/ghostdesk/internal/calendar"
-	"github.com/wjkoh/ghostdesk/internal/cloudrun"
-	"github.com/wjkoh/ghostdesk/internal/config"
-	"github.com/wjkoh/ghostdesk/internal/email"
-	"github.com/wjkoh/ghostdesk/internal/ghostbook"
-	"github.com/wjkoh/ghostdesk/internal/policy"
-	"github.com/wjkoh/ghostdesk/internal/recall"
-	"github.com/wjkoh/ghostdesk/internal/scout"
-	"github.com/wjkoh/ghostdesk/internal/store"
-	"github.com/wjkoh/ghostdesk/internal/telegram"
+	"github.com/wjkoh/ghostteam/internal/builder"
+	"github.com/wjkoh/ghostteam/internal/calendar"
+	"github.com/wjkoh/ghostteam/internal/cloudrun"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/ghostbook"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/recall"
+	"github.com/wjkoh/ghostteam/internal/scout"
+	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telegram"
 )
 
 type ContradictionCheck struct {
@@ -451,7 +451,7 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 			_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 				ChatID: user.TelegramID,
 				Kind:   policy.KindAdminControl,
-				Text:   "GhostDesk paused. All outbound traffic halted.",
+				Text:   "GhostTeam paused. All outbound traffic halted.",
 			}, nil)
 			return err
 		}
@@ -462,7 +462,7 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 			_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 				ChatID: user.TelegramID,
 				Kind:   policy.KindAdminControl,
-				Text:   "GhostDesk resumed.",
+				Text:   "GhostTeam resumed.",
 			}, nil)
 			return err
 		}
@@ -1422,8 +1422,8 @@ func (o *Orchestrator) handleUnlistedDM(ctx context.Context, msg *telegram.Messa
 		}
 		dec, err := o.mail.SendReply(ctx, policy.EmailRequest{
 			To:            addr,
-			Subject:       "GhostDesk Verification Code",
-			Body:          fmt.Sprintf("Your 6-digit GhostDesk verification code is: %s\nValid for 10 minutes.", code),
+			Subject:       "GhostTeam Verification Code",
+			Body:          fmt.Sprintf("Your 6-digit GhostTeam verification code is: %s\nValid for 10 minutes.", code),
 			OnboardingOTP: true,
 		})
 		if err != nil {
@@ -1570,7 +1570,7 @@ func (o *Orchestrator) SyncBoard(ctx context.Context) (string, error) {
 	}
 	md := b.String()
 	if o.book != nil {
-		if err := o.book.PatchChapter(ctx, "board", "ghostdesk: sync /board gap tracker", md); err != nil {
+		if err := o.book.PatchChapter(ctx, "board", "ghostteam: sync /board gap tracker", md); err != nil {
 			return md, err
 		}
 	}
@@ -1591,7 +1591,7 @@ func (o *Orchestrator) ApplyCitedPatch(ctx context.Context, user config.User, ti
 	}
 
 	body := fmt.Sprintf("%s\n\nSource: %s (%s)", strings.TrimSpace(proposedContent), strings.TrimSpace(citation), time.Now().UTC().Format("2006-01-02"))
-	commitMsg := fmt.Sprintf("ghostdesk: update %s (%s)", strings.TrimSpace(chapter), strings.TrimSpace(ticketID))
+	commitMsg := fmt.Sprintf("ghostteam: update %s (%s)", strings.TrimSpace(chapter), strings.TrimSpace(ticketID))
 	if o.book != nil {
 		if err := o.book.PatchChapter(ctx, chapter, commitMsg, body); err != nil {
 			return "", err

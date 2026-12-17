@@ -49,14 +49,14 @@ func TestCloudRunDispatchJobAndFailClosed(t *testing.T) {
 			gotEnv[kv.Name] = kv.Value
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"name":"projects/acme/locations/us-west1/operations/op1","metadata":{"name":"projects/acme/locations/us-west1/jobs/ghostdesk-worker/executions/exec-1"}}`))
+		_, _ = w.Write([]byte(`{"name":"projects/acme/locations/us-west1/operations/op1","metadata":{"name":"projects/acme/locations/us-west1/jobs/ghostteam-worker/executions/exec-1"}}`))
 	}))
 	defer srv.Close()
 
 	cli := NewClient(Config{
 		Project:      "acme",
 		Region:       "us-west1",
-		JobName:      "ghostdesk-worker",
+		JobName:      "ghostteam-worker",
 		ResultBucket: "acme-backups",
 		BaseURL:      srv.URL,
 	})
@@ -75,7 +75,7 @@ func TestCloudRunDispatchJobAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DispatchJob: %v", err)
 	}
-	if gotPath != "/v2/projects/acme/locations/us-west1/jobs/ghostdesk-worker:run" {
+	if gotPath != "/v2/projects/acme/locations/us-west1/jobs/ghostteam-worker:run" {
 		t.Fatalf("unexpected endpoint path: %q", gotPath)
 	}
 	if gotEnv["TASK_ID"] != "task_ping_1" || gotEnv["TASK_KIND"] != "ping" || !strings.Contains(gotEnv["RESULT_GCS_URI"], "gs://acme-backups/worker-results/task_ping_1.json") {

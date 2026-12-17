@@ -1,5 +1,5 @@
 {
-  description = "GhostDesk: Single-binary 24/7 internal AI agent workforce paired with Ghostbook";
+  description = "GhostTeam: Single-binary 24/7 internal AI agent workforce paired with Ghostbook";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -31,8 +31,8 @@
     });
 
     packages = forEachSupportedSystem ({pkgs, ...}: let
-      ghostdesk = pkgs.buildGoModule {
-        pname = "ghostdesk";
+      ghostteam = pkgs.buildGoModule {
+        pname = "ghostteam";
         inherit version;
         src = ./.;
         vendorHash = null;
@@ -41,7 +41,7 @@
           CGO_ENABLED = "0";
         };
 
-        subPackages = ["cmd/ghostdesk"];
+        subPackages = ["cmd/ghostteam"];
 
         ldflags = [
           "-s"
@@ -51,14 +51,14 @@
 
         meta = {
           description = "Single-binary internal AI agent workforce paired with Ghostbook";
-          homepage = "https://github.com/wjkoh/ghostdesk";
-          mainProgram = "ghostdesk";
+          homepage = "https://github.com/wjkoh/ghostteam";
+          mainProgram = "ghostteam";
           platforms = supportedSystems;
         };
       };
     in {
-      default = ghostdesk;
-      inherit ghostdesk;
+      default = ghostteam;
+      inherit ghostteam;
     });
   };
 }

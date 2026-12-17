@@ -1,10 +1,10 @@
-# GhostDesk Architecture and Design
+# GhostTeam Architecture and Design
 
 Created: Wednesday, December 16, 2026 at 2:30 PM PST · Updated: Wednesday, December 16, 2026 at 3:07 PM PST
 
 ## 1. Architecture Overview
 
-GhostDesk pairs a Git-audited Ghostbook instance with a 24/7 single-binary Go worker pool behind one unified front door: a Telegram bot, a Resend email inbox, and a zero-OAuth iMIP calendar identity on that same email address.
+GhostTeam pairs a Git-audited Ghostbook instance with a 24/7 single-binary Go worker pool behind one unified front door: a Telegram bot, a Resend email inbox, and a zero-OAuth iMIP calendar identity on that same email address.
 
 1. **Ingress Layer:** Telegram Bot API polling or webhook including `getFile` voice-note download, Resend inbound email webhook at `POST /webhooks/resend`, and iMIP `.ics` calendar invites arriving on the same Resend route.
 2. **Policy Gate:** Deterministic fail-closed evaluator in `internal/policy` checking `whitelist.json`, dynamic OTP-onboarded colleagues, silent group locks, `never_dm_observer_only` blocks, natural-language snooze windows, daily proactive DM ceilings, character caps, and global `/pause`.
@@ -22,11 +22,11 @@ Calendar and meeting ingress carry the same operational importance as Telegram a
 
 ### 2.1 Zero-OAuth Calendar-as-a-Service via iMIP over Resend
 
-Instead of requesting OAuth tokens into employees' personal Google Workspace or Microsoft Exchange calendars, GhostDesk treats its dedicated Resend address as a full iMIP calendar participant under RFC 5545 and RFC 6047:
+Instead of requesting OAuth tokens into employees' personal Google Workspace or Microsoft Exchange calendars, GhostTeam treats its dedicated Resend address as a full iMIP calendar participant under RFC 5545 and RFC 6047:
 
 - **Inbound Invites and Updates:** Teammates invite the agent email address from Google Calendar, Outlook, or Apple Calendar. Resend posts the `.ics` payload containing `UID`, `SEQUENCE`, `DTSTART`, `DTEND`, `ORGANIZER`, `ATTENDEE` list, and any Google Meet or Zoom URL to `/webhooks/resend`.
-- **Automatic Green-Checkmark RSVPs:** GhostDesk persists the meeting in SQLite and sends an iMIP `METHOD:REPLY` email back to the `ORGANIZER` with `Content-Type: text/calendar; method=REPLY`, matching `UID` and `SEQUENCE`, and `PARTSTAT=ACCEPTED`, `TENTATIVE`, or `DECLINED`. Both Google Calendar and Microsoft Outlook process this reply automatically and update the host's attendee status.
-- **Outbound Scheduling and Feed:** GhostDesk can propose or cancel meetings via `METHOD:REQUEST` and `METHOD:CANCEL` behind the policy and approval gate, and expose a tokenized read-only `/calendar.ics` feed for team subscription.
+- **Automatic Green-Checkmark RSVPs:** GhostTeam persists the meeting in SQLite and sends an iMIP `METHOD:REPLY` email back to the `ORGANIZER` with `Content-Type: text/calendar; method=REPLY`, matching `UID` and `SEQUENCE`, and `PARTSTAT=ACCEPTED`, `TENTATIVE`, or `DECLINED`. Both Google Calendar and Microsoft Outlook process this reply automatically and update the host's attendee status.
+- **Outbound Scheduling and Feed:** GhostTeam can propose or cancel meetings via `METHOD:REQUEST` and `METHOD:CANCEL` behind the policy and approval gate, and expose a tokenized read-only `/calendar.ics` feed for team subscription.
 - **Boundary Enforcement:** Invites from non-allowlisted external domains downgrade to admin review rather than auto-accepting. Global `/pause` immediately halts outbound calendar replies.
 
 ### 2.2 Meeting Intelligence Integration
@@ -34,7 +34,7 @@ Instead of requesting OAuth tokens into employees' personal Google Workspace or 
 Meeting capture layers cleanly onto the same email and calendar pipeline without running headless browsers on the 512M VM:
 
 - **Phase 1 and 2 Transcript Drop-In:** Forwarded Google Meet Gemini Notes, Zoom AI Companion recaps, or exported transcripts arrive at the Resend inbox, pass through `DecisionGate`, update `/board`, and write cited Ghostbook patches at \$0/hr with zero visible recording bot in executive calls.
-- **Optional Live Silent Observer via Recall.ai:** When live joining is enabled, GhostDesk reads the Meet or Zoom URL from an accepted `.ics` invite or an explicit `/join` command and dispatches a silent Recall.ai bot over REST API. Recall.ai delivers speaker-attributed transcripts or post-call audio plus active-speaker timestamps via webhook for Gemini 4 Neon synthesis.
+- **Optional Live Silent Observer via Recall.ai:** When live joining is enabled, GhostTeam reads the Meet or Zoom URL from an accepted `.ics` invite or an explicit `/join` command and dispatches a silent Recall.ai bot over REST API. Recall.ai delivers speaker-attributed transcripts or post-call audio plus active-speaker timestamps via webhook for Gemini 4 Neon synthesis.
 - **Meeting Governance Invariants:** Live meeting bots remain strictly opt-in per session, muted on audio, and gated by `pilot_admin` approval whenever external attendees or `never_dm_observer_only` executives appear on the invite roster.
 
 ## 3. Safety Invariants Enforced in Code

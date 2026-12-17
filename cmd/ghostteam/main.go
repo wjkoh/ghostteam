@@ -18,19 +18,19 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/wjkoh/ghostdesk/internal/builder"
-	"github.com/wjkoh/ghostdesk/internal/cloudrun"
-	"github.com/wjkoh/ghostdesk/internal/config"
-	"github.com/wjkoh/ghostdesk/internal/email"
-	"github.com/wjkoh/ghostdesk/internal/ghostbook"
-	"github.com/wjkoh/ghostdesk/internal/orchestrator"
-	"github.com/wjkoh/ghostdesk/internal/policy"
-	"github.com/wjkoh/ghostdesk/internal/recall"
-	"github.com/wjkoh/ghostdesk/internal/scout"
-	"github.com/wjkoh/ghostdesk/internal/store"
-	"github.com/wjkoh/ghostdesk/internal/telegram"
-	"github.com/wjkoh/ghostdesk/internal/vertex"
-	"github.com/wjkoh/ghostdesk/internal/web"
+	"github.com/wjkoh/ghostteam/internal/builder"
+	"github.com/wjkoh/ghostteam/internal/cloudrun"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/ghostbook"
+	"github.com/wjkoh/ghostteam/internal/orchestrator"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/recall"
+	"github.com/wjkoh/ghostteam/internal/scout"
+	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telegram"
+	"github.com/wjkoh/ghostteam/internal/vertex"
+	"github.com/wjkoh/ghostteam/internal/web"
 )
 
 var (
@@ -45,7 +45,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version":
-		fmt.Printf("ghostdesk %s (%s)\n", BuildVersion, GitRevision)
+		fmt.Printf("ghostteam %s (%s)\n", BuildVersion, GitRevision)
 	case "validate-config":
 		if err := runValidate(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -68,7 +68,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: ghostdesk <serve|validate-config|seed-gaps|version> [flags]")
+	fmt.Fprintln(os.Stderr, "Usage: ghostteam <serve|validate-config|seed-gaps|version> [flags]")
 }
 
 func runValidate(args []string) error {
@@ -92,7 +92,7 @@ func runValidate(args []string) error {
 func runSeedGaps(args []string) error {
 	fs := flag.NewFlagSet("seed-gaps", flag.ContinueOnError)
 	wlPath := fs.String("whitelist", "", "Path to static whitelist JSON")
-	dbPath := fs.String("db", "./ghostdesk.db", "SQLite database path")
+	dbPath := fs.String("db", "./ghostteam.db", "SQLite database path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -122,7 +122,7 @@ func runSeedGaps(args []string) error {
 func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	wlPath := fs.String("whitelist", "", "Path to static whitelist JSON")
-	dbPath := fs.String("db", "./ghostdesk.db", "SQLite database path")
+	dbPath := fs.String("db", "./ghostteam.db", "SQLite database path")
 	listen := fs.String("listen", "127.0.0.1:8090", "HTTP listen address")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -417,7 +417,7 @@ func runServe(args []string) error {
 		}
 	}()
 
-	logger.Info("ghostdesk listening", "addr", *listen, "team_id", wl.TeamID, "version", BuildVersion)
+	logger.Info("ghostteam listening", "addr", *listen, "team_id", wl.TeamID, "version", BuildVersion)
 	err = srv.ListenAndServe()
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		stop()

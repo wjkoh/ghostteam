@@ -2,7 +2,7 @@
 
 Created: Wednesday, December 16, 2026 at 2:30 PM PST
 
-Operating rules for AI coding agents working inside `wjkoh/ghostdesk`.
+Operating rules for AI coding agents working inside `wjkoh/ghostteam`.
 
 ## Hard Boundaries
 

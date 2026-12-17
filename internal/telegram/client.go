@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/wjkoh/ghostdesk/internal/policy"
-	"github.com/wjkoh/ghostdesk/internal/store"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
 const maxDownloadBytes = 10 << 20 // 10 MiB ceiling protects the 512M VM budget.

@@ -53,7 +53,7 @@ type SilentGroupChat struct {
 	Mode   string `json:"mode"`
 }
 
-// GroupChat configures a Telegram group where GhostDesk may post ONLY after explicit pilot_admin approval.
+// GroupChat configures a Telegram group where GhostTeam may post ONLY after explicit pilot_admin approval.
 type GroupChat struct {
 	ChatID   int64  `json:"chat_id"`
 	Name     string `json:"name"`

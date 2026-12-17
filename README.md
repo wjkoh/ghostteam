@@ -1,8 +1,8 @@
-# GhostDesk
+# GhostTeam
 
 Created: Wednesday, December 16, 2026 at 2:30 PM PST
 
-GhostDesk is a single-binary, pure-Go internal AI agent workforce paired with Ghostbook. Humans communicate through one unified Telegram bot and one dedicated email address, while four internal workers handle passive context gathering, bounded 1:1 follow-ups, cited documentation updates, and staging code proposals.
+GhostTeam is a single-binary, pure-Go internal AI agent workforce paired with Ghostbook. Humans communicate through one unified Telegram bot and one dedicated email address, while four internal workers handle passive context gathering, bounded 1:1 follow-ups, cited documentation updates, and staging code proposals.
 
 ## Core Design Principles
 
@@ -23,9 +23,9 @@ task build
 Run the daemon locally in dry-run HTTP mode:
 
 ```bash
-./bin/ghostdesk serve \
+./bin/ghostteam serve \
   --whitelist examples/whitelist.example.json \
-  --db ./ghostdesk.db \
+  --db ./ghostteam.db \
   --listen 127.0.0.1:8090
 ```
 

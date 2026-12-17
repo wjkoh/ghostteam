@@ -21,7 +21,7 @@ import (
 
 const (
 	defaultRegion    = "us-west-2"
-	defaultBotName   = "GhostDesk Notetaker"
+	defaultBotName   = "GhostTeam Notetaker"
 	maxWebhookBytes  = 2 << 20
 	maxTranscriptRaw = 5 << 20
 	maxMediaBytes    = 128 << 20
