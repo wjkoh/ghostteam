@@ -80,6 +80,12 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
+			if qs, ok := body["questions"].(map[string]any); ok {
+				if _, hasRel := qs["high_relevance"]; hasRel {
+					_, _ = w.Write([]byte(`{"answers":{"high_relevance":{"type":"noul","noul":0.91,"confidence":0.91}},"usage":{"total_output_tokens":0}}`))
+					return
+				}
+			}
 			_, _ = w.Write([]byte(`{"answers":{"custody_conflict":{"type":"noul","noul":0.04,"confidence":0.96},"advisory_conflict":{"type":"noul","noul":0.93,"confidence":0.93}},"usage":{"total_output_tokens":0}}`))
 		case strings.Contains(r.URL.Path, "/models/gemini-4-neon:generateContent"):
 			// Check whether inlineData is present (voice note), HIGH thinking (compiler), or text-only (email summary).
@@ -146,6 +152,12 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 	llmCheck, err := gate.CheckContradiction(ctx, "11-ux", "Let us start recommending bespoke funds directly to retail buyers.")
 	if err != nil || !llmCheck.Conflict || !strings.Contains(llmCheck.Reason, "non-advisory") {
 		t.Fatalf("expected Gemini Decision 2 conflict, got check=%+v err=%v", llmCheck, err)
+	}
+
+	// 2b. Interest relevance scoring via native Gemini Decision 2 returns calibrated noul score.
+	relScore, err := gate.ScoreInterestRelevance(ctx, "Bob Jones", []string{"settlement rails", "staging releases"}, "Updated chapter 04-rails with direct wire rail confirmation.")
+	if err != nil || relScore < 0.90 {
+		t.Fatalf("expected high_relevance >= 0.90, got score=%.2f err=%v", relScore, err)
 	}
 
 	// 3. Gemini 4 Neon email summarization enforces maxChars rune ceiling.

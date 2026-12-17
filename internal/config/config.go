@@ -56,6 +56,7 @@ type User struct {
 	Tier                 Tier     `json:"tier"`
 	Timezone             string   `json:"timezone"`
 	RequireAdminApproval bool     `json:"require_admin_approval"`
+	Interests            []string `json:"interests,omitempty"`
 	Notes                string   `json:"notes,omitempty"`
 }
 

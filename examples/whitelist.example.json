@@ -41,7 +41,8 @@
       "emails": ["bob@example.com"],
       "tier": "proactive_pilot",
       "timezone": "America/Los_Angeles",
-      "require_admin_approval": true
+      "require_admin_approval": true,
+      "interests": ["settlement rails", "staging releases", "onboarding UX"]
     },
     {
       "telegram_id": 10003,

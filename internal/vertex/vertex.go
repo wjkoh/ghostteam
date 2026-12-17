@@ -36,6 +36,7 @@ var (
 // Compile-time interface assertions against orchestrator ports.
 var (
 	_ orchestrator.DecisionGate            = (*DecisionGate)(nil)
+	_ orchestrator.RelevanceScorer         = (*DecisionGate)(nil)
 	_ orchestrator.Synthesizer             = (*Synthesizer)(nil)
 	_ orchestrator.MeetingAudioTranscriber = (*Synthesizer)(nil)
 	_ orchestrator.KnowledgeCompiler       = (*Compiler)(nil)
@@ -634,6 +635,32 @@ func (g *DecisionGate) CheckContradiction(ctx context.Context, chapter, text str
 		Conflict: parsed.Conflict,
 		Reason:   strings.TrimSpace(parsed.Reason),
 	}, nil
+}
+
+// ScoreInterestRelevance scores whether a Master Book change, meeting, or staging release directly matches
+// a teammate's configured interests using native gemini-decision-2 (0 output tokens, calibrated probability).
+func (g *DecisionGate) ScoreInterestRelevance(ctx context.Context, userName string, interests []string, eventSummary string) (float64, error) {
+	if g.client == nil || len(interests) == 0 || strings.TrimSpace(eventSummary) == "" {
+		return 0, nil
+	}
+	input := fmt.Sprintf("Teammate: %s\nInterests: %s\n\nUpdate:\n%s",
+		strings.TrimSpace(userName), strings.Join(interests, ", "), truncateRunes(strings.TrimSpace(eventSummary), 3000))
+	if strings.Contains(strings.ToLower(g.client.cfg.DecisionModel), "decision") {
+		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, input, map[string]any{
+			"high_relevance": map[string]any{
+				"type":         "noul",
+				"instructions": "Does this update contain substantive, directly relevant news matching the teammate's stated interests that is worth sharing in a brief heads-up (not trivial housekeeping)?",
+			},
+		})
+		if err != nil {
+			return 0, err
+		}
+		if a, ok := answers["high_relevance"]; ok {
+			return a.Noul, nil
+		}
+		return 0, nil
+	}
+	return 0, nil
 }
 
 // Synthesizer implements orchestrator.Synthesizer using Gemini 4 Neon over keyless Vertex AI.

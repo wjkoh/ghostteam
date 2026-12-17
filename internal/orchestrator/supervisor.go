@@ -537,6 +537,10 @@ func (o *Orchestrator) RunBookGuardian(ctx context.Context) (GuardianResult, err
 			AfterText:  fmt.Sprintf("resolved=%d promoted_goals=%d synced_patches=%d", cRes.ResolvedTickets, cRes.NewGoals, cRes.AutoPatched+cRes.QueuedPatches),
 			Decision:   "audited",
 		})
+		o.NotifyInterestedTeammates(ctx, "master_book_change", "book:"+sha,
+			fmt.Sprintf("Master Book updated: %s", c.CommitMessage),
+			fmt.Sprintf("Author: %s <%s>\nFiles: %s\nChanges:\n%s", c.AuthorName, c.AuthorEmail, chapters, truncateRunes(diff, 1400)),
+			o.wl.GhostbookURL)
 	}
 
 	_ = o.store.SetRuntimeValue(ctx, "last_seen_book_sha", latestSHA)
@@ -930,6 +934,135 @@ func (o *Orchestrator) hasUpcomingMatchingMeeting(ctx context.Context, topic str
 		}
 	}
 	return false
+}
+
+// NotifyInterestedTeammates scores a Master Book update, completed meeting, or staging release against
+// each teammate's configured interests (via gemini-decision-2 when enabled, >= 0.85 threshold, never DMing
+// never_dm_observer_only or snoozed users) and queues crisp one-tap approval drafts on the web dashboard.
+func (o *Orchestrator) NotifyInterestedTeammates(ctx context.Context, sourceKind, sourceRef, title, summary, linkURL string) int {
+	if strings.TrimSpace(summary) == "" {
+		return 0
+	}
+	if paused, err := o.store.IsPaused(ctx); err != nil || paused {
+		return 0
+	}
+	now := time.Now().UTC()
+	queued := 0
+
+	for _, user := range o.wl.Users {
+		// Fail-closed: never DM observer-only users, pilot_admin (already gets direct recaps), or users with no interests.
+		if user.Tier == config.TierNeverDM || user.Tier == config.TierPilotAdmin || len(user.Interests) == 0 {
+			continue
+		}
+		if until, snoozed, _ := o.store.SnoozeUntil(ctx, user.TelegramID); snoozed && now.Before(until) {
+			continue
+		}
+		// Never notify the author about their own Master Book commit.
+		if sourceKind == "master_book_change" && matchesAuthorEmail(summary, user.Emails) {
+			continue
+		}
+
+		score := o.scoreRelevance(ctx, user, title+"\n"+summary)
+		if score < 0.85 {
+			continue
+		}
+
+		refKey := fmt.Sprintf("%s:u%d", sourceRef, user.TelegramID)
+		if hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "proactive_dm", refKey); hasPending {
+			continue
+		}
+
+		draft := o.draftInterestHeadsUp(ctx, user, sourceKind, title, summary, linkURL)
+		metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
+		if aprID, err := o.store.CreateApproval(ctx, store.Approval{
+			Kind:         "proactive_dm",
+			TargetUserID: user.TelegramID,
+			TicketID:     refKey,
+			Body:         draft.Message,
+			MetadataJSON: string(metaBytes),
+		}); err == nil {
+			o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Interest Share (p=%.2f) -> %s", score, user.DisplayName), draft.Message)
+			queued++
+		}
+	}
+	return queued
+}
+
+func (o *Orchestrator) scoreRelevance(ctx context.Context, user config.User, eventSummary string) float64 {
+	if scorer, ok := o.gate.(RelevanceScorer); ok {
+		if p, err := scorer.ScoreInterestRelevance(ctx, user.DisplayName, user.Interests, eventSummary); err == nil {
+			return p
+		}
+	}
+	return scoreInterestHeuristic(user.Interests, eventSummary)
+}
+
+func scoreInterestHeuristic(interests []string, text string) float64 {
+	lower := strings.ToLower(text)
+	for _, raw := range interests {
+		phrase := strings.ToLower(strings.TrimSpace(raw))
+		if phrase == "" {
+			continue
+		}
+		if strings.Contains(lower, phrase) {
+			return 0.92
+		}
+		words := strings.Fields(phrase)
+		matched := 0
+		for _, w := range words {
+			if len(w) >= 4 && strings.Contains(lower, w) {
+				matched++
+			}
+		}
+		if len(words) > 0 && matched == len(words) {
+			return 0.88
+		}
+	}
+	return 0.0
+}
+
+func matchesAuthorEmail(summary string, emails []string) bool {
+	lower := strings.ToLower(summary)
+	for _, em := range emails {
+		if e := strings.ToLower(strings.TrimSpace(em)); e != "" && strings.Contains(lower, e) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) draftInterestHeadsUp(ctx context.Context, user config.User, sourceKind, title, summary, linkURL string) OutreachDraftResult {
+	defaultOpts := []string{"확인했습니다", "의견 남기기", "이 주제 덜 받기"}
+	prefix := strings.TrimSpace(user.Honorific)
+	if prefix == "" {
+		prefix = strings.TrimSpace(user.DisplayName)
+	}
+	fallback := fmt.Sprintf("안녕하세요, %s. 관심 있으실 만한 업데이트(%s)가 올라와 공유드립니다. %s", prefix, truncateRunes(title, 60), linkURL)
+	if o.synth == nil {
+		return OutreachDraftResult{Message: truncateRunes(fallback, o.wl.MaxTelegramChars), Options: defaultOpts}
+	}
+	if _, isTpl := o.synth.(TemplateSynthesizer); isTpl {
+		return OutreachDraftResult{Message: truncateRunes(fallback, o.wl.MaxTelegramChars), Options: defaultOpts}
+	}
+	draft, err := o.synth.DraftOutreach(ctx, OutreachDraftRequest{
+		RecipientName:    user.DisplayName,
+		Honorific:        user.Honorific,
+		SeniorityNote:    fmt.Sprintf("interested in: %s", strings.Join(user.Interests, ", ")),
+		TicketTitle:      title,
+		TicketQuestion:   fmt.Sprintf("Share a brief, warm 2-sentence heads-up about this %s update tailored to their interests, including link %s if relevant. Suggest 3 short feedback buttons like '확인했습니다', '의견 남기기', '이 주제 덜 받기'.", sourceKind, linkURL),
+		GhostbookContext: truncateRunes(summary, 1800),
+	}, o.wl.MaxTelegramChars)
+	if err != nil || strings.TrimSpace(draft.Message) == "" {
+		return OutreachDraftResult{Message: truncateRunes(fallback, o.wl.MaxTelegramChars), Options: defaultOpts}
+	}
+	opts := sanitizeOptions(draft.Options)
+	if len(opts) == 0 {
+		opts = defaultOpts
+	}
+	return OutreachDraftResult{
+		Message: truncateRunes(strings.TrimSpace(draft.Message), o.wl.MaxTelegramChars),
+		Options: opts,
+	}
 }
 
 func inDaytimeWindow(now time.Time, timezone string, startHour, endHour int) bool {

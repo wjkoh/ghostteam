@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -1267,5 +1268,111 @@ func TestMasterBookGuardianResolvesTicketAndPromotesSubAgentTasks(t *testing.T) 
 	activeGoals, _ := st.ListGoals(ctx, "active")
 	if len(activeGoals) != 2 || !strings.HasPrefix(activeGoals[0].Title, "[scout]") {
 		t.Fatalf("expected 2 promoted role-tagged goals, got %+v", activeGoals)
+	}
+}
+
+type fakeRelevanceGate struct {
+	HeuristicGate
+	scores map[string]float64
+}
+
+func (f *fakeRelevanceGate) ScoreInterestRelevance(_ context.Context, userName string, _ []string, _ string) (float64, error) {
+	if s, ok := f.scores[userName]; ok {
+		return s, nil
+	}
+	return 0.0, nil
+}
+
+func TestInterestMatchedProactiveSharingAndPolicyGuards(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	// Give Carol (never_dm_observer_only) an interest too, to prove policy hard-blocks her fail-closed.
+	for i := range wl.Users {
+		if wl.Users[i].TelegramID == 10003 {
+			wl.Users[i].Interests = []string{"settlement rails", "staging releases"}
+		}
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "interest_orch.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	gate := &fakeRelevanceGate{
+		scores: map[string]float64{
+			"Bob Jones":   0.92,
+			"Carol White": 0.99,
+			"Alice Smith": 0.99,
+		},
+	}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		Gate:      gate,
+	})
+	ctx := context.Background()
+
+	// 1. High-relevance staging release queues 1 approval for Bob (10002), skips Alice (pilot_admin) and Carol (never_dm_observer_only).
+	n1 := orch.NotifyInterestedTeammates(ctx, "staging_release", "staging:v1",
+		"Staging updated: settlement rails preview",
+		"New staging build deploys direct settlement rails onboarding UX.",
+		"https://staging.example.com")
+	if n1 != 1 {
+		t.Fatalf("expected exactly 1 queued interest share for Bob, got %d", n1)
+	}
+	// Duplicate sourceRef does not queue a second approval.
+	nDup := orch.NotifyInterestedTeammates(ctx, "staging_release", "staging:v1",
+		"Staging updated: settlement rails preview",
+		"New staging build deploys direct settlement rails onboarding UX.",
+		"https://staging.example.com")
+	if nDup != 0 {
+		t.Fatalf("expected 0 duplicate interest shares, got %d", nDup)
+	}
+	pending, err := st.ListApprovals(ctx, "pending", 10)
+	if err != nil || len(pending) != 1 || pending[0].TargetUserID != 10002 {
+		t.Fatalf("expected 1 pending proactive_dm for 10002, got %+v err=%v", pending, err)
+	}
+	var meta ProactiveDMMeta
+	if err := json.Unmarshal([]byte(pending[0].MetadataJSON), &meta); err != nil || len(meta.Options) != 3 {
+		t.Fatalf("expected 3 one-tap feedback buttons in MetadataJSON, got %q err=%v", pending[0].MetadataJSON, err)
+	}
+
+	// 2. Commit authored by Bob himself is skipped for master_book_change.
+	nSelf := orch.NotifyInterestedTeammates(ctx, "master_book_change", "book:sha_bob",
+		"Master Book updated: wire rails",
+		"Author: Bob Jones <bob@example.com>\nFiles: 04-rails.md\nChanges: + Direct wire confirmed.",
+		"https://book.example.com")
+	if nSelf != 0 {
+		t.Fatalf("expected 0 shares for commit author Bob, got %d", nSelf)
+	}
+
+	// 3. Low-relevance update (< 0.85) queues 0 approvals.
+	gate.scores["Bob Jones"] = 0.42
+	nLow := orch.NotifyInterestedTeammates(ctx, "meeting_recap", "mtg:bot_9",
+		"Office Catering Sync",
+		"Discussed lunch vendor menu.",
+		"https://book.example.com")
+	if nLow != 0 {
+		t.Fatalf("expected 0 shares below 0.85 threshold, got %d", nLow)
+	}
+
+	// 4. Snoozed teammate receives 0 shares even on 0.95 relevance.
+	gate.scores["Bob Jones"] = 0.95
+	if err := st.SetSnooze(ctx, 10002, time.Now().UTC().Add(24*time.Hour), "test_snooze"); err != nil {
+		t.Fatalf("SetSnooze: %v", err)
+	}
+	nSnooze := orch.NotifyInterestedTeammates(ctx, "staging_release", "staging:v2",
+		"Staging updated: onboarding UX",
+		"Improved onboarding UX flow.",
+		"https://staging.example.com")
+	if nSnooze != 0 {
+		t.Fatalf("expected 0 shares for snoozed user, got %d", nSnooze)
 	}
 }

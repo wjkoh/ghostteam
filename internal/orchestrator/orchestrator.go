@@ -43,6 +43,12 @@ type DecisionGate interface {
 	CheckContradiction(ctx context.Context, chapter, text string) (ContradictionCheck, error)
 }
 
+// RelevanceScorer is an optional extension of DecisionGate that computes calibrated 0..1 relevance
+// scores (e.g. via gemini-decision-2 with zero output tokens) for interest-matched team notifications.
+type RelevanceScorer interface {
+	ScoreInterestRelevance(ctx context.Context, userName string, interests []string, eventSummary string) (float64, error)
+}
+
 type DMReplyRequest struct {
 	UserName         string
 	Honorific        string
@@ -1542,6 +1548,10 @@ func (o *Orchestrator) PrepareStagingProposal(ctx context.Context, req builder.P
 			Decision:  "verified",
 		})
 		o.notifyAdminsInfo(ctx, fmt.Sprintf("[Staging Verified] %s auto-deployed to %s; live and soak tests passed.", res.BranchName, res.TargetHost))
+		o.NotifyInterestedTeammates(ctx, "staging_release", "rel:"+res.BranchName,
+			fmt.Sprintf("New staging release on %s (%s)", res.TargetHost, res.BranchName),
+			fmt.Sprintf("Branch %s passed all verification gates and live/soak checks on %s.", res.BranchName, res.TargetHost),
+			"https://"+strings.TrimPrefix(strings.TrimPrefix(res.TargetHost, "https://"), "http://"))
 		return "auto_deployed_and_verified", res, nil
 	}
 
@@ -1591,6 +1601,10 @@ func (o *Orchestrator) executeStagingPromotion(ctx context.Context, apr store.Ap
 		AfterText: fmt.Sprintf("%s -> %s live=%v soak=%v", meta.BranchName, meta.TargetHost, post.LivePassed, post.SoakPassed),
 		Decision:  "verified",
 	})
+	o.NotifyInterestedTeammates(ctx, "staging_release", "rel:"+meta.BranchName,
+		fmt.Sprintf("New staging release on %s (%s)", meta.TargetHost, meta.BranchName),
+		fmt.Sprintf("Approved staging release %s passed live and soak verification on %s.", meta.BranchName, meta.TargetHost),
+		"https://"+strings.TrimPrefix(strings.TrimPrefix(meta.TargetHost, "https://"), "http://"))
 	return nil
 }
 
@@ -2370,6 +2384,8 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 		} else {
 			o.log.Warn("post-meeting knowledge compilation failed", "bot_id", ev.BotID, "err", cErr)
 		}
+		o.NotifyInterestedTeammates(ctx, "meeting_recap", "mtg:"+ev.BotID,
+			art.Title, truncateRunes(art.Summary+"\n"+art.Transcript, 1600), o.wl.GhostbookURL)
 	}
 	return nil
 }
