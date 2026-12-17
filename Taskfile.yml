@@ -52,6 +52,14 @@ tasks:
       - mkdir -p bin
       - CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.BuildVersion=v0.1.0 -X main.GitRevision=$(git rev-parse --short HEAD 2>/dev/null || echo dev)" -o bin/ghostteam ./cmd/ghostteam
 
+  install:
+    desc: Build and install native ghostteam binary to ~/.local/bin/ghostteam
+    deps: [build]
+    cmds:
+      - mkdir -p ~/.local/bin
+      - install -m 0755 bin/ghostteam ~/.local/bin/ghostteam
+      - ~/.local/bin/ghostteam version
+
   build:linux:
     desc: Cross-compile static Linux amd64 binary
     cmds:
