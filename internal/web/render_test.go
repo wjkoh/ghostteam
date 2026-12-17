@@ -135,7 +135,7 @@ func TestVendoredAssetsAndHTMXPartials(t *testing.T) {
 
 	goodForm := url.Values{
 		"csrf":    {dash.csrfToken()},
-		"body":    {"<b>Korindo Brief</b>\n<a href=\"tg://user?id=555\">Bob</a> <script>bad()</script>"},
+		"body":    {"<b>Acme Brief</b>\n<a href=\"tg://user?id=555\">Bob</a> <script>bad()</script>"},
 		"options": {"Confirm\nDefer"},
 	}
 	reqPrev := httptest.NewRequest(http.MethodPost, "/preview/telegram", strings.NewReader(goodForm.Encode()))
@@ -148,7 +148,7 @@ func TestVendoredAssetsAndHTMXPartials(t *testing.T) {
 	}
 	prevBody := recPrev.Body.String()
 	for _, want := range []string{
-		"<b>Korindo Brief</b>",
+		"<b>Acme Brief</b>",
 		`<span class="tg-mention">Bob</span>`,
 		`<div class="tg-kb-btn">Confirm</div>`,
 		`<div class="tg-kb-btn">Defer</div>`,
