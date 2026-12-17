@@ -509,6 +509,9 @@ func RunServe(ctx context.Context, cfg ServerConfig, onReady func(addr string)) 
 		startWorker(func() {
 			runGoalSupervisor(ctx, workCtx, rt.Orchestrator, rt.Telemetry, time.Duration(supervisorMinutes)*time.Minute, rt.Logger)
 		})
+		startWorker(func() {
+			runPRReviewGateLoop(ctx, workCtx, rt.Orchestrator, rt.Telemetry, 60*time.Second, rt.Logger)
+		})
 		rt.Logger.Info("24/7 autonomous goal supervisor enabled", "interval_minutes", supervisorMinutes)
 	}
 
@@ -728,6 +731,35 @@ func runGoalSupervisor(stopCtx, workCtx context.Context, orch *orchestrator.Orch
 					"decision_proposals", res.DecisionProposals,
 				)
 			}
+		}
+		select {
+		case <-stopCtx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func runPRReviewGateLoop(stopCtx, workCtx context.Context, orch *orchestrator.Orchestrator, col *telemetry.Collector, interval time.Duration, log *slog.Logger) {
+	select {
+	case <-stopCtx.Done():
+		return
+	case <-time.After(10 * time.Second):
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		if stopCtx.Err() != nil {
+			return
+		}
+		now := time.Now().UTC()
+		jobsDone := orch.ReconcileCloudRunPRJobs(workCtx, now)
+		if jobsDone > 0 && col != nil {
+			col.RecordEvent("cloudrun_completed", true)
+		}
+		reviewsDone := orch.ReconcileOpenPRReviews(workCtx, time.Now().UTC())
+		if jobsDone > 0 || reviewsDone > 0 {
+			log.Info("pr review gate sweep complete", "cloudrun_reconciled", jobsDone, "pr_reviews_processed", reviewsDone)
 		}
 		select {
 		case <-stopCtx.Done():

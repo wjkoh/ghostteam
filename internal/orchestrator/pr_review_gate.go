@@ -148,6 +148,8 @@ func (o *Orchestrator) hasQueuedPRReviewForRepo(ctx context.Context, repo string
 // comment, dispatches at most 1 fix-up round if needed, closes agent-rejected PRs, and escalates only pre-vetted
 // CI-green PRs to the human dashboard and admin alert.
 func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time) int {
+	o.prGateMu.Lock()
+	defer o.prGateMu.Unlock()
 	panel := o.prReviewPanel()
 	if o.prGitHub == nil || panel == nil {
 		return 0

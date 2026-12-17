@@ -680,6 +680,8 @@ func (o *Orchestrator) trackCloudRunPRJob(ctx context.Context, exec cloudrun.Exe
 // ReconcileCloudRunPRJobs checks tracked self-improvement Cloud Run executions via non-blocking GCS result reads,
 // notifies pilot_admin with clickable GitHub PR links and summaries once finished, and expires stale runs after 2h.
 func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Time) int {
+	o.prGateMu.Lock()
+	defer o.prGateMu.Unlock()
 	if o.cloudrun == nil {
 		return 0
 	}
