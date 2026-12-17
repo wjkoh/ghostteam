@@ -2342,3 +2342,105 @@ func TestGroupMentionButtonsHybridOwnerAndSendRollback(t *testing.T) {
 		t.Fatalf("expected telegram_group_reply note captured silently, got %+v", replyNotes)
 	}
 }
+
+func TestPassiveGroupDigestSweepCompilesSilentAndApprovalGroupsWithZeroOutbound(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.AutoPatchMasterBook = true
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -99020, Name: "Core Working Group", Mode: config.ModeApprovalGatedPost, Audience: "Core product"},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "passive_digest.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	book := &fakeBookClient{}
+	comp := &fakeCompiler{
+		res: CompilationResult{
+			BookPatches: []ChapterPatchProposal{
+				{
+					Chapter:  "04-rails",
+					Risk:     "low",
+					Citation: "Telegram group digest",
+					NewText:  "Custody remains strictly zero-custody on PB rails.",
+					Summary:  "Synced passive group discussion into chapter 04",
+				},
+			},
+		},
+	}
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		GhostBook: book,
+		Compiler:  comp,
+	})
+	ctx := context.Background()
+
+	// 1. Trivial ack and service join event produce zero digests and zero compiler calls.
+	_ = orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			MessageID: 1,
+			Chat:      telegram.Chat{ID: -1001000001, Type: "group", Title: "Silent Room"},
+			From:      &telegram.User{ID: 10002},
+			Text:      "hi",
+		},
+	})
+	_ = orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			MessageID: 2,
+			Chat:      telegram.Chat{ID: -99020, Type: "group", Title: "Core Working Group"},
+			From:      &telegram.User{ID: 10001},
+		},
+	})
+	digested, compiled, err := orch.RunPassiveGroupDigestSweep(ctx, time.Now().UTC())
+	if err != nil || digested != 0 || compiled != 0 {
+		t.Fatalf("expected 0 digests for trivial ack/service event, got digested=%d compiled=%d err=%v", digested, compiled, err)
+	}
+
+	// 2. Substantive messages in BOTH silent_observer_only (-1001000001) and approval_gated_post (-99020) compile with ZERO outbound sends.
+	_ = orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			MessageID: 3,
+			Chat:      telegram.Chat{ID: -1001000001, Type: "group", Title: "Silent Room"},
+			From:      &telegram.User{ID: 10002},
+			Text:      "MAS counsel confirmed zero-custody direct PB wires require no CMS license.",
+		},
+	})
+	_ = orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			MessageID: 4,
+			Chat:      telegram.Chat{ID: -99020, Type: "group", Title: "Core Working Group"},
+			From:      &telegram.User{ID: 10003},
+			Text:      "Prototype v0.2 deal comparison table is ready for tomorrow's SFO walkthrough.",
+		},
+	})
+	digested, compiled, err = orch.RunPassiveGroupDigestSweep(ctx, time.Now().UTC())
+	if err != nil || digested != 2 || compiled != 2 {
+		t.Fatalf("expected 2 digested rooms and 2 compiled patches, got digested=%d compiled=%d err=%v", digested, compiled, err)
+	}
+	for _, m := range tg.sent {
+		if m.ChatID < 0 || m.Kind != policy.KindAdminControl {
+			t.Fatalf("passive group digest sweep must send ZERO group replies or teammate DMs, got %+v", m)
+		}
+	}
+	notes, err := st.ListPrivateNotesForUser(ctx, 10001, false, 10)
+	if err != nil || len(notes) < 2 {
+		t.Fatalf("expected at least 2 working_draft notes saved from passive group sweep, got %+v err=%v", notes, err)
+	}
+
+	// 3. Re-running sweep immediately processes zero duplicate events because cursor advanced.
+	digested2, compiled2, err := orch.RunPassiveGroupDigestSweep(ctx, time.Now().UTC())
+	if err != nil || digested2 != 0 || compiled2 != 0 {
+		t.Fatalf("expected 0 duplicate work on second sweep, got digested=%d compiled=%d err=%v", digested2, compiled2, err)
+	}
+}

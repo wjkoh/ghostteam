@@ -571,7 +571,7 @@ func runGoalSupervisor(stopCtx, workCtx context.Context, orch *orchestrator.Orch
 			if !errors.Is(err, policy.ErrSystemPaused) {
 				log.Warn("goal supervisor tick error", "err", err)
 			}
-		} else if res.GoalsWorked > 0 || res.PromptedForGoal || res.QueuedApprovals > 0 || res.CompiledPatches > 0 || res.BookCommits > 0 || res.PromotedGoals > 0 {
+		} else if res.GoalsWorked > 0 || res.PromptedForGoal || res.QueuedApprovals > 0 || res.CompiledPatches > 0 || res.BookCommits > 0 || res.PromotedGoals > 0 || res.GroupDigests > 0 {
 			log.Info("goal supervisor tick complete",
 				"goals_worked", res.GoalsWorked,
 				"prompted_for_goal", res.PromptedForGoal,
@@ -579,6 +579,7 @@ func runGoalSupervisor(stopCtx, workCtx context.Context, orch *orchestrator.Orch
 				"compiled_patches", res.CompiledPatches,
 				"book_commits", res.BookCommits,
 				"promoted_goals", res.PromotedGoals,
+				"group_digests", res.GroupDigests,
 			)
 		}
 		select {

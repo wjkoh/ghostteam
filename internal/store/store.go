@@ -446,6 +446,43 @@ func (s *Store) RecordEvent(ctx context.Context, ev Event) (string, error) {
 	return ev.ID, err
 }
 
+// ListInboundGroupEventsAfterRowID returns inbound Telegram group events strictly after afterRowID in
+// monotonic SQLite rowid order along with the highest observed rowid so passive group sweeps never skip or duplicate.
+func (s *Store) ListInboundGroupEventsAfterRowID(ctx context.Context, afterRowID int64, limit int) ([]Event, int64, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT rowid, id, channel, direction, chat_id, user_id, sender_email, payload_json, created_at
+		FROM events
+		WHERE rowid > ? AND channel = 'telegram_group' AND direction = 'inbound' AND chat_id < 0
+		ORDER BY rowid ASC
+		LIMIT ?
+	`, afterRowID, limit)
+	if err != nil {
+		return nil, afterRowID, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Event
+	maxRowID := afterRowID
+	for rows.Next() {
+		var rowID int64
+		var ev Event
+		var ts string
+		if err := rows.Scan(&rowID, &ev.ID, &ev.Channel, &ev.Direction, &ev.ChatID, &ev.UserID, &ev.SenderEmail, &ev.PayloadJSON, &ts); err != nil {
+			return nil, maxRowID, err
+		}
+		if t, pErr := time.Parse(time.RFC3339, ts); pErr == nil {
+			ev.CreatedAt = t
+		}
+		if rowID > maxRowID {
+			maxRowID = rowID
+		}
+		out = append(out, ev)
+	}
+	return out, maxRowID, rows.Err()
+}
+
 func (s *Store) UpsertTicket(ctx context.Context, t Ticket) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	if t.Status == "" {

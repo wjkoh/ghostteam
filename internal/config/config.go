@@ -245,6 +245,11 @@ func (w *Whitelist) IsSilentGroup(chatID int64) bool {
 	return ok
 }
 
+func (w *Whitelist) LookupSilentGroup(chatID int64) (SilentGroupChat, bool) {
+	g, ok := w.silentChatsByID[chatID]
+	return g, ok
+}
+
 func (w *Whitelist) LookupApprovalGroup(chatID int64) (GroupChat, bool) {
 	g, ok := w.approvalGroupsByID[chatID]
 	return g, ok

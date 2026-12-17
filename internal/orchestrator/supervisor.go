@@ -8,6 +8,7 @@ import (
 	"html"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/scout"
 	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telegram"
 )
 
 // CompileKnowledgeRequest supplies raw meeting, email, or Scout material to the high-thinking Knowledge Compiler.
@@ -1099,6 +1101,7 @@ type SupervisorResult struct {
 	CompiledPatches int
 	BookCommits     int
 	PromotedGoals   int
+	GroupDigests    int
 }
 
 // RunSupervisorTick executes one 24/7 autonomous goal-seeking cycle across bounded parallel role workers
@@ -1122,6 +1125,15 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		res.CompiledPatches += gRes.SyncedPatches
 	} else if !errors.Is(gErr, policy.ErrSystemPaused) {
 		o.log.Warn("book guardian check error", "err", gErr)
+	}
+
+	// Step 0b: Passive Group Digest Sweep batches new substantive human messages across both silent_observer_only
+	// and approval_gated_post rooms into private working memory and the Knowledge Compiler (strictly zero group replies).
+	if digested, compiled, dErr := o.RunPassiveGroupDigestSweep(ctx, now); dErr == nil {
+		res.GroupDigests = digested
+		res.CompiledPatches += compiled
+	} else if !errors.Is(dErr, policy.ErrSystemPaused) {
+		o.log.Warn("passive group digest sweep error", "err", dErr)
 	}
 
 	// Ensure open /board gap tickets are represented in the persistent goal queue.
@@ -1207,6 +1219,173 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 	}
 	wg.Wait()
 	return res, nil
+}
+
+const passiveGroupDigestCursorKey = "passive_group_digest_rowid"
+
+// RunPassiveGroupDigestSweep reads newly observed inbound Telegram group messages past the stored rowid cursor,
+// filters out service events and trivial acknowledgments, batches substantive discussions per room into private
+// working memory, and compiles relevant updates into the Master Book with strictly zero unsolicited group replies.
+func (o *Orchestrator) RunPassiveGroupDigestSweep(ctx context.Context, now time.Time) (int, int, error) {
+	if paused, err := o.store.IsPaused(ctx); err != nil {
+		return 0, 0, err
+	} else if paused {
+		return 0, 0, policy.ErrSystemPaused
+	}
+	var afterRowID int64
+	if rawCursor, ok, err := o.store.GetRuntimeValue(ctx, passiveGroupDigestCursorKey); err == nil && ok {
+		if parsed, pErr := strconv.ParseInt(strings.TrimSpace(rawCursor), 10, 64); pErr == nil && parsed > 0 {
+			afterRowID = parsed
+		}
+	}
+	events, maxRowID, err := o.store.ListInboundGroupEventsAfterRowID(ctx, afterRowID, 200)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(events) == 0 {
+		return 0, 0, nil
+	}
+
+	type groupBatch struct {
+		chatID     int64
+		roomName   string
+		lines      []string
+		speakers   []string
+		speakerSet map[string]struct{}
+		totalRunes int
+		latestAt   time.Time
+	}
+	var order []int64
+	batches := make(map[int64]*groupBatch)
+
+	for _, ev := range events {
+		var msg telegram.Message
+		if uErr := json.Unmarshal([]byte(ev.PayloadJSON), &msg); uErr != nil {
+			continue
+		}
+		if msg.From != nil && msg.From.IsBot {
+			continue
+		}
+		// Direct replies to the bot's own messages in approval-gated groups are already compiled on arrival.
+		if _, isApprovalGroup := o.wl.LookupApprovalGroup(ev.ChatID); isApprovalGroup &&
+			msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil && msg.ReplyToMessage.From.IsBot {
+			continue
+		}
+		text := strings.TrimSpace(msg.Text)
+		if text == "" {
+			text = strings.TrimSpace(msg.Caption)
+		}
+		if text == "" || isTrivialGroupAck(text) {
+			continue
+		}
+		b, exists := batches[ev.ChatID]
+		if !exists {
+			roomName := strings.TrimSpace(msg.Chat.Title)
+			if grp, ok := o.wl.LookupApprovalGroup(ev.ChatID); ok && grp.Name != "" {
+				roomName = grp.Name
+			} else if grp, ok := o.wl.LookupSilentGroup(ev.ChatID); ok && grp.Name != "" {
+				roomName = grp.Name
+			}
+			if roomName == "" {
+				roomName = fmt.Sprintf("Telegram Group %d", ev.ChatID)
+			}
+			b = &groupBatch{
+				chatID:     ev.ChatID,
+				roomName:   roomName,
+				speakerSet: make(map[string]struct{}),
+			}
+			batches[ev.ChatID] = b
+			order = append(order, ev.ChatID)
+		}
+		speaker := "Teammate"
+		if msg.From != nil {
+			if u, ok := o.lookupUser(ctx, msg.From.ID); ok && strings.TrimSpace(u.DisplayName) != "" {
+				speaker = u.DisplayName
+			} else if strings.TrimSpace(msg.From.FirstName) != "" {
+				speaker = strings.TrimSpace(msg.From.FirstName)
+			} else if strings.TrimSpace(msg.From.Username) != "" {
+				speaker = "@" + strings.TrimSpace(msg.From.Username)
+			}
+		}
+		if _, seen := b.speakerSet[speaker]; !seen {
+			b.speakerSet[speaker] = struct{}{}
+			b.speakers = append(b.speakers, speaker)
+		}
+		b.lines = append(b.lines, fmt.Sprintf("[%s]: %s", speaker, text))
+		b.totalRunes += len([]rune(text))
+		if ev.CreatedAt.After(b.latestAt) {
+			b.latestAt = ev.CreatedAt
+		}
+	}
+
+	var primaryAdminID int64
+	if admins := o.wl.AdminUsers(); len(admins) > 0 {
+		primaryAdminID = admins[0].TelegramID
+	}
+
+	digested := 0
+	compiledPatches := 0
+	for _, chatID := range order {
+		b := batches[chatID]
+		if len(b.lines) == 0 || (b.totalRunes < 25 && len(b.lines) < 2) {
+			continue
+		}
+		transcript := truncateRunes(strings.Join(b.lines, "\n"), 12000)
+		sourceRef := fmt.Sprintf("chat:%d:rowid:%d", chatID, maxRowID)
+		eventTime := b.latestAt
+		if eventTime.IsZero() {
+			eventTime = now
+		}
+		_, _ = o.store.CreatePrivateNote(ctx, store.PrivateNote{
+			OwnerUserID: primaryAdminID,
+			SourceKind:  "telegram_group_digest",
+			SourceRef:   sourceRef,
+			Sensitivity: "working_draft",
+			Content:     fmt.Sprintf("[%s] %s", b.roomName, truncateRunes(transcript, 4000)),
+		})
+		summary, cErr := o.CompileAndApplyWithMeta(ctx, CompileMeta{
+			SourceKind:   "telegram_group_digest",
+			SourceRef:    sourceRef,
+			OwnerUserID:  primaryAdminID,
+			Title:        "Telegram Group Discussion: " + b.roomName,
+			RawContent:   transcript,
+			EventTime:    eventTime,
+			Participants: b.speakers,
+		})
+		if cErr != nil {
+			o.log.Warn("passive group digest compile failed", "chat_id", chatID, "room", b.roomName, "err", cErr)
+		} else {
+			compiledPatches += summary.AutoPatched + summary.QueuedPatches
+		}
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			ActorID:    primaryAdminID,
+			EventType:  "passive_group_digest",
+			BeforeText: b.roomName,
+			AfterText:  fmt.Sprintf("messages=%d speakers=%d auto_patched=%d queued=%d", len(b.lines), len(b.speakers), summary.AutoPatched, summary.QueuedPatches),
+			Decision:   "digested",
+		})
+		digested++
+	}
+
+	if maxRowID > afterRowID {
+		_ = o.store.SetRuntimeValue(ctx, passiveGroupDigestCursorKey, strconv.FormatInt(maxRowID, 10))
+	}
+	return digested, compiledPatches, nil
+}
+
+func isTrivialGroupAck(text string) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(text))
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+		return true
+	}
+	if len([]rune(trimmed)) <= 8 {
+		switch strings.Trim(trimmed, "!.?~ ") {
+		case "hi", "hello", "hey", "ok", "okay", "yes", "no", "thx", "thanks", "ty", "got it", "noted", "lgtm", "nice", "good",
+			"네", "넵", "네네", "알겠습니다", "감사합니다", "감사해요", "고맙습니다", "확인", "확인요", "좋아요", "오케이", "ㅇㅋ", "ㅋㅋ", "ㅋㅋㅋ", "ㅎㅎ", "ㅎㅎㅎ":
+			return true
+		}
+	}
+	return len([]rune(trimmed)) < 5
 }
 
 func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now time.Time) (worked bool, queuedApprovals int, compiledPatches int) {
