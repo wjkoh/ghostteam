@@ -10,6 +10,8 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -138,7 +140,6 @@ TOOLS_SPEC = [
 
 
 def call_vertex(project: str, location: str, model: str, system_prompt: str, contents: list) -> dict:
-    tok = get_access_token()
     origin = "https://aiplatform.googleapis.com" if location == "global" else f"https://{location}-aiplatform.googleapis.com"
     endpoint = f"{origin}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
     payload = {
@@ -150,14 +151,35 @@ def call_vertex(project: str, location: str, model: str, system_prompt: str, con
             "thinkingConfig": {"thinkingLevel": "LOW"},
         },
     }
-    req = urllib.request.Request(
-        endpoint,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    encoded = json.dumps(payload).encode("utf-8")
+    retryable_codes = {429, 500, 502, 503, 504}
+    last_err = None
+    for attempt in range(5):
+        tok = get_access_token()
+        req = urllib.request.Request(
+            endpoint,
+            data=encoded,
+            method="POST",
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            last_err = err
+            if err.code not in retryable_codes or attempt == 4:
+                raise
+            delay = min(30, 2 ** (attempt + 1))
+            print(f"vertex transient HTTP {err.code}; retrying in {delay}s (attempt {attempt + 1}/5)", file=sys.stderr, flush=True)
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError) as err:
+            last_err = err
+            if attempt == 4:
+                raise
+            delay = min(30, 2 ** (attempt + 1))
+            print(f"vertex transient network error {err}; retrying in {delay}s (attempt {attempt + 1}/5)", file=sys.stderr, flush=True)
+            time.sleep(delay)
+    raise last_err
 
 
 def run_playwright_inspect(url: str, screenshot_name: str, result_gcs_uri: str, screenshots_gcs: list) -> dict:
