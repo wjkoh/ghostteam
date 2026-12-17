@@ -126,3 +126,11 @@ func TestExpandWeeklyRRuleWithTZIDAndExDate(t *testing.T) {
 		}
 	}
 }
+
+func FuzzParseICS(f *testing.F) {
+	f.Add("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20261218T180000Z\r\nSUMMARY:Sync\r\nEND:VEVENT\r\nEND:VCALENDAR")
+	f.Add("invalid ics payload")
+	f.Fuzz(func(t *testing.T, input string) {
+		_, _ = ParseICS(input)
+	})
+}

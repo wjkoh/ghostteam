@@ -1,0 +1,142 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/orchestrator"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/store"
+)
+
+func findChromeBinary() string {
+	candidates := []string{
+		os.Getenv("CHROME_BIN"),
+		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"/usr/bin/chromium",
+		"/usr/bin/chromium-browser",
+		"/usr/bin/google-chrome",
+	}
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	for _, name := range []string{"chromium", "google-chrome", "chromium-browser"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// TestDashboardVisualQAHeadlessChrome boots the real Approval Inbox against headless Chrome via CDP
+// at desktop (1440x900) and mobile (390x844) viewports, verifying zero horizontal overflow, zero clipped
+// controls, rendered Telegram preview bubbles, native blockquote link cards, and zero JS exceptions.
+func TestDashboardVisualQAHeadlessChrome(t *testing.T) {
+	chromeBin := findChromeBinary()
+	if chromeBin == "" {
+		t.Skip("headless Chrome/Chromium not installed on this runner")
+	}
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed on this runner")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("visual QA harness targets macOS/Linux")
+	}
+
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -99010, Name: "Sandbox Test Room", Mode: config.ModeApprovalGatedPost, Audience: "Dry-run testing"},
+		{ChatID: -99020, Name: "Core Working Group", Mode: config.ModeApprovalGatedPost, Audience: "Product & engineering"},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "visual_qa.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	pol := policy.New(wl, st)
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  &fakeSender{pol: pol},
+	})
+	ctx := context.Background()
+
+	// Seed realistic Korean + English cards covering group_post with blockquote links, proactive_dm, and opinion_reconciliation.
+	_, _ = st.CreateApproval(ctx, store.Approval{
+		Kind:         "group_post",
+		TargetUserID: -99010,
+		Body: "<b>Acme Singapore SFO 디스커버리 콜 요약</b>\n" +
+			"<i>12월 16일, 파트너 미팅 및 팀 요약</i>\n\n" +
+			"<b>투자 선호</b>\n" +
+			"분기 2~3% 현금 배분 크레딧과 2~3년 회수 미국 프로젝트 펀드를 선호합니다.\n\n" +
+			"<b>Master Book 업데이트</b>\n" +
+			"<blockquote>• <a href=\"https://book.example.com/chapters/briefing-1\">브리핑 전문</a>\n" +
+			"• <a href=\"https://book.example.com/chapters/04-rails#pb-wires\">Chapter 4: Custody and Rails</a></blockquote>",
+		MetadataJSON: `{"rationale":"Matches Sandbox Test Room for visual verification.","importance_score":0.96}`,
+	})
+	_, _ = st.CreateApproval(ctx, store.Approval{
+		Kind:         "proactive_dm",
+		TargetUserID: 10002,
+		TicketID:     "T1-001",
+		Body:         "Bob 님, PB 직접 송금 규칙 확인 부탁드립니다.\nhttps://book.example.com/chapters/04-rails",
+		MetadataJSON: `{"options":["직접 송금 가능","추가 확인 필요","미팅에서 논의"],"rationale":"Directly tied to custody compliance focus.","relevance_score":0.95}`,
+	})
+	recMeta, _ := json.Marshal(orchestrator.OpinionReconciliationMeta{
+		Topic:     "Settlement custody scope",
+		Chapter:   "04-rails",
+		PositionA: "Zero custody direct PB wire only in Phase 1.",
+		SourceA:   "Alice Smith",
+		PositionB: "Evaluate omnibus custody account for smaller tickets.",
+		SourceB:   "Bob Jones",
+		Synthesis: "Keep Phase 1 strictly zero-custody PB wire; defer omnibus custody review to Phase 2.",
+	})
+	_, _ = st.CreateApproval(ctx, store.Approval{
+		Kind:         "opinion_reconciliation",
+		TargetUserID: 10001,
+		Body:         "Keep Phase 1 strictly zero-custody PB wire; defer omnibus custody review to Phase 2.",
+		MetadataJSON: string(recMeta),
+	})
+
+	dash := NewDashboard("visual-qa-token", wl, st, orch)
+	mux := http.NewServeMux()
+	dash.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	scriptPath := filepath.Join("..", "..", "scripts", "visual_qa_dashboard.mjs")
+	cmdArgs := []string{scriptPath, "--url", srv.URL, "--token", "visual-qa-token", "--chrome", chromeBin}
+	if outDir := strings.TrimSpace(os.Getenv("VISUAL_QA_OUT")); outDir != "" {
+		cmdArgs = append(cmdArgs, "--out-dir", outDir)
+	}
+	cmd := exec.Command(nodeBin, cmdArgs...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("visual QA failed: %v\noutput: %s", err, string(out))
+	}
+	if !strings.Contains(string(out), `"ok":true`) {
+		t.Fatalf("unexpected visual QA output: %s", string(out))
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
 )
 
@@ -55,7 +56,7 @@ func TestAgentRunnerMultiTurnToolCallingPreservesThoughtSignature(t *testing.T) 
 		BaseURL:        apiSrv.URL,
 	})
 	cli.SetHTTPClient(apiSrv.Client())
-	cli.SetTokenSource(&MetadataTokenProvider{client: metaSrv.Client(), metaURL: metaSrv.URL})
+	cli.SetTokenSource(gcpauth.NewMetadataTokenProviderWithURL(metaSrv.URL, metaSrv.Client()))
 
 	runner := NewAgentRunner(cli)
 	res, err := runner.RunAgentLoop(context.Background(), orchestrator.AgentLoopRequest{

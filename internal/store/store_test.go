@@ -273,3 +273,119 @@ func TestSearchHistoryKoreanEnglishAndPrivacyIsolation(t *testing.T) {
 		t.Fatalf("expected 1 meeting transcript hit, got %+v err=%v", mtgHits, err)
 	}
 }
+
+func TestStoreMigrationsMetricsGoalsApprovalsAndEmails(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "full_crud.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+
+	// Verify PRAGMA user_version reached migration 5 cleanly and reopening is idempotent.
+	var ver int
+	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 5 {
+		t.Fatalf("expected PRAGMA user_version=5, got %d err=%v", ver, err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	st, err = Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+
+	// Runtime state round-trip.
+	if err := st.SetRuntimeValue(ctx, "cursor_key", "42"); err != nil {
+		t.Fatalf("SetRuntimeValue: %v", err)
+	}
+	if v, ok, err := st.GetRuntimeValue(ctx, "cursor_key"); err != nil || !ok || v != "42" {
+		t.Fatalf("GetRuntimeValue: v=%q ok=%v err=%v", v, ok, err)
+	}
+
+	// Processed email deduplication and rollback.
+	first, err := st.MarkEmailProcessed(ctx, "em_001")
+	if err != nil || !first {
+		t.Fatalf("MarkEmailProcessed first: %v %v", first, err)
+	}
+	second, err := st.MarkEmailProcessed(ctx, "em_001")
+	if err != nil || second {
+		t.Fatalf("MarkEmailProcessed dup: %v %v", second, err)
+	}
+	if err := st.UnmarkEmailProcessed(ctx, "em_001"); err != nil {
+		t.Fatalf("UnmarkEmailProcessed: %v", err)
+	}
+	retry, _ := st.MarkEmailProcessed(ctx, "em_001")
+	if !retry {
+		t.Fatal("expected unmarked email to process on retry")
+	}
+
+	// Approvals draft/target update, reopen, and ticket cancel.
+	aprID, err := st.CreateApproval(ctx, Approval{
+		Kind:         "proactive_dm",
+		TargetUserID: 10002,
+		TicketID:     "T1-001",
+		Body:         "Initial draft",
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+	if has, err := st.HasPendingApprovalForTicket(ctx, "proactive_dm", "T1-001"); err != nil || !has {
+		t.Fatalf("HasPendingApprovalForTicket: %v %v", has, err)
+	}
+	if err := st.UpdateApprovalDraft(ctx, aprID, "Updated draft", `{"options":["A","B"]}`); err != nil {
+		t.Fatalf("UpdateApprovalDraft: %v", err)
+	}
+	if err := st.UpdateApprovalTarget(ctx, aprID, -99010, `{"source_ref":"test"}`); err != nil {
+		t.Fatalf("UpdateApprovalTarget: %v", err)
+	}
+	if err := st.DecideApprovalWithReason(ctx, aprID, "approved", 10001, "Approved body", "looks good"); err != nil {
+		t.Fatalf("DecideApprovalWithReason: %v", err)
+	}
+	if err := st.ReopenApproval(ctx, aprID, "Send failed: 400"); err != nil {
+		t.Fatalf("ReopenApproval: %v", err)
+	}
+	reopened, err := st.GetApproval(ctx, aprID)
+	if err != nil || reopened.Status != "pending" || !strings.Contains(reopened.DecisionReason, "Send failed") {
+		t.Fatalf("expected reopened pending approval, got %+v err=%v", reopened, err)
+	}
+	if err := st.CancelPendingApprovalsForTicket(ctx, "T1-001", "resolved elsewhere"); err != nil {
+		t.Fatalf("CancelPendingApprovalsForTicket: %v", err)
+	}
+
+	// Goals CRUD + Meetings CRUD + Metrics.
+	gid, err := st.UpsertGoal(ctx, Goal{Title: "Verify rails", Description: "Confirm custody rule", Priority: 10})
+	if err != nil {
+		t.Fatalf("UpsertGoal: %v", err)
+	}
+	if err := st.UpdateGoalProgress(ctx, gid, "completed", "done", time.Now().UTC()); err != nil {
+		t.Fatalf("UpdateGoalProgress: %v", err)
+	}
+	goals, err := st.ListGoals(ctx, "completed")
+	if err != nil || len(goals) != 1 {
+		t.Fatalf("ListGoals: %+v err=%v", goals, err)
+	}
+	if err := st.UpsertMeeting(ctx, Meeting{
+		UID:        "mtg-recur-1",
+		Summary:    "Weekly Sync",
+		MeetingURL: "https://meet.google.com/abc-defg-hij",
+		StartUTC:   time.Now().UTC().Add(time.Hour),
+		EndUTC:     time.Now().UTC().Add(2 * time.Hour),
+		Status:     "scheduled",
+		RRule:      "FREQ=WEEKLY",
+	}); err != nil {
+		t.Fatalf("UpsertMeeting: %v", err)
+	}
+	if err := st.SetMeetingBotID(ctx, "mtg-recur-1", "bot_r1"); err != nil {
+		t.Fatalf("SetMeetingBotID: %v", err)
+	}
+	recur, err := st.ListRecurringMeetings(ctx)
+	if err != nil || len(recur) != 1 || recur[0].BotID != "bot_r1" {
+		t.Fatalf("ListRecurringMeetings: %+v err=%v", recur, err)
+	}
+	m, err := st.Metrics(ctx)
+	if err != nil || m.Paused {
+		t.Fatalf("Metrics: %+v err=%v", m, err)
+	}
+}

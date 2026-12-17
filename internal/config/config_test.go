@@ -29,6 +29,25 @@ func TestLoadExampleWhitelist(t *testing.T) {
 	if len(w.AdminUsers()) != 1 {
 		t.Fatalf("expected 1 admin, got %d", len(w.AdminUsers()))
 	}
+	if u, ok := w.LookupUser(10001); !ok || u.DisplayName == "" {
+		t.Fatalf("LookupUser(10001) failed: %+v %v", u, ok)
+	}
+	if u, ok := w.LookupEmail("alice@example.com"); !ok || u.TelegramID != 10001 {
+		t.Fatalf("LookupEmail failed: %+v %v", u, ok)
+	}
+	if g, ok := w.LookupSilentGroup(-1001000001); !ok || g.Name == "" {
+		t.Fatalf("LookupSilentGroup failed: %+v %v", g, ok)
+	}
+	w.ApprovalGatedGroups = []GroupChat{{ChatID: -9901, Name: "Working Room", Mode: ModeApprovalGatedPost}}
+	if err := w.Validate(); err != nil {
+		t.Fatalf("Validate with approval group failed: %v", err)
+	}
+	if g, ok := w.LookupApprovalGroup(-9901); !ok || g.Name != "Working Room" {
+		t.Fatalf("LookupApprovalGroup failed: %+v %v", g, ok)
+	}
+	if len(w.ApprovalGroups()) != 1 {
+		t.Fatalf("ApprovalGroups expected 1, got %d", len(w.ApprovalGroups()))
+	}
 }
 
 func TestValidateRejectsUnsafeGroupMode(t *testing.T) {

@@ -138,3 +138,80 @@ func TestClientGetFileAndDownloadVoice(t *testing.T) {
 		t.Fatal("expected ok=false getFile to return error")
 	}
 }
+
+func TestClientGetUpdatesCallbackHTMLFallbackAndMimeInference(t *testing.T) {
+	var sendCalls atomic.Int32
+	var gotCallbackText string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bottest-token/getUpdates":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":[{"update_id":42,"message":{"message_id":1,"chat":{"id":10001,"type":"private"},"from":{"id":10001},"text":"hello"}}]}`))
+		case "/bottest-token/sendMessage":
+			n := sendCalls.Add(1)
+			if n == 1 {
+				http.Error(w, `{"ok":false,"description":"Bad Request: can't parse entities"}`, http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":9}}`))
+		case "/bottest-token/answerCallbackQuery":
+			gotCallbackText = "acked"
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "tg_more.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cli := NewClient("test-token", policy.New(wl, st), st)
+	cli.SetBaseURL(srv.URL)
+
+	updates, err := cli.GetUpdates(context.Background(), 0, 1)
+	if err != nil || len(updates) != 1 || updates[0].UpdateID != 42 {
+		t.Fatalf("GetUpdates: updates=%+v err=%v", updates, err)
+	}
+
+	// HTML parse failure retries once as plain text and succeeds.
+	dec, err := cli.SendMessage(context.Background(), policy.TelegramRequest{
+		ChatID:    10001,
+		Kind:      policy.KindDirectReply,
+		Text:      "<b>Unclosed tag",
+		ParseMode: "HTML",
+	}, nil)
+	if err != nil || !dec.Allow || sendCalls.Load() != 2 {
+		t.Fatalf("expected HTML 400 fallback retry to succeed, dec=%+v calls=%d err=%v", dec, sendCalls.Load(), err)
+	}
+
+	if err := cli.AnswerCallback(context.Background(), "cb_1", "Saved"); err != nil || gotCallbackText != "acked" {
+		t.Fatalf("AnswerCallback: err=%v got=%q", err, gotCallbackText)
+	}
+
+	cases := map[string]string{
+		"documents/memo.pdf":   "application/pdf",
+		"photos/screen.png":    "image/png",
+		"photos/snap.jpg":      "image/jpeg",
+		"documents/deck.pptx":  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+		"documents/spec.docx":  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		"documents/sheet.xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		"documents/notes.md":   "text/markdown",
+		"documents/data.csv":   "text/csv",
+		"voice/clip.oga":       "audio/ogg",
+	}
+	for path, want := range cases {
+		if got := inferTelegramMimeType(path, nil); got != want {
+			t.Fatalf("inferTelegramMimeType(%q)=%q want %q", path, got, want)
+		}
+	}
+}

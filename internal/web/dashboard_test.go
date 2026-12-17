@@ -218,3 +218,111 @@ func TestRenderTelegramPreviewHTMLSanitizesAndFormats(t *testing.T) {
 		t.Fatalf("preview leaked unsafe HTML: %q", got)
 	}
 }
+
+func TestDashboardPauseToggleAndGroupDeliverySubmit(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -99099, Name: "Sandbox Group", Mode: config.ModeApprovalGatedPost, Audience: "Test"},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "dash_extra.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	pol := policy.New(wl, st)
+	tg := &fakeSender{pol: pol}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+	})
+	dash := NewDashboard("tok-xyz", wl, st, orch)
+	mux := http.NewServeMux()
+	dash.Register(mux)
+
+	// Login via ?token= sets cookie.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/?token=tok-xyz", nil))
+	if rec.Code != http.StatusSeeOther || len(rec.Result().Cookies()) == 0 {
+		t.Fatalf("expected 303 with cookie, got %d", rec.Code)
+	}
+	cookie := rec.Result().Cookies()[0]
+
+	// Toggle /runtime/pause on and off.
+	for _, paused := range []string{"true", "false"} {
+		form := url.Values{"csrf": {dash.csrfToken()}, "paused": {paused}}
+		req := httptest.NewRequest(http.MethodPost, "/runtime/pause", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(cookie)
+		r := httptest.NewRecorder()
+		mux.ServeHTTP(r, req)
+		if r.Code != http.StatusSeeOther {
+			t.Fatalf("pause=%s expected 303, got %d", paused, r.Code)
+		}
+	}
+
+	// Approve proactive_dm with delivery_chat_id routing into Sandbox Group.
+	aprID, err := st.CreateApproval(context.Background(), store.Approval{
+		Kind:         "proactive_dm",
+		TargetUserID: 10002,
+		TicketID:     "T1-001",
+		Body:         "Bob, confirm custody rule?",
+		MetadataJSON: `{"options":["Confirmed","Need review"]}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+	form := url.Values{
+		"csrf":             {dash.csrfToken()},
+		"id":               {aprID},
+		"action":           {"approve"},
+		"delivery_chat_id": {"-99099"},
+		"body":             {"Bob, confirm custody rule?"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/approvals/decide", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(cookie)
+	r := httptest.NewRecorder()
+	mux.ServeHTTP(r, req)
+	if r.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 on group delivery approve, got %d", r.Code)
+	}
+	if len(tg.sent) != 1 || tg.sent[0].ChatID != -99099 {
+		t.Fatalf("expected message delivered to group -99099, got %+v", tg.sent)
+	}
+}
+
+func FuzzRenderTelegramPreviewHTML(f *testing.F) {
+	f.Add("<b>Title</b>\n<i>Date</i>\n<blockquote>• <a href=\"https://example.com\">Link</a></blockquote>")
+	f.Add("<script>alert(1)</script><img src=x onerror=alert(1)><a href=\"javascript:void(0)\">bad</a>")
+	f.Fuzz(func(t *testing.T, input string) {
+		got := string(renderTelegramPreviewHTML(input))
+		// Every literal '<' in the rendered HTML must open ONLY an allowlisted safe tag.
+		for i := 0; i < len(got); i++ {
+			if got[i] != '<' {
+				continue
+			}
+			end := strings.IndexByte(got[i:], '>')
+			if end < 0 {
+				t.Fatalf("unclosed literal '<' leaked in preview: %q", got)
+			}
+			tag := strings.ToLower(got[i : i+end+1])
+			switch tag {
+			case "<b>", "</b>", "<i>", "</i>", "<code>", "</code>", "<blockquote>", "</blockquote>", "</a>", "<br>":
+			default:
+				if !(strings.HasPrefix(tag, `<a href="https://`) || strings.HasPrefix(tag, `<a href="http://`)) || !strings.HasSuffix(tag, `" target="_blank" rel="noopener">`) {
+					t.Fatalf("disallowed HTML tag %q leaked from input %q", tag, input)
+				}
+			}
+			i += end
+		}
+	})
+}

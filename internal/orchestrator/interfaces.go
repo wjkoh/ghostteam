@@ -1,0 +1,442 @@
+package orchestrator
+
+import (
+	"context"
+	"fmt"
+	"html"
+	"strings"
+	"time"
+
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/store"
+)
+
+type ContradictionCheck struct {
+	Conflict bool
+	Reason   string
+}
+
+type DecisionGate interface {
+	CheckContradiction(ctx context.Context, chapter, text string) (ContradictionCheck, error)
+}
+
+// RelevanceScorer is an optional extension of DecisionGate that computes calibrated 0..1 relevance
+// scores (e.g. via gemini-decision-2 with zero output tokens) for interest-matched team notifications.
+type RelevanceScorer interface {
+	ScoreInterestRelevance(ctx context.Context, userName, roleProfile string, interests []string, eventSummary string) (float64, error)
+}
+
+// OutreachImportanceScorer evaluates whether a proposed proactive DM or group post is high-signal and
+// critically important enough to interrupt busy teammates (implemented via gemini-decision-2 /decisions).
+type OutreachImportanceScorer interface {
+	ScoreOutreachImportance(ctx context.Context, kind, targetLabel, roleProfile, title, content string) (float64, error)
+}
+
+type DMReplyRequest struct {
+	UserName         string
+	Honorific        string
+	Message          string
+	TicketsSummary   string
+	MeetingsSummary  string
+	GhostbookContext string
+	GhostbookURL     string
+}
+
+type MeetingSummaryRequest struct {
+	Title        string
+	BotID        string
+	Participants []string
+	Transcript   string
+	ChatMessages []store.MeetingChatMessage
+	AudioSaved   bool
+	AudioBytes   int64
+	GhostbookURL string
+}
+
+type MeetingAudioRequest struct {
+	BotID            string
+	Title            string
+	Participants     []string
+	RecallTranscript string
+	BookTOC          string
+	AudioPath        string
+	AudioBytes       []byte
+	AudioGCSURI      string
+	PriorContext     string
+	MimeType         string
+}
+
+// MeetingAudioTranscriber is an optional extension of Synthesizer that ingests raw meeting MP3 audio
+// directly into Gemini (inlineData for short calls, GCS fileData for long calls) for maximum accuracy.
+type MeetingAudioTranscriber interface {
+	TranscribeMeetingAudio(ctx context.Context, req MeetingAudioRequest) (string, error)
+}
+
+// MeetingAudioUploader optionally uploads a raw MP3 to GCS so Cloud Run audio_slice can split very long calls.
+type MeetingAudioUploader interface {
+	UploadMeetingAudio(ctx context.Context, botID, mimeType string, data []byte) (string, error)
+}
+
+// CloudRunResultWaiter optionally polls GCS for a dispatched Cloud Run job's JSON manifest (used by audio_slice fallback).
+type CloudRunResultWaiter interface {
+	ResultBucket() string
+	WaitForResult(ctx context.Context, gsURI string, pollInterval, timeout time.Duration) ([]byte, error)
+}
+
+type OutreachDraftRequest struct {
+	RecipientName      string
+	Honorific          string
+	SeniorityNote      string
+	CurrentTime        string
+	UpcomingMeetings   string
+	TicketTitle        string
+	TicketQuestion     string
+	Chapter            string
+	GhostbookContext   string
+	ScoutFindings      string
+	RecentMeetings     string
+	AdminFeedback      string
+	ExtraGuidance      string
+	Purpose            string // "" (default gap question) | "interest_share" (proactive personalized update)
+	RecipientInterests []string
+	ShareLink          string
+}
+
+type OutreachDraftResult struct {
+	Message   string   `json:"message"`
+	Rationale string   `json:"rationale,omitempty"`
+	Options   []string `json:"options"`
+}
+
+// ProactiveDMMeta stores the fixed one-tap Telegram inline button options and personalized rationale for a proactive_dm approval.
+type ProactiveDMMeta struct {
+	Options        []string `json:"options,omitempty"`
+	Rationale      string   `json:"rationale,omitempty"`
+	RelevanceScore float64  `json:"relevance_score,omitempty"`
+	SourceKind     string   `json:"source_kind,omitempty"`
+	ShareTitle     string   `json:"share_title,omitempty"`
+	ShareLink      string   `json:"share_link,omitempty"`
+}
+
+// GroupPostMeta stores the target group metadata and routing rationale for an approval-gated group_post approval.
+type GroupPostMeta struct {
+	GroupName       string  `json:"group_name,omitempty"`
+	Rationale       string  `json:"rationale,omitempty"`
+	ImportanceScore float64 `json:"importance_score,omitempty"`
+	SourceKind      string  `json:"source_kind,omitempty"`
+	ShareTitle      string  `json:"share_title,omitempty"`
+	ShareLink       string  `json:"share_link,omitempty"`
+}
+
+// GroupRouteRequest asks the synthesizer to pick the single best approval-gated Telegram group (or 0 for none)
+// and draft a clean group update with routing rationale.
+type GroupRouteRequest struct {
+	SourceKind    string
+	Title         string
+	Participants  []string
+	Summary       string
+	LinkURL       string
+	Groups        []config.GroupChat
+	ExtraGuidance string
+}
+
+// GroupRouteResult carries the recommended Telegram group chat ID, routing rationale, and group-ready message.
+type GroupRouteResult struct {
+	ChatID    int64  `json:"chat_id"`
+	Rationale string `json:"rationale"`
+	Message   string `json:"message"`
+}
+
+// GroupRecapRouter is an optional synthesizer capability that selects the right group chat per meeting or release.
+type GroupRecapRouter interface {
+	RouteGroupRecap(ctx context.Context, req GroupRouteRequest, maxChars int) (GroupRouteResult, error)
+}
+
+// AttachmentAnalyzer is an optional multimodal capability that extracts factual content from PDFs, images, and media attachments.
+type AttachmentAnalyzer interface {
+	AnalyzeAttachment(ctx context.Context, data []byte, mimeType, fileName, caption string) (string, error)
+}
+
+// URLFetcher retrieves readable plain text from public http(s) URLs shared in Telegram group chats.
+type URLFetcher interface {
+	FetchURL(ctx context.Context, rawURL string) (string, error)
+}
+
+type Synthesizer interface {
+	SummarizeEmail(ctx context.Context, msg email.InboundEmail, maxChars int) (string, error)
+	SummarizeMeeting(ctx context.Context, req MeetingSummaryRequest, maxChars int) (string, error)
+	DraftOutreach(ctx context.Context, req OutreachDraftRequest, maxChars int) (OutreachDraftResult, error)
+	TranscribeVoice(ctx context.Context, audio []byte, mimeType string) (string, error)
+	ReplyDM(ctx context.Context, req DMReplyRequest, maxChars int) (string, error)
+}
+
+type HeuristicGate struct{}
+
+func (HeuristicGate) CheckContradiction(_ context.Context, _, text string) (ContradictionCheck, error) {
+	lower := strings.ToLower(text)
+	triggers := []string{
+		"pb 등록 필수",
+		"외부 송금이 막힌다",
+		"custody required",
+		"advisory license required",
+		"cannot wire directly",
+	}
+	for _, tr := range triggers {
+		if strings.Contains(lower, tr) {
+			return ContradictionCheck{
+				Conflict: true,
+				Reason:   "potential zero-custody or non-advisory invariant conflict detected",
+			}, nil
+		}
+	}
+	return ContradictionCheck{Conflict: false}, nil
+}
+
+type TemplateSynthesizer struct {
+	BookURL string
+}
+
+func (s TemplateSynthesizer) SummarizeEmail(_ context.Context, msg email.InboundEmail, maxChars int) (string, error) {
+	subj := strings.TrimSpace(msg.Subject)
+	if subj == "" {
+		subj = "Forwarded Document"
+	}
+	summary := fmt.Sprintf("1) Received: %s\n2) Logged with %d attachment(s) for verification.\n3) Full record: %s", subj, len(msg.Attachments), s.BookURL)
+	return truncateRunes(summary, maxChars), nil
+}
+
+func (TemplateSynthesizer) TranscribeVoice(_ context.Context, audio []byte, mimeType string) (string, error) {
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = "audio/ogg"
+	}
+	return fmt.Sprintf("Voice note captured (%d bytes, %s).", len(audio), mimeType), nil
+}
+
+func (s TemplateSynthesizer) ReplyDM(_ context.Context, req DMReplyRequest, maxChars int) (string, error) {
+	url := req.GhostbookURL
+	if url == "" {
+		url = s.BookURL
+	}
+	return truncateRunes(fmt.Sprintf("Recorded. Full context log: %s", url), maxChars), nil
+}
+
+func (s TemplateSynthesizer) DraftOutreach(_ context.Context, req OutreachDraftRequest, maxChars int) (OutreachDraftResult, error) {
+	prefix := strings.TrimSpace(req.Honorific)
+	if prefix == "" {
+		prefix = strings.TrimSpace(req.RecipientName)
+	}
+	msg := fmt.Sprintf("%s, %s", prefix, strings.TrimSpace(req.TicketQuestion))
+	return OutreachDraftResult{
+		Message: truncateRunes(strings.TrimSpace(msg), maxChars),
+		Options: []string{"확인 완료", "추가 확인 필요"},
+	}, nil
+}
+
+func (s TemplateSynthesizer) SummarizeMeeting(_ context.Context, req MeetingSummaryRequest, maxChars int) (string, error) {
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = "Meeting " + req.BotID
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "<b>Meeting Captured · %s</b>\n", html.EscapeString(title))
+	if len(req.Participants) > 0 {
+		fmt.Fprintf(&b, "• Participants: %s\n", html.EscapeString(strings.Join(req.Participants, ", ")))
+	}
+	if req.AudioSaved {
+		fmt.Fprintf(&b, "• Audio MP3 saved (%d KB)\n", (req.AudioBytes+1023)/1024)
+	}
+	if strings.TrimSpace(req.Transcript) != "" {
+		fmt.Fprintf(&b, "• Transcript: %s\n", html.EscapeString(truncateRunes(strings.TrimSpace(req.Transcript), 400)))
+	}
+	if len(req.ChatMessages) > 0 {
+		fmt.Fprintf(&b, "• In-meeting chat messages captured: %d\n", len(req.ChatMessages))
+	}
+	bookURL := req.GhostbookURL
+	if bookURL == "" {
+		bookURL = s.BookURL
+	}
+	if bookURL != "" {
+		fmt.Fprintf(&b, "\n<a href=\"%s\">Open Master Book</a>", html.EscapeString(bookURL))
+	}
+	return truncateRunes(strings.TrimSpace(b.String()), maxChars), nil
+}
+
+// CompileKnowledgeRequest supplies raw meeting, email, or Scout material to the high-thinking Knowledge Compiler.
+type CompileKnowledgeRequest struct {
+	SourceKind     string
+	SourceRef      string
+	Title          string
+	EventDate      string
+	Participants   []string
+	RawContent     string
+	BookTOC        string
+	StyleGuide     string
+	RecentBriefing string
+	TicketsSummary string
+	ExistingDrafts string
+	GhostbookURL   string
+}
+
+// ChapterCreateProposal creates a new standalone chapter (for example a dedicated Appendix G meeting briefing).
+type ChapterCreateProposal struct {
+	Slug       string `json:"slug"`
+	Title      string `json:"title"`
+	ParentSlug string `json:"parent_slug,omitempty"`
+	PartTitle  string `json:"part_title,omitempty"`
+	Risk       string `json:"risk"` // "low" | "high"
+	Citation   string `json:"citation"`
+	Summary    string `json:"summary"`
+	Content    string `json:"content"`
+	TicketID   string `json:"ticket_id,omitempty"`
+}
+
+// ChapterPatchProposal is a structured Master Book update emitted by the Knowledge Compiler.
+type ChapterPatchProposal struct {
+	Chapter  string `json:"chapter"`
+	Risk     string `json:"risk"` // "low" | "high"
+	Citation string `json:"citation"`
+	OldText  string `json:"old_text,omitempty"`
+	NewText  string `json:"new_text"`
+	Summary  string `json:"summary"`
+	TicketID string `json:"ticket_id,omitempty"`
+}
+
+// PrivateNoteProposal is a sensitive, early, or trivial insight routed strictly into GhostTeam private SQLite storage.
+type PrivateNoteProposal struct {
+	Sensitivity string `json:"sensitivity"` // "private_only" | "working_draft" | "candidate_for_book"
+	ChapterHint string `json:"chapter_hint,omitempty"`
+	Content     string `json:"content"`
+}
+
+// PromotedTask is a concrete, high-leverage next task routed to a specific sub-agent role.
+type PromotedTask struct {
+	Role        string `json:"role"` // "scout" | "builder" | "compiler" | "coordinator"
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Priority    int    `json:"priority,omitempty"`
+}
+
+// OpinionConflictProposal captures a strategic disagreement between two stakeholders across meetings,
+// DMs, or Master Book chapters that needs human mediation rather than silent overwriting.
+type OpinionConflictProposal struct {
+	Topic       string `json:"topic"`
+	Chapter     string `json:"chapter"`
+	PositionA   string `json:"position_a"`
+	SourceA     string `json:"source_a"`
+	UserA       string `json:"user_a,omitempty"`
+	PositionB   string `json:"position_b"`
+	SourceB     string `json:"source_b"`
+	UserB       string `json:"user_b,omitempty"`
+	Synthesis   string `json:"synthesis"`
+	AskQuestion string `json:"ask_question,omitempty"`
+}
+
+// OpinionReconciliationMeta is persisted in Approval.MetadataJSON for opinion_reconciliation cards.
+type OpinionReconciliationMeta struct {
+	Topic       string `json:"topic"`
+	Chapter     string `json:"chapter"`
+	PositionA   string `json:"position_a"`
+	SourceA     string `json:"source_a"`
+	UserA       string `json:"user_a,omitempty"`
+	PositionB   string `json:"position_b"`
+	SourceB     string `json:"source_b"`
+	UserB       string `json:"user_b,omitempty"`
+	Synthesis   string `json:"synthesis"`
+	AskQuestion string `json:"ask_question,omitempty"`
+	SourceRef   string `json:"source_ref,omitempty"`
+}
+
+// CompilationResult classifies newly extracted intelligence into Master Book new chapters, chapter patches,
+// private working notes, opinion conflicts, newly resolved tickets, and promoted next tasks for sub-agents.
+type CompilationResult struct {
+	NewChapters      []ChapterCreateProposal   `json:"new_chapters,omitempty"`
+	BookPatches      []ChapterPatchProposal    `json:"book_patches"`
+	PrivateNotes     []PrivateNoteProposal     `json:"private_notes"`
+	OpinionConflicts []OpinionConflictProposal `json:"opinion_conflicts,omitempty"`
+	ResolvedTickets  []string                  `json:"resolved_tickets,omitempty"`
+	PromotedTasks    []PromotedTask            `json:"promoted_tasks,omitempty"`
+	NewGoals         []string                  `json:"new_goals,omitempty"`
+}
+
+// EditorialDraftRequest asks Pass 2 of the editorial Compiler to write pure native Markdown (never JSON-escaped)
+// obeying STYLE_GUIDE and grounded in the full source material plus the live target chapter.
+type EditorialDraftRequest struct {
+	Mode            string // "new_chapter" | "chapter_patch" | "surgical_patch"
+	Slug            string
+	Title           string
+	EventDate       string
+	Participants    []string
+	Summary         string
+	Citation        string
+	BookTOC         string
+	StyleGuide      string
+	RecentBriefing  string
+	ExistingChapter string
+	RawContent      string
+	DraftSeed       string
+	RelatedLinks    []string
+}
+
+// SurgicalPatchResult carries an in-place old_text -> new_text replacement grounded in a live chapter.
+type SurgicalPatchResult struct {
+	OldText string `json:"old_text"`
+	NewText string `json:"new_text"`
+}
+
+// SurgicalPatchWriter is an optional extension of EditorialWriter that integrates new facts directly into
+// existing tables or prose via exact old_text -> new_text replacements rather than stacking bottom subsections.
+type SurgicalPatchWriter interface {
+	DraftSurgicalPatch(ctx context.Context, req EditorialDraftRequest) (SurgicalPatchResult, error)
+}
+
+// EditorialWriter is an optional extension of KnowledgeCompiler that writes native Markdown in Pass 2
+// after reading STYLE_GUIDE and the live target chapter.
+type EditorialWriter interface {
+	DraftChapterMarkdown(ctx context.Context, req EditorialDraftRequest) (string, error)
+}
+
+// KnowledgeCompiler abstracts the gemini-4-neon HIGH reasoning pass for hermetic offline testing.
+type KnowledgeCompiler interface {
+	CompileKnowledge(ctx context.Context, req CompileKnowledgeRequest) (CompilationResult, error)
+}
+
+// NoopCompiler is the deterministic offline fallback when Vertex AI is unconfigured.
+type NoopCompiler struct{}
+
+func (NoopCompiler) CompileKnowledge(_ context.Context, _ CompileKnowledgeRequest) (CompilationResult, error) {
+	return CompilationResult{}, nil
+}
+
+type bookPatchMeta struct {
+	Chapter  string `json:"chapter"`
+	Citation string `json:"citation"`
+	OldText  string `json:"old_text,omitempty"`
+	NewText  string `json:"new_text"`
+	Summary  string `json:"summary"`
+	TicketID string `json:"ticket_id,omitempty"`
+}
+
+// CompileSummary reports the outcome of a Knowledge Compiler pass.
+type CompileSummary struct {
+	AutoPatched      int
+	QueuedPatches    int
+	HaltedPatches    int
+	PrivateNotes     int
+	OpinionConflicts int
+	ResolvedTickets  int
+	NewGoals         int
+	UpdatedChapters  []string
+	UpdatedLinks     []string
+}
+
+// CompileMeta bundles source metadata (including real event date and participant roster) for CompileAndApplyWithMeta.
+type CompileMeta struct {
+	SourceKind   string
+	SourceRef    string
+	OwnerUserID  int64
+	Title        string
+	EventTime    time.Time
+	Participants []string
+	RawContent   string
+}

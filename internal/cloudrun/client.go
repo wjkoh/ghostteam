@@ -11,14 +11,14 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/wjkoh/ghostteam/internal/gcpauth"
 )
 
 const (
-	defaultRegion      = "us-west1"
-	defaultMetadataURL = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
-	maxResponseBytes   = 1 << 20
+	defaultRegion    = "us-west1"
+	maxResponseBytes = 1 << 20
 )
 
 var (
@@ -33,6 +33,7 @@ type Config struct {
 	JobName      string
 	ResultBucket string
 	BaseURL      string // Optional override for hermetic HTTP tests.
+	GCSBaseURL   string // Optional GCS JSON API override for hermetic HTTP tests.
 }
 
 // ConfigFromEnv loads Cloud Run Jobs configuration from environment variables.
@@ -69,6 +70,10 @@ func (c Config) normalized() Config {
 	if c.BaseURL == "" {
 		c.BaseURL = "https://run.googleapis.com"
 	}
+	c.GCSBaseURL = strings.TrimRight(strings.TrimSpace(c.GCSBaseURL), "/")
+	if c.GCSBaseURL == "" {
+		c.GCSBaseURL = "https://storage.googleapis.com"
+	}
 	return c
 }
 
@@ -101,9 +106,7 @@ type JobRunner interface {
 var _ JobRunner = (*Client)(nil)
 
 // TokenSource mints OAuth2 Bearer tokens for keyless GCP API calls.
-type TokenSource interface {
-	Token(ctx context.Context) (string, error)
-}
+type TokenSource = gcpauth.TokenSource
 
 // Client dispatches Cloud Run Jobs v2 via keyless GCE workload identity.
 type Client struct {
@@ -117,7 +120,7 @@ func NewClient(cfg Config) *Client {
 	return &Client{
 		cfg:    cfg.normalized(),
 		http:   &http.Client{Timeout: 25 * time.Second},
-		tokens: &metadataTokenProvider{client: &http.Client{Timeout: 3 * time.Second}, metaURL: defaultMetadataURL},
+		tokens: gcpauth.NewMetadataTokenProvider(),
 	}
 }
 
@@ -246,8 +249,9 @@ func (c *Client) ReadGCSResult(ctx context.Context, gsURI string) ([]byte, error
 	if err != nil {
 		return nil, fmt.Errorf("cloudrun gcs auth: %w", err)
 	}
-	endpoint := fmt.Sprintf("https://storage.googleapis.com/storage/v1/b/%s/o/%s?alt=media",
-		url.PathEscape(bucket), url.PathEscape(obj))
+	gcsBase := c.cfg.normalized().GCSBaseURL
+	endpoint := fmt.Sprintf("%s/storage/v1/b/%s/o/%s?alt=media",
+		gcsBase, url.PathEscape(bucket), url.PathEscape(obj))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -300,55 +304,4 @@ func (c *Client) WaitForResult(ctx context.Context, gsURI string, pollInterval, 
 		case <-time.After(pollInterval):
 		}
 	}
-}
-
-type metadataTokenProvider struct {
-	mu      sync.Mutex
-	token   string
-	expiry  time.Time
-	client  *http.Client
-	metaURL string
-}
-
-func (p *metadataTokenProvider) Token(ctx context.Context) (string, error) {
-	p.mu.Lock()
-	if p.token != "" && time.Now().Add(2*time.Minute).Before(p.expiry) {
-		tok := p.token
-		p.mu.Unlock()
-		return tok, nil
-	}
-	p.mu.Unlock()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.metaURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Metadata-Flavor", "Google")
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("metadata token status %d", resp.StatusCode)
-	}
-	var parsed struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int    `json:"expires_in"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&parsed); err != nil || parsed.AccessToken == "" {
-		return "", errors.New("invalid metadata token payload")
-	}
-	ttl := time.Duration(parsed.ExpiresIn) * time.Second
-	if ttl <= 0 {
-		ttl = 30 * time.Minute
-	}
-	p.mu.Lock()
-	p.token = parsed.AccessToken
-	p.expiry = time.Now().Add(ttl)
-	p.mu.Unlock()
-	return parsed.AccessToken, nil
 }

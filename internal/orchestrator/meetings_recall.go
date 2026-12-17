@@ -1,0 +1,525 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wjkoh/ghostteam/internal/calendar"
+	"github.com/wjkoh/ghostteam/internal/cloudrun"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/recall"
+	"github.com/wjkoh/ghostteam/internal/store"
+)
+
+func (o *Orchestrator) ScheduleUpcomingRecurringBots(ctx context.Context, now time.Time, horizon time.Duration) (int, error) {
+	if o.recall == nil {
+		return 0, nil
+	}
+	if paused, err := o.store.IsPaused(ctx); err != nil {
+		return 0, err
+	} else if paused {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if horizon <= 0 {
+		horizon = 48 * time.Hour
+	}
+
+	series, err := o.store.ListRecurringMeetings(ctx)
+	if err != nil {
+		return 0, err
+	}
+	scheduled := 0
+	from := now.Add(2 * time.Minute)
+	to := now.Add(horizon)
+
+	for _, master := range series {
+		if strings.TrimSpace(master.RawICS) == "" || strings.TrimSpace(master.MeetingURL) == "" {
+			continue
+		}
+		ev, err := calendar.ParseICS(master.RawICS)
+		if err != nil {
+			continue
+		}
+		if ev.MeetingURL == "" {
+			ev.MeetingURL = master.MeetingURL
+		}
+		for _, occ := range ev.ExpandOccurrences(from, to) {
+			occKey := occ.InstanceKey()
+			if existing, err := o.store.GetMeeting(ctx, occKey); err == nil {
+				if existing.Status == "cancelled" || existing.Status == "scheduled" || existing.Status == "pending_approval" {
+					continue
+				}
+			}
+			joinAt := occ.StartUTC.UTC().Add(-1 * time.Minute)
+			bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
+				MeetingURL: ev.MeetingURL,
+				JoinAt:     &joinAt,
+				Metadata: map[string]string{
+					"team_id":     o.wl.TeamID,
+					"meeting_uid": occKey,
+					"organizer":   master.OrganizerEmail,
+				},
+			})
+			if err != nil {
+				o.log.Warn("recurring recall schedule failed", "uid", occKey, "err", err)
+				continue
+			}
+			_ = o.store.UpsertMeeting(ctx, store.Meeting{
+				UID:            occKey,
+				Sequence:       occ.Sequence,
+				Method:         calendar.MethodRequest,
+				Summary:        occ.Summary,
+				OrganizerEmail: master.OrganizerEmail,
+				Attendees:      occ.Attendees,
+				Location:       occ.Location,
+				MeetingURL:     ev.MeetingURL,
+				StartUTC:       occ.StartUTC,
+				EndUTC:         occ.EndUTC,
+				Status:         "scheduled",
+				RSVPStatus:     calendar.PartStatAccepted,
+				BotID:          bot.ID,
+			})
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				EventType: "meeting_bot_scheduled",
+				AfterText: fmt.Sprintf("bot_id=%s uid=%s url=%s join_at=%s", bot.ID, occKey, ev.MeetingURL, joinAt.Format(time.RFC3339)),
+				Decision:  "scheduled",
+			})
+			scheduled++
+		}
+	}
+	return scheduled, nil
+}
+
+func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.WebhookEvent) error {
+	_, _ = o.store.RecordEvent(ctx, store.Event{
+		Channel:     "recall",
+		Direction:   "inbound",
+		PayloadJSON: ev.RawPayload,
+	})
+	if strings.TrimSpace(ev.BotID) == "" {
+		return nil
+	}
+	botLockAny, _ := o.botLocks.LoadOrStore(ev.BotID, &sync.Mutex{})
+	botLock := botLockAny.(*sync.Mutex)
+	botLock.Lock()
+	defer botLock.Unlock()
+
+	meetingUID := ""
+	if ev.Metadata != nil {
+		meetingUID = strings.TrimSpace(ev.Metadata["meeting_uid"])
+	}
+	title := ""
+	if meetingUID != "" {
+		if mtg, err := o.store.GetMeeting(ctx, meetingUID); err == nil && strings.TrimSpace(mtg.Summary) != "" {
+			title = strings.TrimSpace(mtg.Summary)
+		}
+	}
+
+	existingArt, _ := o.store.GetMeetingArtifact(ctx, ev.BotID)
+	audioPath := existingArt.AudioPath
+	audioBytes := existingArt.AudioBytes
+
+	if ev.AudioURL != "" && audioPath == "" && o.mediaDir != "" && o.recall != nil && isSafeMediaToken(ev.BotID) {
+		if mp3, err := o.recall.DownloadMedia(ctx, ev.AudioURL, 128<<20); err == nil && len(mp3) > 0 {
+			if savedPath, wErr := saveMediaAtomic(o.mediaDir, ev.BotID+".mp3", mp3); wErr == nil {
+				audioPath = savedPath
+				audioBytes = int64(len(mp3))
+				o.log.Info("saved meeting mixed audio mp3", "bot_id", ev.BotID, "bytes", audioBytes)
+			} else {
+				o.log.Warn("failed to persist meeting audio mp3", "bot_id", ev.BotID, "err", wErr)
+			}
+		} else if err != nil {
+			o.log.Warn("failed to download meeting audio mp3", "bot_id", ev.BotID, "err", err)
+		}
+	}
+
+	storeChats := make([]store.MeetingChatMessage, 0, len(ev.ChatMessages))
+	for _, c := range ev.ChatMessages {
+		storeChats = append(storeChats, store.MeetingChatMessage{
+			Sender:    c.Sender,
+			Text:      c.Text,
+			To:        c.To,
+			Timestamp: c.Timestamp,
+		})
+	}
+
+	inboundTranscript := strings.TrimSpace(ev.Transcript)
+	if existingArt.AudioTranscribedAt != "" {
+		inboundTranscript = ""
+	}
+	art, err := o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:        ev.BotID,
+		MeetingUID:   meetingUID,
+		Title:        title,
+		Transcript:   inboundTranscript,
+		ChatMessages: storeChats,
+		Participants: ev.Participants,
+		AudioURL:     ev.AudioURL,
+		AudioPath:    audioPath,
+		AudioBytes:   audioBytes,
+		LastEvent:    ev.Event,
+	})
+	if err != nil {
+		return err
+	}
+
+	if ev.AudioURL != "" || len(storeChats) > 0 || strings.TrimSpace(ev.Transcript) != "" {
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			EventType:  "meeting_media_captured",
+			BeforeText: fmt.Sprintf("bot_id=%s event=%s", ev.BotID, ev.Event),
+			AfterText:  fmt.Sprintf("audio_url=%v audio_saved=%v audio_bytes=%d transcript_chars=%d chat_msgs=%d participants=%d", art.AudioURL != "", art.AudioPath != "", art.AudioBytes, len(art.Transcript), len(art.ChatMessages), len(art.Participants)),
+			Decision:   "captured",
+		})
+	}
+
+	// Direct multimodal MP3 audio ingestion via Gemini 4 Neon (highest accuracy for Korean/English jargon).
+	// Wait until Recall's speaker draft is present OR recording.done/bot.done arrives so speaker names anchor cleanly.
+	if art.AudioPath != "" && art.AudioTranscribedAt == "" &&
+		(strings.TrimSpace(art.Transcript) != "" || ev.Event == "recording.done" || ev.Event == "bot.done") {
+		if audioLLM, ok := o.synth.(MeetingAudioTranscriber); ok {
+			if mp3Bytes, rErr := os.ReadFile(art.AudioPath); rErr == nil && len(mp3Bytes) > 0 {
+				var toc string
+				if o.book != nil {
+					if t, tErr := o.book.TableOfContents(ctx); tErr == nil {
+						toc = truncateRunes(strings.TrimSpace(t), 2000)
+					}
+				}
+				req := MeetingAudioRequest{
+					BotID:            art.BotID,
+					Title:            art.Title,
+					Participants:     art.Participants,
+					RecallTranscript: art.Transcript,
+					BookTOC:          toc,
+					AudioPath:        art.AudioPath,
+					AudioBytes:       mp3Bytes,
+					MimeType:         "audio/mpeg",
+				}
+				var refined string
+				var aErr error
+				// Calls > 64 MiB (~75 min) go straight to 20-minute ffmpeg slicing via Cloud Run; shorter calls try single-shot first with automatic slice fallback on error.
+				const autoSliceThresholdBytes = 64 << 20
+				if len(mp3Bytes) > autoSliceThresholdBytes {
+					refined, aErr = o.transcribeViaCloudRunSlices(ctx, audioLLM, req)
+					if aErr != nil {
+						refined, aErr = audioLLM.TranscribeMeetingAudio(ctx, req)
+					}
+				} else {
+					refined, aErr = audioLLM.TranscribeMeetingAudio(ctx, req)
+					if aErr != nil {
+						if sliced, sErr := o.transcribeViaCloudRunSlices(ctx, audioLLM, req); sErr == nil && strings.TrimSpace(sliced) != "" {
+							refined, aErr = sliced, nil
+						}
+					}
+				}
+				if aErr == nil && strings.TrimSpace(refined) != "" {
+					art, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+						BotID:              ev.BotID,
+						Transcript:         strings.TrimSpace(refined),
+						AudioTranscribedAt: time.Now().UTC().Format(time.RFC3339),
+					})
+					_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+						EventType:  "meeting_audio_llm_transcribed",
+						BeforeText: fmt.Sprintf("bot_id=%s audio_bytes=%d", ev.BotID, len(mp3Bytes)),
+						AfterText:  fmt.Sprintf("transcript_chars=%d", len(art.Transcript)),
+						Decision:   "transcribed_from_audio",
+					})
+					o.log.Info("transcribed meeting mp3 directly with multimodal llm", "bot_id", ev.BotID, "audio_bytes", len(mp3Bytes), "transcript_chars", len(art.Transcript))
+				} else if aErr != nil {
+					o.log.Warn("multimodal meeting audio transcription fallback to recall transcript", "bot_id", ev.BotID, "err", aErr)
+				}
+			}
+		}
+	}
+
+	// Run invariant contradiction gate once we have transcript or chat text.
+	combinedText := buildArtifactGateText(art)
+	if combinedText != "" && !art.ConflictChecked {
+		check, err := o.gate.CheckContradiction(ctx, "", combinedText)
+		if err != nil {
+			return err
+		}
+		art, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+			BotID:           ev.BotID,
+			ConflictChecked: true,
+		})
+		if check.Conflict {
+			label := art.Title
+			if label == "" {
+				label = "Meeting Transcript (" + ev.BotID + ")"
+			}
+			return o.escalateConflict(ctx, config.User{DisplayName: label}, "", combinedText, check.Reason)
+		}
+	}
+
+	// Send one concise Telegram HTML recap to pilot_admin once meaningful artifacts arrive.
+	shouldNotify := art.NotifiedAt == "" &&
+		(strings.TrimSpace(art.Transcript) != "" ||
+			len(art.ChatMessages) > 0 ||
+			(ev.Event == "recording.done" && (art.AudioPath != "" || art.AudioURL != "")))
+	if !shouldNotify {
+		return nil
+	}
+
+	recap, sErr := o.synth.SummarizeMeeting(ctx, MeetingSummaryRequest{
+		Title:        art.Title,
+		BotID:        art.BotID,
+		Participants: art.Participants,
+		Transcript:   art.Transcript,
+		ChatMessages: art.ChatMessages,
+		AudioSaved:   art.AudioPath != "",
+		AudioBytes:   art.AudioBytes,
+		GhostbookURL: o.wl.GhostbookURL,
+	}, o.directReplyLimit())
+	if sErr != nil || strings.TrimSpace(recap) == "" {
+		o.log.Warn("meeting summary synthesis fallback", "bot_id", ev.BotID, "err", sErr)
+		recap, _ = (TemplateSynthesizer{BookURL: o.wl.GhostbookURL}).SummarizeMeeting(ctx, MeetingSummaryRequest{
+			Title:        art.Title,
+			BotID:        art.BotID,
+			Participants: art.Participants,
+			Transcript:   art.Transcript,
+			ChatMessages: art.ChatMessages,
+			AudioSaved:   art.AudioPath != "",
+			AudioBytes:   art.AudioBytes,
+			GhostbookURL: o.wl.GhostbookURL,
+		}, o.directReplyLimit())
+	}
+
+	_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:      ev.BotID,
+		Summary:    recap,
+		NotifiedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	o.notifyAdminsHTML(ctx, recap)
+
+	// Run the HIGH-thinking Knowledge Compiler once per completed meeting to update private working memory
+	// and apply hybrid Master Book patches (auto-patch low-risk cited facts; 1-tap approval for major edits).
+	if art.CompiledAt == "" && combinedText != "" && o.compiler != nil {
+		var updatedChapters []string
+		var updatedLinks []string
+		eventTime := art.CreatedAt
+		if eventTime.IsZero() {
+			eventTime = time.Now().UTC()
+		}
+		if cRes, cErr := o.CompileAndApplyWithMeta(ctx, CompileMeta{
+			SourceKind:   "meeting",
+			SourceRef:    ev.BotID,
+			OwnerUserID:  0,
+			Title:        art.Title,
+			EventTime:    eventTime,
+			Participants: art.Participants,
+			RawContent:   combinedText,
+		}); cErr == nil {
+			updatedChapters = cRes.UpdatedChapters
+			updatedLinks = cRes.UpdatedLinks
+			_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+				BotID:      ev.BotID,
+				CompiledAt: time.Now().UTC().Format(time.RFC3339),
+			})
+			if cRes.AutoPatched > 0 || cRes.PrivateNotes > 0 || cRes.QueuedPatches > 0 {
+				o.log.Info("post-meeting knowledge compilation complete",
+					"bot_id", ev.BotID,
+					"auto_patched", cRes.AutoPatched,
+					"queued_patches", cRes.QueuedPatches,
+					"private_notes", cRes.PrivateNotes,
+				)
+			}
+		} else {
+			o.log.Warn("post-meeting knowledge compilation failed", "bot_id", ev.BotID, "err", cErr)
+		}
+		// Only attach a Master Book URL when this meeting actually updated at least one chapter.
+		shareLink := ""
+		var chapterLinksNote string
+		if len(updatedLinks) > 0 {
+			shareLink = updatedLinks[0]
+			chapterLinksNote = "\nRelated Master Book pages and sections: " + strings.Join(updatedLinks, ", ")
+		} else if len(updatedChapters) > 0 {
+			shareLink = o.chapterURL(updatedChapters[0])
+			var urls []string
+			for _, slug := range updatedChapters {
+				urls = append(urls, o.chapterURL(slug))
+			}
+			chapterLinksNote = "\nRelated Master Book pages: " + strings.Join(urls, ", ")
+		}
+		o.NotifyInterestedTeammatesExcluding(ctx, "meeting_recap", "mtg:"+ev.BotID,
+			art.Title, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 1600), shareLink, art.Participants)
+		o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+ev.BotID,
+			art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)
+	}
+	return nil
+}
+
+func (o *Orchestrator) transcribeViaCloudRunSlices(ctx context.Context, audioLLM MeetingAudioTranscriber, req MeetingAudioRequest) (string, error) {
+	if o.cloudrun == nil || len(req.AudioBytes) == 0 {
+		return "", errors.New("audio slice fallback unavailable")
+	}
+	uploader, okUp := o.synth.(MeetingAudioUploader)
+	waiter, okWait := o.cloudrun.(CloudRunResultWaiter)
+	if !okUp || !okWait || strings.TrimSpace(waiter.ResultBucket()) == "" {
+		return "", errors.New("audio slice fallback missing gcs uploader or result waiter")
+	}
+	srcURI, err := uploader.UploadMeetingAudio(ctx, req.BotID, req.MimeType, req.AudioBytes)
+	if err != nil {
+		return "", err
+	}
+	bucket := waiter.ResultBucket()
+	outPrefix := fmt.Sprintf("gs://%s/media/slices/%s", bucket, req.BotID)
+	payloadBytes, _ := json.Marshal(map[string]any{
+		"source_gcs_uri":    srcURI,
+		"output_gcs_prefix": outPrefix,
+		"segment_seconds":   1200,
+	})
+	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+		TaskID:      "slice_" + req.BotID,
+		Kind:        "audio_slice",
+		PayloadJSON: string(payloadBytes),
+	})
+	if err != nil {
+		return "", err
+	}
+	rawRes, err := waiter.WaitForResult(ctx, exec.ResultGCSURI, 5*time.Second, 3*time.Minute)
+	if err != nil {
+		return "", err
+	}
+	var manifest struct {
+		Status string   `json:"status"`
+		Slices []string `json:"slices"`
+	}
+	if err := json.Unmarshal(rawRes, &manifest); err != nil || len(manifest.Slices) == 0 {
+		return "", fmt.Errorf("audio slice manifest empty or invalid")
+	}
+	var stitched strings.Builder
+	var rollingTail string
+	for i, sliceURI := range manifest.Slices {
+		sliceReq := req
+		sliceReq.AudioBytes = nil
+		sliceReq.AudioGCSURI = sliceURI
+		sliceReq.PriorContext = rollingTail
+		partText, err := audioLLM.TranscribeMeetingAudio(ctx, sliceReq)
+		if err != nil {
+			return "", fmt.Errorf("slice %d (%s): %w", i, sliceURI, err)
+		}
+		partText = strings.TrimSpace(partText)
+		if partText == "" {
+			continue
+		}
+		if stitched.Len() > 0 {
+			stitched.WriteByte('\n')
+		}
+		stitched.WriteString(partText)
+		runes := []rune(partText)
+		if len(runes) > 1200 {
+			rollingTail = string(runes[len(runes)-1200:])
+		} else {
+			rollingTail = partText
+		}
+	}
+	o.log.Info("transcribed meeting via cloudrun ffmpeg audio_slice fallback",
+		"bot_id", req.BotID, "slices", len(manifest.Slices), "transcript_chars", stitched.Len())
+	return stitched.String(), nil
+}
+
+func buildArtifactGateText(art store.MeetingArtifact) string {
+	var b strings.Builder
+	if strings.TrimSpace(art.Transcript) != "" {
+		b.WriteString(strings.TrimSpace(art.Transcript))
+	}
+	for _, c := range art.ChatMessages {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "[Chat %s] %s", c.Sender, c.Text)
+	}
+	return b.String()
+}
+
+func isSafeMediaToken(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func saveMediaAtomic(dir, filename string, data []byte) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	target := filepath.Join(dir, filename)
+	tmp := target + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return target, nil
+}
+
+func (o *Orchestrator) ReconcileCompletedBots(ctx context.Context, now time.Time) (int, error) {
+	if o.recall == nil {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	meetings, err := o.store.ListMeetings(ctx, "scheduled")
+	if err != nil {
+		return 0, err
+	}
+	reconciled := 0
+	cutoffOld := now.Add(-24 * time.Hour)
+	for _, m := range meetings {
+		if strings.TrimSpace(m.BotID) == "" || m.StartUTC.IsZero() {
+			continue
+		}
+		if m.StartUTC.After(now) || m.StartUTC.Before(cutoffOld) {
+			continue
+		}
+		art, artErr := o.store.GetMeetingArtifact(ctx, m.BotID)
+		if artErr == nil && art.NotifiedAt != "" && (art.AudioPath != "" || art.AudioURL == "") {
+			continue
+		}
+		ev, err := o.recall.FetchArtifacts(ctx, m.BotID)
+		if err != nil {
+			o.log.Warn("recall fallback reconcile fetch failed", "bot_id", m.BotID, "err", err)
+			continue
+		}
+		hasPayload := strings.TrimSpace(ev.Transcript) != "" ||
+			ev.AudioURL != "" ||
+			len(ev.ChatMessages) > 0 ||
+			ev.StatusCode == "done"
+		if !hasPayload {
+			continue
+		}
+		if ev.Metadata == nil {
+			ev.Metadata = map[string]string{"meeting_uid": m.UID}
+		} else if ev.Metadata["meeting_uid"] == "" {
+			ev.Metadata["meeting_uid"] = m.UID
+		}
+		if ev.StatusCode == "done" {
+			ev.Event = "recording.done"
+		}
+		if err := o.HandleRecallWebhook(ctx, ev); err != nil {
+			o.log.Warn("recall fallback reconcile process failed", "bot_id", m.BotID, "err", err)
+			continue
+		}
+		reconciled++
+	}
+	return reconciled, nil
+}

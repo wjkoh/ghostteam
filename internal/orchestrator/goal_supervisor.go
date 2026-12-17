@@ -1,0 +1,461 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/scout"
+	"github.com/wjkoh/ghostteam/internal/store"
+)
+
+type SupervisorResult struct {
+	GoalsWorked     int
+	PromptedForGoal bool
+	QueuedApprovals int
+	CompiledPatches int
+	BookCommits     int
+	PromotedGoals   int
+	GroupDigests    int
+}
+
+// RunSupervisorTick executes one 24/7 autonomous goal-seeking cycle across bounded parallel role workers
+// (Book Guardian, Scout, HIGH-thinking Compiler, and approval-gated Coordinator). Global /pause halts all work fail-closed.
+func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (SupervisorResult, error) {
+	var res SupervisorResult
+	if paused, err := o.store.IsPaused(ctx); err != nil {
+		return res, err
+	} else if paused {
+		return res, policy.ErrSystemPaused
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	// Step 0: Change-triggered Master Book Guardian checks for new human commits (zero LLM spend when idle),
+	// resolves newly answered gaps, catches contradictions, and promotes fresh ideas into sub-agent goals.
+	if gRes, gErr := o.RunBookGuardian(ctx); gErr == nil {
+		res.BookCommits = gRes.CommitsInspected
+		res.PromotedGoals = gRes.PromotedGoals
+		res.CompiledPatches += gRes.SyncedPatches
+	} else if !errors.Is(gErr, policy.ErrSystemPaused) {
+		o.log.Warn("book guardian check error", "err", gErr)
+	}
+
+	// Step 0b: Passive Group Digest Sweep batches new substantive human messages across both silent_observer_only
+	// and approval_gated_post rooms into private working memory and the Knowledge Compiler (strictly zero group replies).
+	if digested, compiled, dErr := o.RunPassiveGroupDigestSweep(ctx, now); dErr == nil {
+		res.GroupDigests = digested
+		res.CompiledPatches += compiled
+	} else if !errors.Is(dErr, policy.ErrSystemPaused) {
+		o.log.Warn("passive group digest sweep error", "err", dErr)
+	}
+
+	// Ensure open /board gap tickets are represented in the persistent goal queue.
+	tickets, _ := o.store.ListAllTickets(ctx)
+	existingGoals, err := o.store.ListGoals(ctx, "")
+	if err != nil {
+		return res, err
+	}
+	goalByTicket := make(map[string]store.Goal)
+	for _, g := range existingGoals {
+		if g.TicketID != "" {
+			goalByTicket[g.TicketID] = g
+		}
+	}
+	for _, t := range tickets {
+		g, exists := goalByTicket[t.ID]
+		if t.Status == "resolved" {
+			if exists && g.Status != "completed" {
+				_ = o.store.UpdateGoalProgress(ctx, g.ID, "completed", "ticket resolved", now)
+			}
+			continue
+		}
+		if !exists {
+			var owner int64
+			if len(t.Owners) > 0 {
+				owner = t.Owners[0]
+			}
+			_, _ = o.store.UpsertGoal(ctx, store.Goal{
+				ID:          "goal_" + strings.ToLower(t.ID),
+				Title:       t.Title,
+				Description: t.Question,
+				TicketID:    t.ID,
+				Priority:    50,
+				Status:      "active",
+				OwnerUserID: owner,
+			})
+		}
+	}
+
+	activeGoals, err := o.store.ListGoals(ctx, "active")
+	if err != nil {
+		return res, err
+	}
+
+	// If no active goals exist, proactively ask pilot_admin for the next priority goal (at most once per 24h in daytime).
+	if len(activeGoals) == 0 {
+		prompted := o.maybePromptAdminForGoal(ctx, now)
+		res.PromptedForGoal = prompted
+		return res, nil
+	}
+
+	// Select up to 2 goals not worked in the last 30 minutes and run Scout + Compiler + Coordinator in parallel.
+	var batch []store.Goal
+	for _, g := range activeGoals {
+		if !g.LastWorkedAt.IsZero() && now.Sub(g.LastWorkedAt) < 30*time.Minute {
+			continue
+		}
+		batch = append(batch, g)
+		if len(batch) >= 2 {
+			break
+		}
+	}
+	if len(batch) == 0 {
+		return res, nil
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, g := range batch {
+		goal := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			worked, queued, compiled := o.workSingleGoal(ctx, goal, now)
+			mu.Lock()
+			if worked {
+				res.GoalsWorked++
+			}
+			res.QueuedApprovals += queued
+			res.CompiledPatches += compiled
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return res, nil
+}
+
+const passiveGroupDigestCursorKey = "passive_group_digest_rowid"
+
+// RunPassiveGroupDigestSweep reads newly observed inbound Telegram group messages past the stored rowid cursor,
+// filters out service events and trivial acknowledgments, batches substantive discussions per room into private
+
+func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now time.Time) (worked bool, queuedApprovals int, compiledPatches int) {
+	notes := goal.Notes
+	var scoutText strings.Builder
+
+	// 1. Multi-turn Research & Execution Agent (gemini-4-neon HIGH + native/MCP tools), falling back to fixed Scout pass offline.
+	if findings, turns, calls, usedLoop := o.runGoalWithAgentLoop(ctx, goal, now); usedLoop {
+		if findings != "" {
+			scoutText.WriteString(findings)
+			scoutText.WriteByte('\n')
+		}
+		notes = fmt.Sprintf("agent_loop turns=%d tools=%d", turns, len(calls))
+	} else if o.scout != nil {
+		query := strings.TrimSpace(goal.Title + " " + goal.Description)
+		var providers []string
+		if o.scout.BrightDataEnabled() {
+			providers = []string{scout.ProviderBrightData}
+		}
+		dossier, err := o.scout.PrecheckAndEnrich(ctx, query, providers)
+		if err == nil {
+			for _, f := range dossier.Findings {
+				fmt.Fprintf(&scoutText, "[%s] %s: %s\n", f.Provider, f.SourceURL, truncateRunes(f.Summary, 400))
+			}
+			notes = fmt.Sprintf("scout_findings=%d spend=$%.2f budget_exhausted=%v", len(dossier.Findings), dossier.DailySpendUSD, dossier.BudgetExhausted)
+		}
+	}
+
+	// 2. Compiler sub-agent (gemini-4-neon HIGH): store working notes and apply hybrid Master Book updates.
+	if scoutText.Len() > 0 && o.compiler != nil {
+		if cRes, err := o.CompileAndApply(ctx, "scout_research", goal.ID, 0, goal.Title, scoutText.String()); err == nil {
+			compiledPatches += cRes.AutoPatched + cRes.QueuedPatches
+		}
+	}
+
+	// 3. Coordinator sub-agent (approval-gated per pilot_admin preference):
+	// if linked to an open ticket with an owner and no pending approval yet, queue a 1-tap approval to pilot_admin.
+	nextStatus := "active"
+	if goal.TicketID != "" {
+		t, err := o.store.GetTicket(ctx, goal.TicketID)
+		if err == nil && t.Status == "resolved" {
+			nextStatus = "completed"
+		} else if err == nil && t.Status == "open" && len(t.Owners) > 0 {
+			targetID := t.Owners[0]
+			if user, ok := o.wl.LookupUser(targetID); ok && user.Tier != config.TierNeverDM && user.Tier != config.TierPilotAdmin {
+				if o.hasUpcomingMatchingMeeting(ctx, t.Title, now) {
+					notes = strings.TrimSpace(notes + " deferred: matching meeting still upcoming")
+				} else {
+					hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "proactive_dm", t.ID)
+					if !hasPending {
+						impScore, impOK := o.checkOutreachImportance(ctx, "gap_dm", user.DisplayName, formatUserRoleProfile(user), t.Title, t.Question+"\n"+scoutText.String())
+						if !impOK {
+							notes = strings.TrimSpace(fmt.Sprintf("%s skipped_low_importance(p=%.2f<%.2f)", notes, impScore, o.outreachThreshold()))
+							_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+								TicketID:   t.ID,
+								ActorID:    targetID,
+								EventType:  "outreach_skipped_low_importance",
+								BeforeText: t.Title,
+								AfterText:  fmt.Sprintf("p=%.2f threshold=%.2f", impScore, o.outreachThreshold()),
+								Decision:   "skipped",
+							})
+						} else {
+							draft := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
+							if o.canAutoSendProactiveDM(user) && o.tg != nil {
+								markup := buildOutreachMarkup("auto_"+t.ID, draft.Options)
+								if dec, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+									ChatID:          targetID,
+									Kind:            policy.KindProactiveQuestion,
+									Text:            draft.Message,
+									AdminPreApprove: true,
+								}, markup); sErr == nil && dec.Allow {
+									_ = o.store.UpdateTicketStatus(ctx, t.ID, "awaiting_reply", "")
+									o.notifyAdminsInfo(ctx, fmt.Sprintf("[Auto-Sent Working-Level DM p=%.2f -> %s] %s", impScore, user.DisplayName, truncateRunes(draft.Message, 160)))
+									nextStatus = "blocked_human"
+									notes = strings.TrimSpace(notes + " auto_sent_working_level_dm")
+								}
+							} else {
+								metaBytes, _ := json.Marshal(ProactiveDMMeta{
+									Options:        draft.Options,
+									RelevanceScore: impScore,
+									Rationale:      fmt.Sprintf("High-importance core blocker (decision score p=%.2f >= %.2f).", impScore, o.outreachThreshold()),
+								})
+								if aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
+									Kind:         "proactive_dm",
+									TargetUserID: targetID,
+									TicketID:     t.ID,
+									Body:         draft.Message,
+									MetadataJSON: string(metaBytes),
+								}); aErr == nil {
+									o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Outreach Draft (p=%.2f) -> %s", impScore, user.DisplayName), draft.Message)
+									queuedApprovals++
+									nextStatus = "blocked_human"
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	_ = o.store.UpdateGoalProgress(ctx, goal.ID, nextStatus, notes, now)
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		TicketID:  goal.TicketID,
+		EventType: "supervisor_goal_cycle",
+		AfterText: fmt.Sprintf("goal=%s status=%s %s", goal.ID, nextStatus, notes),
+		Decision:  nextStatus,
+	})
+	return true, queuedApprovals, compiledPatches
+}
+
+func (o *Orchestrator) maybePromptAdminForGoal(ctx context.Context, now time.Time) bool {
+	if o.tg == nil {
+		return false
+	}
+	if lastRaw, ok, _ := o.store.GetRuntimeValue(ctx, "last_goal_prompt_utc"); ok && lastRaw != "" {
+		if lastTS, err := time.Parse(time.RFC3339, lastRaw); err == nil && now.Sub(lastTS) < 24*time.Hour {
+			return false
+		}
+	}
+	admins := o.wl.AdminUsers()
+	if len(admins) == 0 {
+		return false
+	}
+	sentAny := false
+	var recentCtx strings.Builder
+	if arts, err := o.store.ListRecentMeetingArtifacts(ctx, 2); err == nil {
+		for _, a := range arts {
+			if a.Title != "" {
+				fmt.Fprintf(&recentCtx, "- %s\n", a.Title)
+			}
+		}
+	}
+	var bookTOC string
+	if o.book != nil {
+		if toc, err := o.book.TableOfContents(ctx); err == nil {
+			bookTOC = truncateRunes(strings.TrimSpace(toc), 1200)
+		}
+	}
+	for _, admin := range admins {
+		if !inDaytimeWindow(now, admin.Timezone, 9, 20) {
+			continue
+		}
+		if until, snoozed, _ := o.store.SnoozeUntil(ctx, admin.TelegramID); snoozed && now.Before(until) {
+			continue
+		}
+		msg := o.composeNaturalGoalCheckIn(ctx, admin, recentCtx.String(), bookTOC)
+		dec, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   msg,
+		}, nil)
+		if err == nil && dec.Allow {
+			sentAny = true
+		}
+	}
+	if sentAny {
+		_ = o.store.SetRuntimeValue(ctx, "last_goal_prompt_utc", now.UTC().Format(time.RFC3339))
+		_ = o.store.SetRuntimeValue(ctx, "awaiting_goal_reply_until", now.Add(12*time.Hour).UTC().Format(time.RFC3339))
+	}
+	return sentAny
+}
+
+func (o *Orchestrator) composeNaturalGoalCheckIn(ctx context.Context, admin config.User, recentMeetings, bookTOC string) string {
+	greeting := strings.TrimSpace(admin.Honorific)
+	if greeting == "" {
+		greeting = strings.TrimSpace(admin.DisplayName)
+	}
+	fallback := fmt.Sprintf("안녕하세요, %s. 현재 잡혀 있던 우선 과제는 모두 정리되었습니다. 지금 가장 먼저 파고들고 싶은 핵심 이슈나 검증할 가설이 있으신가요? 편하게 텍스트나 음성으로 말씀 주시면 바로 움직이겠습니다.", greeting)
+	if o.synth == nil {
+		return fallback
+	}
+	// Offline TemplateSynthesizer returns "Recorded. Full context log: ..." — keep warm natural fallback instead.
+	if _, isTpl := o.synth.(TemplateSynthesizer); isTpl {
+		return fallback
+	}
+	draft, err := o.synth.DraftOutreach(ctx, OutreachDraftRequest{
+		RecipientName:    admin.DisplayName,
+		Honorific:        admin.Honorific,
+		SeniorityNote:    "project lead / admin",
+		TicketTitle:      "Next Core Priority Check-In",
+		TicketQuestion:   "All current active goals are wrapped up. Naturally and briefly ask what core blocker, hypothesis, or goal they have in mind next so the team can start researching right away. Do NOT mention slash commands or /goal or technical queue jargon.",
+		GhostbookContext: bookTOC,
+		RecentMeetings:   recentMeetings,
+	}, 260)
+	if err != nil || strings.TrimSpace(draft.Message) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(draft.Message)
+}
+
+func (o *Orchestrator) maybeCaptureNaturalGoalReply(ctx context.Context, user config.User, text string) (bool, error) {
+	if user.Tier != config.TierPilotAdmin || strings.TrimSpace(text) == "" || strings.HasPrefix(strings.TrimSpace(text), "/") {
+		return false, nil
+	}
+	rawUntil, ok, err := o.store.GetRuntimeValue(ctx, "awaiting_goal_reply_until")
+	if err != nil || !ok || strings.TrimSpace(rawUntil) == "" {
+		return false, nil
+	}
+	until, pErr := time.Parse(time.RFC3339, strings.TrimSpace(rawUntil))
+	if pErr != nil || time.Now().UTC().After(until) {
+		return false, nil
+	}
+	// Clear the awaiting window and capture their natural-language priority as an active goal.
+	_ = o.store.SetRuntimeValue(ctx, "awaiting_goal_reply_until", "")
+	clean := strings.TrimSpace(text)
+	id, err := o.store.UpsertGoal(ctx, store.Goal{
+		Title:       truncateRunes(clean, 200),
+		Description: clean,
+		Priority:    20,
+		Status:      "active",
+		OwnerUserID: user.TelegramID,
+	})
+	if err != nil {
+		return false, err
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:   user.TelegramID,
+		EventType: "natural_goal_captured",
+		AfterText: fmt.Sprintf("%s: %s", id, clean),
+		Decision:  "captured",
+	})
+	reply := fmt.Sprintf("알겠습니다. 말씀하신 방향을 새 핵심 목표(<code>%s</code>)로 잡았습니다.\n• %s\n\nScout와 Compiler가 바로 관련 자료 리서치와 정리를 시작하겠습니다.",
+		html.EscapeString(id), html.EscapeString(truncateRunes(clean, 240)))
+	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+		ChatID:    user.TelegramID,
+		Kind:      policy.KindDirectReply,
+		Text:      truncateRunes(reply, o.directReplyLimit()),
+		ParseMode: "HTML",
+	}, nil)
+	return true, err
+}
+
+func (o *Orchestrator) handleGoalCommand(ctx context.Context, admin config.User, text string) error {
+	rest := strings.TrimSpace(strings.TrimPrefix(text, "/goal"))
+	if rest == "" || strings.HasPrefix(text, "/goals") {
+		return o.handleListGoalsCommand(ctx, admin)
+	}
+	id, err := o.store.UpsertGoal(ctx, store.Goal{
+		Title:       truncateRunes(rest, 200),
+		Description: rest,
+		Priority:    25,
+		Status:      "active",
+		OwnerUserID: admin.TelegramID,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+		ChatID:    admin.TelegramID,
+		Kind:      policy.KindAdminControl,
+		Text:      fmt.Sprintf("<b>Goal Added</b> · <code>%s</code>\n• %s", html.EscapeString(id), html.EscapeString(rest)),
+		ParseMode: "HTML",
+	}, nil)
+	return err
+}
+
+func (o *Orchestrator) handleListGoalsCommand(ctx context.Context, admin config.User) error {
+	goals, err := o.store.ListGoals(ctx, "")
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	b.WriteString("<b>Active Team Goals</b>\n\n")
+	if len(goals) == 0 {
+		b.WriteString("No goals queued yet. Use <code>/goal &lt;objective&gt;</code> to add one.")
+	} else {
+		for _, g := range goals {
+			fmt.Fprintf(&b, "• <code>%s</code> [%s] %s\n", html.EscapeString(g.ID), html.EscapeString(g.Status), html.EscapeString(g.Title))
+		}
+	}
+	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+		ChatID:    admin.TelegramID,
+		Kind:      policy.KindAdminControl,
+		Text:      truncateRunes(strings.TrimSpace(b.String()), o.directReplyLimit()),
+		ParseMode: "HTML",
+	}, nil)
+	return err
+}
+
+func (o *Orchestrator) hasUpcomingMatchingMeeting(ctx context.Context, topic string, now time.Time) bool {
+	meetings, err := o.store.ListMeetings(ctx, "scheduled")
+	if err != nil {
+		return false
+	}
+	stopWords := map[string]bool{
+		"project": true, "group": true, "call": true, "meeting": true, "sync": true,
+		"weekly": true, "discovery": true, "review": true, "team": true, "singapore": true,
+		"takeaways": true, "answers": true, "rules": true, "onboarding": true, "steps": true,
+	}
+	var keywords []string
+	for _, f := range strings.Fields(strings.ToLower(topic)) {
+		clean := strings.Trim(f, ".,:;()[]{}<>\"'/-")
+		if len(clean) >= 5 && !stopWords[clean] {
+			keywords = append(keywords, clean)
+		}
+	}
+	if len(keywords) == 0 {
+		return false
+	}
+	for _, m := range resolveVisibleUpcomingMeetings(meetings, now, 7*24*time.Hour) {
+		summary := strings.ToLower(m.Summary)
+		for _, kw := range keywords {
+			if strings.Contains(summary, kw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// NotifyInterestedTeammates scores a Master Book update, completed meeting, or staging release against
+// each teammate's configured interests (via gemini-decision-2 when enabled, >= 0.85 threshold, never DMing

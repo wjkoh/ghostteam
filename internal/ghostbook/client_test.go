@@ -82,4 +82,10 @@ func TestGhostbookMCPClient(t *testing.T) {
 	if _, err := unwrapMCPText(`{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid params"}}`); err == nil || !strings.Contains(err.Error(), "invalid params") {
 		t.Fatalf("expected JSON-RPC error to fail closed with Go error, got %v", err)
 	}
+	if _, err := cli.ListRecentChanges(context.Background(), 5); err != nil {
+		t.Fatalf("ListRecentChanges failed: %v", err)
+	}
+	if _, err := cli.GetCommitDiff(context.Background(), "abc1234"); err != nil {
+		t.Fatalf("GetCommitDiff failed: %v", err)
+	}
 }

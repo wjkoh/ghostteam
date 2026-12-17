@@ -1,0 +1,875 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/ghostbook"
+	"github.com/wjkoh/ghostteam/internal/store"
+)
+
+func formatEventDatePT(t time.Time) string {
+	if t.IsZero() {
+		t = time.Now().UTC()
+	}
+	if loc, err := time.LoadLocation("America/Los_Angeles"); err == nil {
+		local := t.In(loc)
+		return fmt.Sprintf("%s · slug date %s", local.Format("January 2, 2006 3:04 PM MST"), local.Format("2006-01-02"))
+	}
+	// Fallback when tzdata is absent in minimal images: fixed PST offset (-08:00).
+	local := t.In(time.FixedZone("PST", -8*3600))
+	return fmt.Sprintf("%s · slug date %s", local.Format("January 2, 2006 3:04 PM MST"), local.Format("2006-01-02"))
+}
+
+// CompileAndApply runs the HIGH-thinking Knowledge Compiler on raw content, stores private or immature notes
+// strictly in GhostTeam SQLite, auto-patches low-risk cited facts to GhostBook, and queues 1-tap pilot_admin
+// Telegram approval for high-risk or architectural Master Book edits.
+func (o *Orchestrator) CompileAndApply(
+	ctx context.Context,
+	sourceKind, sourceRef string,
+	ownerUserID int64,
+	title, rawContent string,
+) (CompileSummary, error) {
+	return o.CompileAndApplyWithMeta(ctx, CompileMeta{
+		SourceKind:  sourceKind,
+		SourceRef:   sourceRef,
+		OwnerUserID: ownerUserID,
+		Title:       title,
+		EventTime:   time.Now().UTC(),
+		RawContent:  rawContent,
+	})
+}
+
+// CompileAndApplyWithMeta runs the HIGH-thinking Knowledge Compiler with explicit event date and participant metadata.
+func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta CompileMeta) (CompileSummary, error) {
+	sourceKind := meta.SourceKind
+	sourceRef := meta.SourceRef
+	ownerUserID := meta.OwnerUserID
+	title := meta.Title
+	rawContent := meta.RawContent
+	eventDate := formatEventDatePT(meta.EventTime)
+	var out CompileSummary
+	if o.compiler == nil || strings.TrimSpace(rawContent) == "" {
+		return out, nil
+	}
+
+	var toc, styleGuide, recentBriefing string
+	if o.book != nil {
+		if t, err := o.book.TableOfContents(ctx); err == nil {
+			toc = truncateRunes(strings.TrimSpace(t), 4500)
+			if latestBrief := extractLatestBriefingSlug(t); latestBrief != "" {
+				if rawB, bErr := o.book.ReadChapter(ctx, latestBrief); bErr == nil {
+					recentBriefing = fmt.Sprintf("Latest briefing (%s):\n%s", latestBrief, truncateRunes(extractChapterMarkdown(rawB), 4500))
+				}
+			}
+		}
+		if rawSG, err := o.book.ReadChapter(ctx, "STYLE_GUIDE"); err == nil {
+			styleGuide = truncateRunes(extractChapterMarkdown(rawSG), 6500)
+		}
+	}
+	tickets, _ := o.store.ListAllTickets(ctx)
+	var tb strings.Builder
+	for _, t := range tickets {
+		fmt.Fprintf(&tb, "- [%s] (%s, chapter %s): %s\n", t.ID, t.Status, t.Chapter, t.Title)
+	}
+	drafts, _ := o.store.ListPrivateNotesForUser(ctx, ownerUserID, true, 8)
+	var db strings.Builder
+	seenNoteIDs := make(map[string]struct{}, len(drafts))
+	for _, d := range drafts {
+		seenNoteIDs[d.ID] = struct{}{}
+		fmt.Fprintf(&db, "- (%s, %s): %s\n", d.Sensitivity, d.ChapterHint, truncateRunes(d.Content, 240))
+	}
+	if histHits, hErr := o.store.SearchHistory(ctx, store.HistorySearchRequest{
+		Query:             title,
+		ViewerUserID:      ownerUserID,
+		IncludeTeamDrafts: true,
+		Limit:             6,
+	}); hErr == nil && len(histHits) > 0 {
+		for _, h := range histHits {
+			if _, dup := seenNoteIDs[h.SourceRef]; dup {
+				continue
+			}
+			fmt.Fprintf(&db, "- [history %s · %s]: %s\n", h.SourceKind, h.RoomOrTitle, truncateRunes(h.Snippet, 260))
+		}
+	}
+
+	res, err := o.compiler.CompileKnowledge(ctx, CompileKnowledgeRequest{
+		SourceKind:     sourceKind,
+		SourceRef:      sourceRef,
+		Title:          title,
+		EventDate:      eventDate,
+		Participants:   meta.Participants,
+		RawContent:     rawContent,
+		BookTOC:        toc,
+		StyleGuide:     styleGuide,
+		RecentBriefing: recentBriefing,
+		TicketsSummary: tb.String(),
+		ExistingDrafts: db.String(),
+		GhostbookURL:   o.wl.GhostbookURL,
+	})
+	if err != nil {
+		return out, err
+	}
+
+	for _, pn := range res.PrivateNotes {
+		content := strings.TrimSpace(pn.Content)
+		if content == "" {
+			continue
+		}
+		sens := strings.ToLower(strings.TrimSpace(pn.Sensitivity))
+		switch sens {
+		case "private_only", "working_draft", "candidate_for_book":
+		default:
+			sens = "working_draft"
+		}
+		if _, err := o.store.CreatePrivateNote(ctx, store.PrivateNote{
+			OwnerUserID: ownerUserID,
+			SourceKind:  sourceKind,
+			SourceRef:   sourceRef,
+			Sensitivity: sens,
+			ChapterHint: strings.TrimSpace(pn.ChapterHint),
+			Content:     content,
+		}); err == nil {
+			out.PrivateNotes++
+		}
+	}
+
+	for _, tid := range res.ResolvedTickets {
+		tid = strings.TrimSpace(tid)
+		if tid == "" {
+			continue
+		}
+		if err := o.store.UpdateTicketStatus(ctx, tid, "resolved", fmt.Sprintf("Resolved via %s (%s)", sourceKind, sourceRef)); err == nil {
+			out.ResolvedTickets++
+			_ = o.store.CancelPendingApprovalsForTicket(ctx, tid, fmt.Sprintf("Auto-cancelled: answered in %s (%s)", sourceKind, sourceRef))
+			_ = o.store.UpdateGoalProgress(ctx, "goal_"+strings.ToLower(tid), "completed", "resolved via "+sourceKind, time.Now().UTC())
+		}
+	}
+
+	for _, pt := range res.PromotedTasks {
+		title := strings.TrimSpace(pt.Title)
+		if title == "" {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(pt.Role))
+		switch role {
+		case "scout", "builder", "compiler", "coordinator":
+		default:
+			role = "scout"
+		}
+		prio := pt.Priority
+		if prio <= 0 {
+			prio = 40
+		}
+		desc := strings.TrimSpace(pt.Description)
+		if desc == "" {
+			desc = fmt.Sprintf("Promoted from %s (%s)", sourceKind, sourceRef)
+		}
+		if _, err := o.store.UpsertGoal(ctx, store.Goal{
+			Title:       fmt.Sprintf("[%s] %s", role, title),
+			Description: desc,
+			Priority:    prio,
+			Status:      "active",
+			OwnerUserID: ownerUserID,
+		}); err == nil {
+			out.NewGoals++
+		}
+	}
+
+	for _, gTitle := range res.NewGoals {
+		gTitle = strings.TrimSpace(gTitle)
+		if gTitle == "" {
+			continue
+		}
+		if _, err := o.store.UpsertGoal(ctx, store.Goal{
+			Title:       gTitle,
+			Description: fmt.Sprintf("Extracted from %s (%s)", sourceKind, sourceRef),
+			Priority:    100,
+			Status:      "active",
+			OwnerUserID: ownerUserID,
+		}); err == nil {
+			out.NewGoals++
+		}
+	}
+
+	writer, hasWriter := o.compiler.(EditorialWriter)
+	surgicalWriter, hasSurgical := o.compiler.(SurgicalPatchWriter)
+	creator, hasCreator := o.book.(ghostbook.BookCreator)
+	type createdBriefing struct {
+		slug       string
+		title      string
+		parentSlug string
+	}
+	var createdBriefings []createdBriefing
+
+	// Pass 2A: Create standalone chapters (e.g. dedicated Appendix G meeting briefings) with native Markdown obeying STYLE_GUIDE.
+	for _, nc := range res.NewChapters {
+		slug := normalizeChapterSlug(nc.Slug)
+		title := strings.TrimSpace(nc.Title)
+		if slug == "" || title == "" {
+			continue
+		}
+		citation := strings.TrimSpace(nc.Citation)
+		if citation == "" {
+			citation = fmt.Sprintf("%s %s", sourceKind, sourceRef)
+		}
+		body := strings.TrimSpace(nc.Content)
+		if hasWriter {
+			if drafted, wErr := writer.DraftChapterMarkdown(ctx, EditorialDraftRequest{
+				Mode:           "new_chapter",
+				Slug:           slug,
+				Title:          title,
+				EventDate:      eventDate,
+				Participants:   meta.Participants,
+				Summary:        strings.TrimSpace(nc.Summary),
+				Citation:       citation,
+				BookTOC:        toc,
+				StyleGuide:     styleGuide,
+				RecentBriefing: recentBriefing,
+				RawContent:     rawContent,
+				DraftSeed:      body,
+			}); wErr == nil && strings.TrimSpace(drafted) != "" {
+				body = strings.TrimSpace(drafted)
+			}
+		}
+		body = sanitizeMasterBookMarkdown(body, true)
+		if body == "" {
+			continue
+		}
+		check, err := o.gate.CheckContradiction(ctx, slug, body)
+		if err != nil {
+			return out, err
+		}
+		if check.Conflict {
+			_ = o.escalateConflict(ctx, config.User{DisplayName: "Compiler (" + sourceKind + ")"}, nc.TicketID, truncateRunes(body, 900), check.Reason)
+			out.HaltedPatches++
+			continue
+		}
+		if hasCreator && (o.wl.AutoPatchMasterBook || strings.EqualFold(strings.TrimSpace(nc.Risk), "low")) {
+			commitMsg := fmt.Sprintf("ghostteam(compiler): add %s", title)
+			if strings.TrimSpace(nc.Summary) != "" {
+				commitMsg = fmt.Sprintf("ghostteam(compiler): %s", truncateRunes(strings.TrimSpace(nc.Summary), 72))
+			}
+			if cErr := creator.CreateChapter(ctx, slug, title, strings.TrimSpace(nc.ParentSlug), strings.TrimSpace(nc.PartTitle), commitMsg, body); cErr != nil {
+				o.log.Warn("compiler create_chapter failed", "slug", slug, "err", cErr)
+				continue
+			}
+			createdBriefings = append(createdBriefings, createdBriefing{
+				slug:       slug,
+				title:      title,
+				parentSlug: strings.TrimSpace(nc.ParentSlug),
+			})
+			if strings.TrimSpace(nc.TicketID) != "" {
+				_ = o.store.UpdateTicketStatus(ctx, nc.TicketID, "resolved", citation)
+			}
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				TicketID:  nc.TicketID,
+				EventType: "compiler_created_chapter",
+				AfterText: fmt.Sprintf("%s: %s", slug, truncateRunes(nc.Summary, 400)),
+				Decision:  "created:" + slug,
+			})
+			chapURL := o.chapterURL(slug)
+			out.UpdatedChapters = appendUniqueSlug(out.UpdatedChapters, slug)
+			out.UpdatedLinks = appendUniqueString(out.UpdatedLinks, chapURL)
+			if o.wl.AutoPatchMasterBook {
+				msg := fmt.Sprintf("<b>Master Book Briefing Created</b> · <code>%s</code>\n• %s", html.EscapeString(title), html.EscapeString(truncateRunes(nc.Summary, 180)))
+				if chapURL != "" {
+					msg += fmt.Sprintf("\n<a href=\"%s\">Open %s</a>", html.EscapeString(chapURL), html.EscapeString(title))
+				}
+				o.notifyAdminsHTML(ctx, msg)
+			}
+			out.AutoPatched++
+		}
+	}
+
+	var updatedThematic []string
+	// Pass 2B: Apply surgical patches to existing thematic chapters (preferring in-place old_text -> new_text updates).
+	for _, patch := range res.BookPatches {
+		chapter := strings.TrimSpace(patch.Chapter)
+		newText := strings.TrimSpace(patch.NewText)
+		if chapter == "" || newText == "" {
+			continue
+		}
+		citation := strings.TrimSpace(patch.Citation)
+		if citation == "" {
+			citation = fmt.Sprintf("%s %s", sourceKind, sourceRef)
+		}
+
+		if (hasSurgical || hasWriter) && strings.TrimSpace(patch.OldText) == "" {
+			var existingMD string
+			if o.book != nil {
+				if rawCh, rErr := o.book.ReadChapter(ctx, chapter); rErr == nil {
+					existingMD = extractChapterMarkdown(rawCh)
+				}
+			}
+			draftReq := EditorialDraftRequest{
+				Mode:            "surgical_patch",
+				Slug:            chapter,
+				Title:           title,
+				EventDate:       eventDate,
+				Participants:    meta.Participants,
+				Summary:         strings.TrimSpace(patch.Summary),
+				Citation:        citation,
+				BookTOC:         toc,
+				StyleGuide:      styleGuide,
+				RecentBriefing:  recentBriefing,
+				ExistingChapter: truncateRunes(existingMD, 18000),
+				RawContent:      rawContent,
+				DraftSeed:       newText,
+				RelatedLinks:    out.UpdatedLinks,
+			}
+			usedSurgical := false
+			if hasSurgical && existingMD != "" {
+				if sp, sErr := surgicalWriter.DraftSurgicalPatch(ctx, draftReq); sErr == nil && strings.TrimSpace(sp.NewText) != "" {
+					cleanNew := sanitizeMasterBookMarkdown(sp.NewText, false)
+					if oldTrim := strings.TrimSpace(sp.OldText); oldTrim != "" && strings.Contains(existingMD, oldTrim) {
+						patch.OldText = oldTrim
+						patch.NewText = cleanNew
+						newText = cleanNew
+						usedSurgical = true
+					} else if cleanNew != "" {
+						patch.NewText = cleanNew
+						newText = cleanNew
+						usedSurgical = true
+					}
+				}
+			}
+			if !usedSurgical && hasWriter {
+				draftReq.Mode = "chapter_patch"
+				draftReq.ExistingChapter = truncateRunes(existingMD, 9000)
+				if drafted, wErr := writer.DraftChapterMarkdown(ctx, draftReq); wErr == nil && strings.TrimSpace(drafted) != "" {
+					newText = sanitizeMasterBookMarkdown(drafted, false)
+					patch.NewText = newText
+				}
+			}
+		} else {
+			newText = sanitizeMasterBookMarkdown(newText, false)
+			patch.NewText = newText
+		}
+
+		// Fail-closed contradiction check before any Master Book write or approval proposal.
+		check, err := o.gate.CheckContradiction(ctx, chapter, newText)
+		if err != nil {
+			return out, err
+		}
+		if check.Conflict {
+			_ = o.escalateConflict(ctx, config.User{DisplayName: "Compiler (" + sourceKind + ")"}, patch.TicketID, newText, check.Reason)
+			out.HaltedPatches++
+			continue
+		}
+
+		sectionURL := o.chapterSectionURL(chapter, newText)
+
+		// Hybrid policy: explicit risk="low" always auto-patches; when AutoPatchMasterBook is enabled in the
+		// team whitelist, non-contradictory high-risk patches also write directly and notify pilot_admin.
+		if o.wl.AutoPatchMasterBook || strings.EqualFold(strings.TrimSpace(patch.Risk), "low") {
+			if err := o.applyPatchToGhostbook(ctx, patch, citation); err != nil {
+				o.log.Warn("compiler auto-patch failed, queueing approval fallback", "chapter", chapter, "err", err)
+				if qErr := o.queueBookPatchApproval(ctx, patch, citation); qErr == nil {
+					out.QueuedPatches++
+				}
+				continue
+			}
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				TicketID:   patch.TicketID,
+				EventType:  "compiler_auto_patched",
+				BeforeText: truncateRunes(patch.OldText, 300),
+				AfterText:  truncateRunes(newText, 600),
+				Decision:   "auto_patched:" + chapter,
+			})
+			if o.wl.AutoPatchMasterBook {
+				summaryLine := strings.TrimSpace(patch.Summary)
+				if summaryLine == "" {
+					summaryLine = truncateRunes(newText, 180)
+				}
+				msg := fmt.Sprintf("<b>Master Book Updated</b> · <code>%s</code>\n• %s", html.EscapeString(chapter), html.EscapeString(summaryLine))
+				if sectionURL != "" {
+					msg += fmt.Sprintf("\n<a href=\"%s\">Open section in %s</a>", html.EscapeString(sectionURL), html.EscapeString(chapter))
+				}
+				o.notifyAdminsHTML(ctx, msg)
+			}
+			out.UpdatedChapters = appendUniqueSlug(out.UpdatedChapters, chapter)
+			updatedThematic = appendUniqueSlug(updatedThematic, chapter)
+			out.UpdatedLinks = appendUniqueString(out.UpdatedLinks, sectionURL)
+			out.AutoPatched++
+			continue
+		}
+
+		if err := o.queueBookPatchApproval(ctx, patch, citation); err == nil {
+			out.UpdatedChapters = appendUniqueSlug(out.UpdatedChapters, chapter)
+			out.UpdatedLinks = appendUniqueString(out.UpdatedLinks, sectionURL)
+			out.QueuedPatches++
+		}
+	}
+
+	// Pass 2C: Keep Appendix G active rolling briefing log table in sync whenever a new briefing chapter is created.
+	for _, cb := range createdBriefings {
+		if cb.parentSlug == "appendix-g-alignment-and-archive-log" {
+			o.appendBriefingToArchiveLog(ctx, cb.slug, cb.title, meta.EventTime, meta.Participants, updatedThematic)
+		}
+	}
+
+	for _, oc := range res.OpinionConflicts {
+		topic := strings.TrimSpace(oc.Topic)
+		if topic == "" || strings.TrimSpace(oc.PositionA) == "" || strings.TrimSpace(oc.PositionB) == "" {
+			continue
+		}
+		refKey := "conflict:" + normalizeChapterSlug(topic)
+		if hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "opinion_reconciliation", refKey); hasPending {
+			continue
+		}
+		synth := strings.TrimSpace(oc.Synthesis)
+		if synth == "" {
+			synth = fmt.Sprintf("Reconcile %s between %s and %s.", topic, strings.TrimSpace(oc.SourceA), strings.TrimSpace(oc.SourceB))
+		}
+		metaBytes, _ := json.Marshal(OpinionReconciliationMeta{
+			Topic:       topic,
+			Chapter:     strings.TrimSpace(oc.Chapter),
+			PositionA:   strings.TrimSpace(oc.PositionA),
+			SourceA:     strings.TrimSpace(oc.SourceA),
+			UserA:       strings.TrimSpace(oc.UserA),
+			PositionB:   strings.TrimSpace(oc.PositionB),
+			SourceB:     strings.TrimSpace(oc.SourceB),
+			UserB:       strings.TrimSpace(oc.UserB),
+			Synthesis:   synth,
+			AskQuestion: strings.TrimSpace(oc.AskQuestion),
+			SourceRef:   fmt.Sprintf("%s %s", sourceKind, sourceRef),
+		})
+		if aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
+			Kind:         "opinion_reconciliation",
+			TicketID:     refKey,
+			Body:         synth,
+			MetadataJSON: string(metaBytes),
+		}); aErr == nil {
+			preview := fmt.Sprintf("Topic: %s\nA (%s): %s\nB (%s): %s",
+				topic, strings.TrimSpace(oc.SourceA), truncateRunes(oc.PositionA, 140),
+				strings.TrimSpace(oc.SourceB), truncateRunes(oc.PositionB, 140))
+			o.notifyAdminsApproval(ctx, aprID, "Opinion Reconciliation -> "+topic, preview)
+			out.OpinionConflicts++
+		}
+	}
+
+	return out, nil
+}
+
+func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterPatchProposal, citation string) error {
+	chapter := strings.TrimSpace(patch.Chapter)
+	citedNew := sanitizeMasterBookMarkdown(patch.NewText, false)
+	lowerNew := strings.ToLower(citedNew)
+	alreadyCited := strings.TrimSpace(patch.OldText) != "" || strings.Contains(lowerNew, "source:") || strings.Contains(lowerNew, "/chapters/briefing-") || strings.Contains(lowerNew, "meeting ")
+	if !alreadyCited && strings.TrimSpace(citation) != "" {
+		citedNew = fmt.Sprintf("%s\n\nSource: %s · %s", citedNew, citation, time.Now().UTC().Format("2006-01-02"))
+	}
+	commitMsg := fmt.Sprintf("ghostteam(compiler): update %s", chapter)
+	if strings.TrimSpace(patch.Summary) != "" {
+		commitMsg = fmt.Sprintf("ghostteam(compiler): %s", truncateRunes(strings.TrimSpace(patch.Summary), 72))
+	}
+	if o.book != nil {
+		patched := false
+		if strings.TrimSpace(patch.OldText) != "" {
+			// Try surgical replacement when the chapter SHA can be read; otherwise fall back to PatchChapter.
+			if rawChap, err := o.book.ReadChapter(ctx, chapter); err == nil {
+				sha := extractRevisionSHA(rawChap)
+				if sha != "" {
+					if err := o.book.PatchChapterSurgical(ctx, chapter, commitMsg, sha, patch.OldText, citedNew); err == nil {
+						patched = true
+					}
+				}
+			}
+		}
+		if !patched {
+			if err := o.book.PatchChapter(ctx, chapter, commitMsg, citedNew); err != nil {
+				return err
+			}
+		}
+	}
+	if strings.TrimSpace(patch.TicketID) != "" {
+		_ = o.store.UpdateTicketStatus(ctx, patch.TicketID, "resolved", citation)
+	}
+	return nil
+}
+
+func (o *Orchestrator) queueBookPatchApproval(ctx context.Context, patch ChapterPatchProposal, citation string) error {
+	metaBytes, _ := json.Marshal(bookPatchMeta{
+		Chapter:  strings.TrimSpace(patch.Chapter),
+		Citation: citation,
+		OldText:  strings.TrimSpace(patch.OldText),
+		NewText:  strings.TrimSpace(patch.NewText),
+		Summary:  strings.TrimSpace(patch.Summary),
+		TicketID: strings.TrimSpace(patch.TicketID),
+	})
+	preview := strings.TrimSpace(patch.Summary)
+	if preview == "" {
+		preview = truncateRunes(strings.TrimSpace(patch.NewText), 240)
+	}
+	aprID, err := o.store.CreateApproval(ctx, store.Approval{
+		Kind:         "book_patch",
+		TicketID:     strings.TrimSpace(patch.TicketID),
+		Body:         fmt.Sprintf("Chapter %s: %s (Source: %s)", patch.Chapter, preview, citation),
+		MetadataJSON: string(metaBytes),
+	})
+	if err != nil {
+		return err
+	}
+	o.notifyAdminsApproval(ctx, aprID, "Master Book Patch ("+patch.Chapter+")", fmt.Sprintf("%s\nSource: %s", preview, citation))
+	return nil
+}
+
+func (o *Orchestrator) executeBookPatchApproval(ctx context.Context, apr store.Approval, adminID int64) error {
+	var meta bookPatchMeta
+	if err := json.Unmarshal([]byte(apr.MetadataJSON), &meta); err != nil {
+		return err
+	}
+	patch := ChapterPatchProposal{
+		Chapter:  meta.Chapter,
+		Citation: meta.Citation,
+		OldText:  meta.OldText,
+		NewText:  meta.NewText,
+		Summary:  meta.Summary,
+		TicketID: meta.TicketID,
+	}
+	if err := o.applyPatchToGhostbook(ctx, patch, meta.Citation); err != nil {
+		return err
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		TicketID:  meta.TicketID,
+		ActorID:   adminID,
+		EventType: "compiler_approved_patch",
+		AfterText: truncateRunes(meta.NewText, 600),
+		Decision:  "patched:" + meta.Chapter,
+	})
+	return nil
+}
+
+func extractRevisionSHA(raw string) string {
+	var parsed struct {
+		RevisionSHA string `json:"revision_sha"`
+		SHA         string `json:"sha"`
+	}
+	if json.Unmarshal([]byte(raw), &parsed) == nil {
+		if strings.TrimSpace(parsed.RevisionSHA) != "" {
+			return strings.TrimSpace(parsed.RevisionSHA)
+		}
+		if strings.TrimSpace(parsed.SHA) != "" {
+			return strings.TrimSpace(parsed.SHA)
+		}
+	}
+	return ""
+}
+
+// ReconcileCompletedBots polls Recall.ai for scheduled meetings with a bot_id whose start time has passed
+
+func (o *Orchestrator) chapterURL(slugOrFile string) string {
+	base := strings.TrimRight(strings.TrimSpace(o.wl.GhostbookURL), "/")
+	if base == "" {
+		return ""
+	}
+	slug := normalizeChapterSlug(slugOrFile)
+	if slug == "" {
+		return base
+	}
+	return base + "/chapters/" + slug
+}
+
+// chapterSectionURL builds a direct GhostBook section deep link (<base>/chapters/<slug>#<heading-anchor>)
+// using the first Markdown heading found in md, falling back to chapterURL when no heading is present.
+func (o *Orchestrator) chapterSectionURL(slugOrFile, md string) string {
+	u := o.chapterURL(slugOrFile)
+	if u == "" || u == strings.TrimRight(strings.TrimSpace(o.wl.GhostbookURL), "/") {
+		return u
+	}
+	if anchor := markdownHeadingAnchor(md); anchor != "" {
+		return u + "#" + anchor
+	}
+	return u
+}
+
+func markdownHeadingAnchor(md string) string {
+	for _, rawLine := range strings.Split(md, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "#") {
+			continue
+		}
+		heading := strings.TrimSpace(strings.TrimLeft(line, "#"))
+		if heading == "" {
+			continue
+		}
+		var b strings.Builder
+		lastHyphen := false
+		for _, r := range strings.ToLower(heading) {
+			switch {
+			case unicode.IsLetter(r) || unicode.IsDigit(r):
+				b.WriteRune(r)
+				lastHyphen = false
+			case r == ' ' || r == '-':
+				if b.Len() > 0 && !lastHyphen {
+					b.WriteByte('-')
+					lastHyphen = true
+				}
+			}
+		}
+		return strings.Trim(b.String(), "-")
+	}
+	return ""
+}
+
+func extractChapterMarkdown(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed struct {
+			ContentMarkdown string `json:"content_markdown"`
+			Markdown        string `json:"markdown"`
+		}
+		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+			if strings.TrimSpace(parsed.ContentMarkdown) != "" {
+				return strings.TrimSpace(parsed.ContentMarkdown)
+			}
+			if strings.TrimSpace(parsed.Markdown) != "" {
+				return strings.TrimSpace(parsed.Markdown)
+			}
+		}
+	}
+	return trimmed
+}
+
+func appendUniqueString(list []string, val string) []string {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return list
+	}
+	for _, existing := range list {
+		if existing == val {
+			return list
+		}
+	}
+	return append(list, val)
+}
+
+func normalizeChapterSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimPrefix(s, "/")
+	s = strings.TrimPrefix(s, "src/")
+	s = strings.TrimPrefix(s, "chapters/")
+	s = strings.TrimSuffix(s, ".md")
+	s = strings.Trim(s, "/")
+	if s == "" || strings.EqualFold(s, "summary") || strings.ContainsAny(s, " \t\n\r") {
+		return ""
+	}
+	return s
+}
+
+func firstChapterSlug(files []string) string {
+	for _, f := range files {
+		if slug := normalizeChapterSlug(f); slug != "" {
+			return slug
+		}
+	}
+	return ""
+}
+
+func appendUniqueSlug(list []string, raw string) []string {
+	slug := normalizeChapterSlug(raw)
+	if slug == "" {
+		return list
+	}
+	for _, existing := range list {
+		if existing == slug {
+			return list
+		}
+	}
+	return append(list, slug)
+}
+
+// QueueGroupRecapApproval routes a completed meeting recap or staging release to the single most appropriate
+// approval_gated_post Telegram group (per meeting/release context) and queues a 1-tap approval card on the
+
+var ErrMissingCompiler = errors.New("orchestrator: knowledge compiler not configured")
+
+var briefingSlugRE = regexp.MustCompile(`briefing-\d{4}-\d{2}-\d{2}-[a-z0-9-]+`)
+
+// extractLatestBriefingSlug parses the Master Book TOC JSON or Markdown and returns the lexicographically
+// newest briefing-YYYY-MM-DD-* slug so Pass 1 can maintain continuity with the most recent session briefing.
+func extractLatestBriefingSlug(toc string) string {
+	var parsed struct {
+		Chapters []struct {
+			Slug string `json:"slug"`
+		} `json:"chapters"`
+	}
+	var slugs []string
+	if err := json.Unmarshal([]byte(toc), &parsed); err == nil && len(parsed.Chapters) > 0 {
+		for _, ch := range parsed.Chapters {
+			s := strings.TrimSpace(ch.Slug)
+			if briefingSlugRE.MatchString(s) {
+				slugs = append(slugs, s)
+			}
+		}
+	}
+	if len(slugs) == 0 {
+		slugs = briefingSlugRE.FindAllString(toc, -1)
+	}
+	if len(slugs) == 0 {
+		return ""
+	}
+	sort.Strings(slugs)
+	return slugs[len(slugs)-1]
+}
+
+// escapeLiteralDollars deterministically escapes bare currency dollar signs ($2M, $0.01) as \$ so KaTeX math
+// rendering never triggers on prose or Markdown tables, while leaving already-escaped \$ and code spans intact.
+func escapeLiteralDollars(md string) string {
+	if !strings.Contains(md, "$") {
+		return md
+	}
+	lines := strings.Split(md, "\n")
+	inFence := false
+	for li, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence || !strings.Contains(line, "$") {
+			continue
+		}
+		var out strings.Builder
+		out.Grow(len(line) + 4)
+		inCode := false
+		for i := 0; i < len(line); i++ {
+			ch := line[i]
+			if ch == '`' {
+				inCode = !inCode
+				out.WriteByte(ch)
+				continue
+			}
+			if !inCode && ch == '$' && i+1 < len(line) && line[i+1] >= '0' && line[i+1] <= '9' {
+				if i == 0 || line[i-1] != '\\' {
+					out.WriteByte('\\')
+				}
+			}
+			out.WriteByte(ch)
+		}
+		lines[li] = out.String()
+	}
+	return strings.Join(lines, "\n")
+}
+
+// sanitizeMasterBookMarkdown applies deterministic STYLE_GUIDE post-draft hygiene before committing to GhostBook.
+func sanitizeMasterBookMarkdown(md string, isBriefing bool) string {
+	s := strings.ReplaceAll(strings.TrimSpace(md), "\r\n", "\n")
+	if strings.HasPrefix(s, "```") {
+		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+			s = s[idx+1:]
+		}
+		if idx := strings.LastIndex(s, "```"); idx >= 0 {
+			s = s[:idx]
+		}
+		s = strings.TrimSpace(s)
+	}
+	s = escapeLiteralDollars(s)
+	if !isBriefing && strings.Contains(strings.ToLower(s), "/chapters/briefing-") {
+		// Strip redundant trailing "Source: ..." footer line when prose already links the briefing chapter.
+		lines := strings.Split(s, "\n")
+		for len(lines) > 0 {
+			last := strings.TrimSpace(lines[len(lines)-1])
+			if last == "" {
+				lines = lines[:len(lines)-1]
+				continue
+			}
+			if strings.HasPrefix(strings.ToLower(last), "source:") {
+				lines = lines[:len(lines)-1]
+				continue
+			}
+			break
+		}
+		s = strings.TrimSpace(strings.Join(lines, "\n"))
+	}
+	return s
+}
+
+func (o *Orchestrator) appendBriefingToArchiveLog(ctx context.Context, slug, title string, eventTime time.Time, participants, updatedChapters []string) {
+	if o.book == nil || strings.TrimSpace(slug) == "" {
+		return
+	}
+	const archiveSlug = "appendix-g-alignment-and-archive-log"
+	raw, err := o.book.ReadChapter(ctx, archiveSlug)
+	if err != nil {
+		return
+	}
+	md := extractChapterMarkdown(raw)
+	if md == "" || strings.Contains(md, "/chapters/"+slug) {
+		return
+	}
+	sha := extractRevisionSHA(raw)
+
+	dateStr := time.Now().UTC().Format("2006-01-02")
+	if !eventTime.IsZero() {
+		if loc, err := time.LoadLocation("America/Los_Angeles"); err == nil {
+			dateStr = eventTime.In(loc).Format("2006-01-02")
+		} else {
+			dateStr = eventTime.In(time.FixedZone("PST", -8*3600)).Format("2006-01-02")
+		}
+	}
+	cleanTitle := strings.TrimPrefix(strings.TrimSpace(title), "Briefing:")
+	cleanTitle = strings.TrimSpace(cleanTitle)
+	if cleanTitle == "" {
+		cleanTitle = slug
+	}
+	partStr := "Team"
+	if len(participants) > 0 {
+		var cleanParts []string
+		for _, p := range participants {
+			p = strings.TrimSpace(p)
+			if p == "" || strings.Contains(strings.ToLower(p), "notetaker") {
+				continue
+			}
+			cleanParts = append(cleanParts, p)
+		}
+		if len(cleanParts) > 0 {
+			partStr = strings.Join(cleanParts, ", ")
+		}
+	}
+	chapStr := "Active briefing log"
+	if len(updatedChapters) > 0 {
+		var links []string
+		for _, ch := range updatedChapters {
+			links = append(links, fmt.Sprintf("[%s](/chapters/%s)", ch, ch))
+		}
+		chapStr = strings.Join(links, ", ")
+	}
+	newRow := fmt.Sprintf("| **%s** | [%s](/chapters/%s) | %s | %s |", dateStr, cleanTitle, slug, partStr, chapStr)
+
+	// Locate the last table row inside Section 2 (Active Rolling Briefings) right before "## 3."
+	idxSec2 := strings.Index(md, "## 2.")
+	idxSec3 := strings.Index(md, "## 3.")
+	if idxSec2 >= 0 && idxSec3 > idxSec2 {
+		sec2 := md[idxSec2:idxSec3]
+		lines := strings.Split(sec2, "\n")
+		lastRow := ""
+		for i := len(lines) - 1; i >= 0; i-- {
+			t := strings.TrimSpace(lines[i])
+			if strings.HasPrefix(t, "|") && strings.HasSuffix(t, "|") && !strings.Contains(t, ":---") {
+				lastRow = lines[i]
+				break
+			}
+		}
+		if lastRow != "" && sha != "" {
+			commitMsg := fmt.Sprintf("ghostteam(compiler): index %s in Appendix G log", slug)
+			if err := o.book.PatchChapterSurgical(ctx, archiveSlug, commitMsg, sha, lastRow, lastRow+"\n"+newRow); err == nil {
+				return
+			}
+		}
+	}
+	_ = o.book.PatchChapter(ctx, archiveSlug, fmt.Sprintf("ghostteam(compiler): index %s in Appendix G log", slug), newRow)
+}

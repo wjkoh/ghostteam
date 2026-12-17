@@ -22,6 +22,19 @@ tasks:
     cmds:
       - go test -race -count=1 ./...
 
+  test:fuzz:
+    desc: Run security and parser fuzz targets (3s each)
+    cmds:
+      - go test -fuzz=FuzzRenderTelegramPreviewHTML -fuzztime=3s ./internal/web
+      - go test -fuzz=FuzzSanitizeTelegramStyle -fuzztime=3s ./internal/vertex
+      - go test -fuzz=FuzzExtractOOXMLText -fuzztime=3s ./internal/orchestrator
+      - go test -fuzz=FuzzParseICS -fuzztime=3s ./internal/calendar
+
+  test:visual:
+    desc: Run headless Chrome desktop and mobile visual QA audit for the Approval Inbox
+    cmds:
+      - go test -v -run TestDashboardVisualQAHeadlessChrome ./internal/web
+
   check:coverage:
     desc: Enforce minimum Go test coverage
     cmds:

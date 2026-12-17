@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
 )
 
@@ -30,10 +31,7 @@ func TestMetadataTokenProviderCachingAndFailure(t *testing.T) {
 	}))
 	defer metaSrv.Close()
 
-	p := &MetadataTokenProvider{
-		client:  metaSrv.Client(),
-		metaURL: metaSrv.URL,
-	}
+	p := gcpauth.NewMetadataTokenProviderWithURL(metaSrv.URL, metaSrv.Client())
 	tok1, err := p.Token(context.Background())
 	if err != nil || tok1 != "tok_workload_id" {
 		t.Fatalf("Token 1 failed: tok=%q err=%v", tok1, err)
@@ -50,7 +48,7 @@ func TestMetadataTokenProviderCachingAndFailure(t *testing.T) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 	}))
 	defer failSrv.Close()
-	failP := &MetadataTokenProvider{client: failSrv.Client(), metaURL: failSrv.URL}
+	failP := gcpauth.NewMetadataTokenProviderWithURL(failSrv.URL, failSrv.Client())
 	if _, err := failP.Token(context.Background()); err == nil {
 		t.Fatal("expected error when metadata server returns 503")
 	}
@@ -134,7 +132,7 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 		BaseURL:        apiSrv.URL,
 	})
 	cli.SetHTTPClient(apiSrv.Client())
-	cli.SetTokenSource(&MetadataTokenProvider{client: metaSrv.Client(), metaURL: metaSrv.URL})
+	cli.SetTokenSource(gcpauth.NewMetadataTokenProviderWithURL(metaSrv.URL, metaSrv.Client()))
 
 	ctx := context.Background()
 	gate := NewDecisionGate(cli)
@@ -288,7 +286,7 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 		GCSBaseURL:     gcsSrv.URL,
 	})
 	cliLong.SetHTTPClient(apiSrv.Client())
-	cliLong.SetTokenSource(&MetadataTokenProvider{client: metaSrv.Client(), metaURL: metaSrv.URL})
+	cliLong.SetTokenSource(gcpauth.NewMetadataTokenProviderWithURL(metaSrv.URL, metaSrv.Client()))
 	synthLong := NewSynthesizer(cliLong, "https://book.example.com")
 
 	largeMP3 := make([]byte, inlineAudioThresholdBytes+64)
@@ -334,4 +332,18 @@ func TestSanitizeTelegramStyle(t *testing.T) {
 	if !strings.Contains(got, `<a href="https://book.example.com/chapters/briefing-1#sec-1">링크</a>`) || !strings.Contains(got, "https://book.example.com/chapters/a-b") {
 		t.Fatalf("expected HTML tags and URLs preserved verbatim, got: %q", got)
 	}
+}
+
+func FuzzSanitizeTelegramStyle(f *testing.F) {
+	f.Add("<b>Acme Call</b> — 요약 (핵심) · ‘테스트’ https://example.com/a")
+	f.Add("Plain text with 'single quotes' and <blockquote>• <a href=\"https://book.example.com/chapters/x\">Link</a></blockquote>")
+	f.Fuzz(func(t *testing.T, input string) {
+		out := SanitizeTelegramStyle(input)
+		if !utf8.ValidString(input) {
+			return
+		}
+		if !utf8.ValidString(out) {
+			t.Fatalf("SanitizeTelegramStyle produced invalid UTF-8 from %q", input)
+		}
+	})
 }

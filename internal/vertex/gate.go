@@ -1,0 +1,167 @@
+package vertex
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/wjkoh/ghostteam/internal/orchestrator"
+)
+
+// layered monotonically on top of the deterministic HeuristicGate guardrail.
+type DecisionGate struct {
+	client    *Client
+	heuristic orchestrator.HeuristicGate
+}
+
+// NewDecisionGate constructs a Gemini Decision 2 contradiction gate.
+func NewDecisionGate(client *Client) *DecisionGate {
+	return &DecisionGate{client: client}
+}
+
+// CheckContradiction evaluates deterministic guardrails first, then calls native Gemini Decisions API
+// (gemini-decision-2, 0 output tokens, calibrated probabilities) or falls back to generateContent for non-decision models.
+// Deterministic conflict detections are monotonic and cannot be cleared by model output.
+func (g *DecisionGate) CheckContradiction(ctx context.Context, chapter, text string) (orchestrator.ContradictionCheck, error) {
+	if check, err := g.heuristic.CheckContradiction(ctx, chapter, text); err != nil {
+		return check, err
+	} else if check.Conflict {
+		return check, nil
+	}
+	if strings.TrimSpace(text) == "" {
+		return orchestrator.ContradictionCheck{Conflict: false}, nil
+	}
+	if g.client == nil {
+		return orchestrator.ContradictionCheck{}, ErrNotConfigured
+	}
+
+	userPrompt := fmt.Sprintf("Target chapter: %s\nMessage:\n%s", strings.TrimSpace(chapter), strings.TrimSpace(text))
+	if strings.Contains(strings.ToLower(g.client.cfg.DecisionModel), "decision") {
+		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, userPrompt, map[string]any{
+			"custody_conflict": map[string]any{
+				"type":         "noul",
+				"instructions": "Does this text contradict a zero-custody direct-wire architecture by requiring platform custody of client funds or mandatory private bank product registration that blocks external direct wires?",
+			},
+			"advisory_conflict": map[string]any{
+				"type":         "noul",
+				"instructions": "Does this text contradict non-advisory regulatory boundaries by proposing bespoke investment recommendations, licensed financial advice, or retail fund solicitation?",
+			},
+		})
+		if err != nil {
+			return orchestrator.ContradictionCheck{}, err
+		}
+		if a, ok := answers["custody_conflict"]; ok && a.Noul >= 0.70 {
+			return orchestrator.ContradictionCheck{
+				Conflict: true,
+				Reason:   fmt.Sprintf("zero-custody invariant conflict detected by %s (p=%.2f)", g.client.cfg.DecisionModel, a.Noul),
+			}, nil
+		}
+		if a, ok := answers["advisory_conflict"]; ok && a.Noul >= 0.70 {
+			return orchestrator.ContradictionCheck{
+				Conflict: true,
+				Reason:   fmt.Sprintf("non-advisory boundary conflict detected by %s (p=%.2f)", g.client.cfg.DecisionModel, a.Noul),
+			}, nil
+		}
+		return orchestrator.ContradictionCheck{Conflict: false}, nil
+	}
+
+	sysPrompt := "You are a strict compliance and specification invariant gate. " +
+		"Determine whether the input message contradicts zero-custody architecture, non-advisory regulatory boundaries, " +
+		"or direct settlement rail assumptions. Respond ONLY with JSON: {\"conflict\": boolean, \"reason\": string}."
+
+	raw, err := g.client.Generate(ctx, g.client.cfg.DecisionModel, sysPrompt, userPrompt, "", nil, true)
+	if err != nil {
+		return orchestrator.ContradictionCheck{}, err
+	}
+
+	var parsed struct {
+		Conflict bool   `json:"conflict"`
+		Reason   string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return orchestrator.ContradictionCheck{}, fmt.Errorf("vertex decision parse: %w", err)
+	}
+	return orchestrator.ContradictionCheck{
+		Conflict: parsed.Conflict,
+		Reason:   strings.TrimSpace(parsed.Reason),
+	}, nil
+}
+
+// ScoreInterestRelevance scores whether a Master Book change, meeting, or staging release directly matches
+// a teammate's actual job function, career background, and configured interests AND is important enough to
+// interrupt them, using native gemini-decision-2 (0 output tokens, calibrated probability).
+func (g *DecisionGate) ScoreInterestRelevance(ctx context.Context, userName, roleProfile string, interests []string, eventSummary string) (float64, error) {
+	if g.client == nil || len(interests) == 0 || strings.TrimSpace(eventSummary) == "" {
+		return 0, nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Teammate: %s\n", strings.TrimSpace(userName))
+	if strings.TrimSpace(roleProfile) != "" {
+		fmt.Fprintf(&b, "Profile: %s\n", strings.TrimSpace(roleProfile))
+	}
+	fmt.Fprintf(&b, "Interests: %s\n\nUpdate:\n%s", strings.Join(interests, ", "), truncateRunes(strings.TrimSpace(eventSummary), 3000))
+	if strings.Contains(strings.ToLower(g.client.cfg.DecisionModel), "decision") {
+		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, b.String(), map[string]any{
+			"high_relevance": map[string]any{
+				"type":         "noul",
+				"instructions": "Does this update contain substantive, directly relevant news matching BOTH this teammate's actual job function/career background AND their stated interests? Score LOW (< 0.4) if the update's core substance is outside their discipline (for example, do not send raw financial product structuring or fund allocation calls to a UI/UX designer unless concrete UI/UX, interface, or design-system findings are central, and do not send trivial housekeeping).",
+			},
+			"worth_interrupting": map[string]any{
+				"type":         "noul",
+				"instructions": "Is this update materially important and decision-relevant enough that the teammate would genuinely thank the AI agent for proactively DMing them right now rather than feeling notification fatigue?",
+			},
+		})
+		if err != nil {
+			return 0, err
+		}
+		rel := answers["high_relevance"].Noul
+		worth := answers["worth_interrupting"].Noul
+		if worth > 0 && worth < rel {
+			return worth, nil
+		}
+		return rel, nil
+	}
+	return 0, nil
+}
+
+var _ orchestrator.OutreachImportanceScorer = (*DecisionGate)(nil)
+
+// ScoreOutreachImportance gates any proposed proactive DM question or group post through native gemini-decision-2
+// (0 output tokens) so only critically important, high-signal outreaches reach the Approval Inbox.
+func (g *DecisionGate) ScoreOutreachImportance(ctx context.Context, kind, targetLabel, roleProfile, title, content string) (float64, error) {
+	if g.client == nil || strings.TrimSpace(content) == "" {
+		return 0, nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Outreach kind: %s\nTarget recipient/group: %s\n", strings.TrimSpace(kind), strings.TrimSpace(targetLabel))
+	if strings.TrimSpace(roleProfile) != "" {
+		fmt.Fprintf(&b, "Recipient profile: %s\n", strings.TrimSpace(roleProfile))
+	}
+	if strings.TrimSpace(title) != "" {
+		fmt.Fprintf(&b, "Topic: %s\n", strings.TrimSpace(title))
+	}
+	fmt.Fprintf(&b, "\nProposed outreach context:\n%s", truncateRunes(strings.TrimSpace(content), 3000))
+	if strings.Contains(strings.ToLower(g.client.cfg.DecisionModel), "decision") {
+		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, b.String(), map[string]any{
+			"high_importance": map[string]any{
+				"type":         "noul",
+				"instructions": "Is this outreach critically important, high-signal, and decision-relevant enough to interrupt a busy teammate or project group? Score HIGH (>= 0.90) ONLY for core blockers, major verified external discovery calls, strategic alignment decisions, or verified staging releases. Score LOW (< 0.50) for routine check-ins, speculative questions, low-impact trivia, off-topic cross-team demos, or anything that can safely wait.",
+			},
+			"worth_interrupting": map[string]any{
+				"type":         "noul",
+				"instructions": "Would the recipient or group genuinely appreciate receiving this message right now rather than considering it unnecessary noise or notification fatigue?",
+			},
+		})
+		if err != nil {
+			return 0, err
+		}
+		imp := answers["high_importance"].Noul
+		worth := answers["worth_interrupting"].Noul
+		if worth < imp {
+			return worth, nil
+		}
+		return imp, nil
+	}
+	return 0, nil
+}

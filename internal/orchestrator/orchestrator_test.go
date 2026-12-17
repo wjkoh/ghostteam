@@ -2633,3 +2633,12 @@ func (c captureCompiler) CompileKnowledge(_ context.Context, req CompileKnowledg
 	}
 	return CompilationResult{}, nil
 }
+
+func FuzzExtractOOXMLText(f *testing.F) {
+	f.Add([]byte("not a zip file"))
+	f.Add([]byte("PK\x03\x04corrupted"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		// Must never panic or exhaust memory on arbitrary/malformed ZIP bytes.
+		_ = extractOOXMLText(data)
+	})
+}

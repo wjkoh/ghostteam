@@ -1,0 +1,228 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/wjkoh/ghostteam/internal/store"
+)
+
+func TestCLIValidateAndSeedGaps(t *testing.T) {
+	wlPath := filepath.Join("..", "..", "examples", "whitelist.example.json")
+	if err := RunValidate([]string{"--whitelist", wlPath}); err != nil {
+		t.Fatalf("RunValidate: %v", err)
+	}
+	if err := RunValidate(nil); err == nil {
+		t.Fatal("expected error when --whitelist missing")
+	}
+	dbPath := filepath.Join(t.TempDir(), "seed.db")
+	if err := RunSeedGaps([]string{"--whitelist", wlPath, "--db", dbPath}); err != nil {
+		t.Fatalf("RunSeedGaps: %v", err)
+	}
+}
+
+// TestHermeticEndToEndServerWebhookApprovalAndGracefulDrain boots the real GhostTeam HTTP server
+// against local httptest.Server mocks for Telegram, Resend, and Recall, verifying /healthz, /readyz,
+// /internal/metrics, /calendar.ics auth, Approval Inbox web approval -> Telegram sendMessage, and clean SIGTERM drain.
+func TestHermeticEndToEndServerWebhookApprovalAndGracefulDrain(t *testing.T) {
+	var tgMu sync.Mutex
+	var tgMessages []map[string]any
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getUpdates"):
+			// Mirror real Telegram long-polling by waiting until caller cancels or 200ms passes.
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+			_, _ = w.Write([]byte(`{"ok":true,"result":[]}`))
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			tgMu.Lock()
+			tgMessages = append(tgMessages, payload)
+			tgMu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":101}}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		}
+	}))
+	defer tgSrv.Close()
+
+	resendSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"em_e2e_1"}`))
+	}))
+	defer resendSrv.Close()
+
+	t.Setenv("TELEGRAM_BOT_TOKEN", "e2e-bot-token")
+	t.Setenv("RESEND_API_KEY", "re_e2e_key")
+	t.Setenv("RESEND_WEBHOOK_SECRET", "whsec_e2e")
+	t.Setenv("DASHBOARD_TOKEN", "e2e-admin-secret")
+	t.Setenv("CALENDAR_FEED_TOKEN", "e2e-cal-token")
+	t.Setenv("SUPERVISOR_INTERVAL_MINUTES", "0")
+	t.Setenv("VERTEX_PROJECT", "")
+	t.Setenv("GEMINI_API_KEY", "")
+
+	dbPath := filepath.Join(t.TempDir(), "e2e.db")
+	wlPath := filepath.Join("..", "..", "examples", "whitelist.example.json")
+
+	// Pre-seed one pending approval so the dashboard E2E flow can approve it over live HTTP.
+	stInit, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	aprID, err := stInit.CreateApproval(context.Background(), store.Approval{
+		Kind:         "proactive_dm",
+		TargetUserID: 10002,
+		TicketID:     "T1-001",
+		Body:         "Bob, quick E2E verification check?",
+		MetadataJSON: `{"options":["Confirmed","Need check"]}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+	_ = stInit.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- RunServe(ctx, ServerConfig{
+			WhitelistPath:   wlPath,
+			DBPath:          dbPath,
+			ListenAddr:      "127.0.0.1:0",
+			BuildVersion:    "v-e2e",
+			Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+			TelegramBaseURL: tgSrv.URL,
+			ResendBaseURL:   resendSrv.URL,
+			DrainTimeout:    5 * time.Second,
+		}, func(addr string) {
+			readyCh <- addr
+		})
+	}()
+
+	var addr string
+	select {
+	case addr = <-readyCh:
+	case err := <-errCh:
+		t.Fatalf("server exited early: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for E2E server")
+	}
+	baseURL := "http://" + addr
+	hc := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. /healthz, /readyz, /internal/metrics
+	for path, want := range map[string]string{"/healthz": "ok", "/readyz": "ready"} {
+		resp, err := hc.Get(baseURL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(raw) != want {
+			t.Fatalf("GET %s: status=%d body=%q", path, resp.StatusCode, string(raw))
+		}
+	}
+	mResp, err := hc.Get(baseURL + "/internal/metrics")
+	if err != nil || mResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /internal/metrics: err=%v", err)
+	}
+	_ = mResp.Body.Close()
+
+	// 2. /calendar.ics rejects missing token and serves VCALENDAR with valid token.
+	calUnauth, _ := hc.Get(baseURL + "/calendar.ics")
+	if calUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on /calendar.ics without token, got %d", calUnauth.StatusCode)
+	}
+	_ = calUnauth.Body.Close()
+	calAuth, err := hc.Get(baseURL + "/calendar.ics?token=e2e-cal-token")
+	if err != nil || calAuth.StatusCode != http.StatusOK {
+		t.Fatalf("GET /calendar.ics authorized: err=%v status=%d", err, calAuth.StatusCode)
+	}
+	calBody, _ := io.ReadAll(calAuth.Body)
+	_ = calAuth.Body.Close()
+	if !strings.Contains(string(calBody), "BEGIN:VCALENDAR") {
+		t.Fatalf("unexpected ICS body: %q", string(calBody))
+	}
+
+	// 3. Login to Approval Inbox -> fetch CSRF -> approve pending draft -> verify Telegram API received sendMessage.
+	loginResp, err := hc.Get(baseURL + "/?token=e2e-admin-secret")
+	if err != nil || loginResp.StatusCode != http.StatusSeeOther || len(loginResp.Cookies()) == 0 {
+		t.Fatalf("dashboard login failed: err=%v status=%d", err, loginResp.StatusCode)
+	}
+	cookie := loginResp.Cookies()[0]
+	_ = loginResp.Body.Close()
+
+	idxReq, _ := http.NewRequest(http.MethodGet, baseURL+"/", nil)
+	idxReq.AddCookie(cookie)
+	idxResp, err := hc.Do(idxReq)
+	if err != nil || idxResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /: err=%v status=%d", err, idxResp.StatusCode)
+	}
+	idxHTMLBytes, _ := io.ReadAll(idxResp.Body)
+	_ = idxResp.Body.Close()
+	idxHTML := string(idxHTMLBytes)
+	if !strings.Contains(idxHTML, aprID) || !strings.Contains(idxHTML, "tg-preview") {
+		t.Fatalf("expected pending approval %s and rendered preview bubble in dashboard HTML", aprID)
+	}
+	csrfMarker := `name="csrf" value="`
+	csIdx := strings.Index(idxHTML, csrfMarker)
+	if csIdx < 0 {
+		t.Fatal("missing csrf hidden input")
+	}
+	rest := idxHTML[csIdx+len(csrfMarker):]
+	csrf := rest[:strings.IndexByte(rest, '"')]
+
+	form := url.Values{
+		"csrf":   {csrf},
+		"id":     {aprID},
+		"action": {"approve"},
+		"body":   {"Bob, quick E2E verification check?"},
+	}
+	decReq, _ := http.NewRequest(http.MethodPost, baseURL+"/approvals/decide", strings.NewReader(form.Encode()))
+	decReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	decReq.AddCookie(cookie)
+	decResp, err := hc.Do(decReq)
+	if err != nil || decResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /approvals/decide failed: err=%v status=%d", err, decResp.StatusCode)
+	}
+	_ = decResp.Body.Close()
+
+	tgMu.Lock()
+	sentCount := len(tgMessages)
+	tgMu.Unlock()
+	if sentCount != 1 {
+		t.Fatalf("expected 1 Telegram sendMessage dispatched end-to-end, got %d", sentCount)
+	}
+
+	// 4. Graceful shutdown drains cleanly with nil error.
+	hc.CloseIdleConnections()
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("expected clean graceful shutdown, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for graceful drain")
+	}
+}

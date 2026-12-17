@@ -84,4 +84,50 @@ func TestCloudRunDispatchJobAndFailClosed(t *testing.T) {
 	if !strings.HasSuffix(exec.Name, "/executions/exec-1") {
 		t.Fatalf("unexpected execution name: %+v", exec)
 	}
+	if cli.ResultBucket() != "acme-backups" {
+		t.Fatalf("expected ResultBucket=acme-backups, got %q", cli.ResultBucket())
+	}
+}
+
+func TestCloudRunConfigFromEnvAndGCSResultPolling(t *testing.T) {
+	t.Setenv("VERTEX_PROJECT", "acme-proj")
+	t.Setenv("CLOUDRUN_REGION", "us-west1")
+	t.Setenv("CLOUDRUN_JOB_NAME", "ghostteam-worker")
+	t.Setenv("MEDIA_GCS_BUCKET", "acme-media")
+	cfg := ConfigFromEnv()
+	if !cfg.Enabled() || cfg.Project != "acme-proj" || cfg.ResultBucket != "acme-media" {
+		t.Fatalf("unexpected ConfigFromEnv: %+v", cfg)
+	}
+
+	attempts := 0
+	gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts == 1 {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok","slices":3}`))
+	}))
+	defer gcsSrv.Close()
+
+	cli := NewClient(Config{
+		Project:      "acme-proj",
+		JobName:      "ghostteam-worker",
+		ResultBucket: "acme-media",
+		GCSBaseURL:   gcsSrv.URL,
+	})
+	cli.SetHTTPClient(gcsSrv.Client())
+	cli.SetTokenSource(staticToken("tok_gcs"))
+
+	raw, err := cli.WaitForResult(context.Background(), "gs://acme-media/worker-results/t1.json", 5*1e6, 2e9)
+	if err != nil || !strings.Contains(string(raw), `"slices":3`) {
+		t.Fatalf("WaitForResult failed: raw=%q err=%v", string(raw), err)
+	}
+	if attempts < 2 {
+		t.Fatalf("expected poll retry after 404, got %d attempts", attempts)
+	}
+	if _, err := cli.ReadGCSResult(context.Background(), "https://not-gs"); err == nil {
+		t.Fatal("expected error for non-gs:// URI")
+	}
 }
