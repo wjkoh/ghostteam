@@ -42,7 +42,7 @@ type Finding struct {
 	FetchedAt time.Time `json:"fetched_at"`
 }
 
-// Dossier aggregates Ghostbook pre-check results and public enrichment findings.
+// Dossier aggregates GhostBook pre-check results and public enrichment findings.
 type Dossier struct {
 	Query           string    `json:"query"`
 	GhostbookResult string    `json:"ghostbook_result,omitempty"`
@@ -100,7 +100,7 @@ func (c Config) normalized() Config {
 	return c
 }
 
-// Scout performs Ghostbook pre-checks and budget-capped public registry enrichment.
+// Scout performs GhostBook pre-checks and budget-capped public registry enrichment.
 type Scout struct {
 	book              ghostbook.BookClient
 	store             *store.Store
@@ -162,7 +162,7 @@ func (s *Scout) SetClock(fn func() time.Time) {
 	}
 }
 
-// PrecheckAndEnrich checks Ghostbook first, then runs requested providers within the persisted daily USD cap.
+// PrecheckAndEnrich checks GhostBook first, then runs requested providers within the persisted daily USD cap.
 func (s *Scout) PrecheckAndEnrich(ctx context.Context, query string, providers []string) (Dossier, error) {
 	query = strings.TrimSpace(query)
 	dayKey := s.now().UTC().Format("2006-01-02")
@@ -172,7 +172,7 @@ func (s *Scout) PrecheckAndEnrich(ctx context.Context, query string, providers [
 		BudgetLimitUSD: s.budgetUSD,
 	}
 
-	// Step 1: Mandatory Ghostbook pre-check before hitting external registries or asking humans.
+	// Step 1: Mandatory GhostBook pre-check before hitting external registries or asking humans.
 	if s.book != nil && query != "" {
 		if res, err := s.book.Search(ctx, query); err == nil {
 			dossier.GhostbookResult = strings.TrimSpace(res)

@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// CommitSummary represents one Git commit returned by Ghostbook list_recent_changes.
+// CommitSummary represents one Git commit returned by GhostBook list_recent_changes.
 type CommitSummary struct {
 	CommitSHA     string   `json:"commit_sha"`
 	FullSHA       string   `json:"full_sha"`
@@ -126,7 +126,7 @@ func (c *Client) PatchChapter(ctx context.Context, slug, message, content string
 		return nil
 	}
 
-	// Ghostbook's patch_chapter requires surgical old_text/new_text replacement.
+	// GhostBook's patch_chapter requires surgical old_text/new_text replacement.
 	// Read the current chapter, anchor on its unique trailing block, and append cleanly.
 	if rawChap, err := c.ReadChapter(ctx, slug); err == nil {
 		var chap struct {

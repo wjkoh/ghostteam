@@ -734,7 +734,7 @@ func (s *Synthesizer) SummarizeEmail(ctx context.Context, msg email.InboundEmail
 }
 
 // ReplyDM answers a teammate's Telegram DM directly in their language using clean Telegram HTML formatting,
-// grounded strictly in live Ghostbook search results, open /board gap tickets, and scheduled meetings.
+// grounded strictly in live GhostBook search results, open /board gap tickets, and scheduled meetings.
 func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyRequest, maxChars int) (string, error) {
 	if s.client == nil {
 		return "", ErrNotConfigured

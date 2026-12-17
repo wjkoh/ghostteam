@@ -1,5 +1,5 @@
 {
-  description = "GhostTeam: Single-binary 24/7 internal AI agent workforce paired with Ghostbook";
+  description = "GhostTeam: Single-binary 24/7 internal AI agent workforce paired with GhostBook";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -50,7 +50,7 @@
         ];
 
         meta = {
-          description = "Single-binary internal AI agent workforce paired with Ghostbook";
+          description = "Single-binary internal AI agent workforce paired with GhostBook";
           homepage = "https://github.com/wjkoh/ghostteam";
           mainProgram = "ghostteam";
           platforms = supportedSystems;

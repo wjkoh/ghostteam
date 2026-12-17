@@ -418,7 +418,7 @@ func TestColleagueOTPOnboardingBoardSyncCitedPatchAndStagingPromotion(t *testing
 		Policy:       pol,
 		Telegram:     tg,
 		Email:        mail,
-		Ghostbook:    book,
+		GhostBook:    book,
 		Builder:      bld,
 		OTPGenerator: func() (string, error) { return "482910", nil },
 	})
@@ -493,14 +493,14 @@ func TestColleagueOTPOnboardingBoardSyncCitedPatchAndStagingPromotion(t *testing
 		t.Fatalf("expected onboarded dynamic user verified_inbound, got du=%+v found=%v err=%v", du, found, err)
 	}
 
-	// 3. Cited chapter patch halts on invariant conflict without touching Ghostbook.
+	// 3. Cited chapter patch halts on invariant conflict without touching GhostBook.
 	alice, _ := wl.LookupUser(10001)
 	status, err := orch.ApplyCitedPatch(ctx, alice, "T1-001", "04-rails", "Telegram DM", "custody required before any wire")
 	if err != nil || status != "conflict_halted" {
 		t.Fatalf("expected conflict_halted, got status=%q err=%v", status, err)
 	}
 	if _, patched := book.patches["04-rails"]; patched {
-		t.Fatal("contradictory patch must never write to Ghostbook")
+		t.Fatal("contradictory patch must never write to GhostBook")
 	}
 
 	// Valid cited patch writes chapter and syncs /board.
@@ -1062,7 +1062,7 @@ func TestHybridCompilerPrivateMemorySupervisorAndRecallReconciler(t *testing.T) 
 		Policy:    pol,
 		Telegram:  tg,
 		Email:     mail,
-		Ghostbook: book,
+		GhostBook: book,
 		Recall:    rc,
 		MediaDir:  mediaDir,
 		Compiler:  comp,
@@ -1087,7 +1087,7 @@ func TestHybridCompilerPrivateMemorySupervisorAndRecallReconciler(t *testing.T) 
 	if err != nil || nRec != 1 {
 		t.Fatalf("expected 1 reconciled bot, got n=%d err=%v", nRec, err)
 	}
-	// Low-risk factual patch auto-wrote to Ghostbook; high-risk queued approval; contradictory halted.
+	// Low-risk factual patch auto-wrote to GhostBook; high-risk queued approval; contradictory halted.
 	if !strings.Contains(book.patches["01-timeline"], "Q1 launch confirmed.") {
 		t.Fatalf("expected low-risk patch auto-applied to 01-timeline, got %q", book.patches["01-timeline"])
 	}
@@ -1229,7 +1229,7 @@ func TestMasterBookGuardianResolvesTicketAndPromotesSubAgentTasks(t *testing.T) 
 		Store:     st,
 		Policy:    pol,
 		Telegram:  tg,
-		Ghostbook: wb,
+		GhostBook: wb,
 		Compiler:  comp,
 	})
 	ctx := context.Background()
@@ -1410,7 +1410,7 @@ func TestAutoPatchMasterBookWritesHighRiskDirectlyWhileHaltingConflicts(t *testi
 		Store:     st,
 		Policy:    pol,
 		Telegram:  tg,
-		Ghostbook: book,
+		GhostBook: book,
 		Compiler:  comp,
 	})
 	ctx := context.Background()
@@ -1575,7 +1575,7 @@ func TestMultiTurnAgentLoopToolsEnforceReadOnlyAndPolicyGuards(t *testing.T) {
 		Store:     st,
 		Policy:    pol,
 		Telegram:  tg,
-		Ghostbook: book,
+		GhostBook: book,
 		AgentLoop: loop,
 	})
 	ctx := context.Background()
@@ -1674,7 +1674,7 @@ func TestOpinionReconciliationAndWorkingLevelAutonomy(t *testing.T) {
 		Store:     st,
 		Policy:    pol,
 		Telegram:  tg,
-		Ghostbook: book,
+		GhostBook: book,
 		Compiler:  comp,
 		Gate:      &fakeRelevanceGate{scores: map[string]float64{workerName: 0.92, "Carol Exec": 0.92}},
 	})
@@ -1946,7 +1946,7 @@ func TestSurgicalInPlacePatchAndAppendixGLogSync(t *testing.T) {
 		Store:     st,
 		Policy:    pol,
 		Telegram:  tg,
-		Ghostbook: book,
+		GhostBook: book,
 		Compiler:  comp,
 	})
 
@@ -2024,5 +2024,42 @@ func TestNotifyInterestedSkipsMeetingAttendees(t *testing.T) {
 	pending, _ := st.ListApprovals(context.Background(), "pending", 10)
 	if len(pending) != 1 || pending[0].TargetUserID != 10007 {
 		t.Fatalf("expected only non-attendee Diana (10007) queued, got %+v", pending)
+	}
+}
+
+func TestSelfImproveCommandDispatchesPRSandbox(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	jobs := &fakeSliceJobRunner{}
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		CloudRun:  jobs,
+	})
+	if err := orch.HandleTelegramUpdate(context.Background(), telegram.Update{
+		Message: &telegram.Message{
+			Chat: telegram.Chat{ID: 10001, Type: "private"},
+			From: &telegram.User{ID: 10001},
+			Text: "/improve acme/ghostbook add unit test for heading linter",
+		},
+	}); err != nil {
+		t.Fatalf("/improve failed: %v", err)
+	}
+	if len(jobs.dispatched) != 1 || jobs.dispatched[0].Kind != "agent_task" {
+		t.Fatalf("expected 1 agent_task dispatch, got %+v", jobs.dispatched)
+	}
+	if !strings.Contains(jobs.dispatched[0].PayloadJSON, "NEVER push directly to main") {
+		t.Fatalf("expected PR-first guardrail in payload, got %s", jobs.dispatched[0].PayloadJSON)
 	}
 }

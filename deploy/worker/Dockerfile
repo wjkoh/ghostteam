@@ -10,6 +10,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
+# Install Go 1.26.2 toolchain so self-improvement agent tasks can run go vet and go test -race natively.
+RUN curl -fsSL https://go.dev/dl/go1.26.2.linux-amd64.tar.gz | tar -C /usr/local -xzf -
+ENV PATH="/usr/local/go/bin:${PATH}"
+ENV CGO_ENABLED=0
+
 RUN mkdir -p /opt/pw && cd /opt/pw && npm init -y >/dev/null 2>&1 && npm install --no-audit --no-fund playwright@1.52.0 >/dev/null 2>&1
 ENV NODE_PATH=/opt/pw/node_modules
 

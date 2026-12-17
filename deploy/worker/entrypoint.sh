@@ -75,6 +75,7 @@ case "$TASK_KIND" in
     PY_V=$(python3 --version 2>/dev/null || echo "missing")
     FF_V=$(ffmpeg -version 2>/dev/null | head -n1 || echo "missing")
     GIT_V=$(git --version 2>/dev/null || echo "missing")
+    GO_V=$(go version 2>/dev/null || echo "missing")
     jq -n \
       --arg task_id "$TASK_ID" \
       --arg kind "$TASK_KIND" \
@@ -82,7 +83,8 @@ case "$TASK_KIND" in
       --arg python "$PY_V" \
       --arg ffmpeg "$FF_V" \
       --arg git "$GIT_V" \
-      '{status:"ok", task_id:$task_id, kind:$kind, tools:{node:$node, python:$python, ffmpeg:$ffmpeg, git:$git}}' \
+      --arg go "$GO_V" \
+      '{status:"ok", task_id:$task_id, kind:$kind, tools:{node:$node, python:$python, ffmpeg:$ffmpeg, git:$git, go:$go}}' \
       > "$RESULT_FILE"
     ;;
 

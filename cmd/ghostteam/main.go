@@ -281,7 +281,7 @@ func runServe(args []string) error {
 		Telegram:        tgClient,
 		VoiceDownloader: tgClient,
 		Email:           mailClient,
-		Ghostbook:       bookClient,
+		GhostBook:       bookClient,
 		Scout:           scoutWorker,
 		Builder:         builderWorker,
 		CloudRun:        crRunner,

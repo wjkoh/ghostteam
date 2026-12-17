@@ -213,7 +213,7 @@ func formatEventDatePT(t time.Time) string {
 }
 
 // CompileAndApply runs the HIGH-thinking Knowledge Compiler on raw content, stores private or immature notes
-// strictly in GhostTeam SQLite, auto-patches low-risk cited facts to Ghostbook, and queues 1-tap pilot_admin
+// strictly in GhostTeam SQLite, auto-patches low-risk cited facts to GhostBook, and queues 1-tap pilot_admin
 // Telegram approval for high-risk or architectural Master Book edits.
 func (o *Orchestrator) CompileAndApply(
 	ctx context.Context,
@@ -965,7 +965,7 @@ type GuardianResult struct {
 	SyncedPatches    int
 }
 
-// RunBookGuardian polls Ghostbook list_recent_changes (zero LLM cost when idle) and inspects any new human commits
+// RunBookGuardian polls GhostBook list_recent_changes (zero LLM cost when idle) and inspects any new human commits
 // to catch invariant contradictions, auto-close answered /board gaps, propose cross-chapter syncs, and promote
 // high-leverage ideas into concrete next tasks for Scout, Builder, Compiler, and Coordinator sub-agents.
 func (o *Orchestrator) RunBookGuardian(ctx context.Context) (GuardianResult, error) {
@@ -1748,7 +1748,7 @@ func containsHangul(s string) bool {
 	return false
 }
 
-// chapterURL builds a direct Ghostbook chapter link (<base>/chapters/<slug>), falling back to base URL.
+// chapterURL builds a direct GhostBook chapter link (<base>/chapters/<slug>), falling back to base URL.
 func (o *Orchestrator) chapterURL(slugOrFile string) string {
 	base := strings.TrimRight(strings.TrimSpace(o.wl.GhostbookURL), "/")
 	if base == "" {
@@ -1761,7 +1761,7 @@ func (o *Orchestrator) chapterURL(slugOrFile string) string {
 	return base + "/chapters/" + slug
 }
 
-// chapterSectionURL builds a direct Ghostbook section deep link (<base>/chapters/<slug>#<heading-anchor>)
+// chapterSectionURL builds a direct GhostBook section deep link (<base>/chapters/<slug>#<heading-anchor>)
 // using the first Markdown heading found in md, falling back to chapterURL when no heading is present.
 func (o *Orchestrator) chapterSectionURL(slugOrFile, md string) string {
 	u := o.chapterURL(slugOrFile)
@@ -2057,7 +2057,7 @@ func escapeLiteralDollars(md string) string {
 	return strings.Join(lines, "\n")
 }
 
-// sanitizeMasterBookMarkdown applies deterministic STYLE_GUIDE post-draft hygiene before committing to Ghostbook.
+// sanitizeMasterBookMarkdown applies deterministic STYLE_GUIDE post-draft hygiene before committing to GhostBook.
 func sanitizeMasterBookMarkdown(md string, isBriefing bool) string {
 	s := strings.ReplaceAll(strings.TrimSpace(md), "\r\n", "\n")
 	if strings.HasPrefix(s, "```") {

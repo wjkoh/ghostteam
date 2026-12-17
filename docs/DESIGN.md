@@ -4,16 +4,16 @@ Created: Wednesday, December 16, 2026 at 2:30 PM PST · Updated: Wednesday, Dece
 
 ## 1. Architecture Overview
 
-GhostTeam pairs a Git-audited Ghostbook instance with a 24/7 single-binary Go worker pool behind one unified front door: a Telegram bot, a Resend email inbox, and a zero-OAuth iMIP calendar identity on that same email address.
+GhostTeam pairs a Git-audited GhostBook instance with a 24/7 single-binary Go worker pool behind one unified front door: a Telegram bot, a Resend email inbox, and a zero-OAuth iMIP calendar identity on that same email address.
 
 1. **Ingress Layer:** Telegram Bot API polling or webhook including `getFile` voice-note download, Resend inbound email webhook at `POST /webhooks/resend`, and iMIP `.ics` calendar invites arriving on the same Resend route.
 2. **Policy Gate:** Deterministic fail-closed evaluator in `internal/policy` checking `whitelist.json`, dynamic OTP-onboarded colleagues, silent group locks, `never_dm_observer_only` blocks, natural-language snooze windows, daily proactive DM ceilings, character caps, and global `/pause`.
 3. **State Store:** Pure-Go SQLite WAL in `internal/store` storing inbound events, open gap tickets, admin approval queue items, daily outbound rate limits, user snooze windows, OTP onboarding requests, dynamic verified colleagues, persisted daily enrichment spend, runtime pause state, and human edit trajectories.
 4. **Two-Tier Vertex AI Layer:** Keyless GCE workload-identity adapters in `internal/vertex` implementing `DecisionGate` on Gemini Decision 2 above deterministic guardrails and `Synthesizer` on Gemini 4 Neon for 3-line email summaries and multimodal voice transcription.
 5. **Four Internal Workers:**
-   - **Scout:** Observes silent group events, searches Ghostbook before asking humans, and enriches open gaps from SEC, MAS, ACRA, OFAC, and Bright Data behind an atomic daily USD budget ceiling in SQLite.
+   - **Scout:** Observes silent group events, searches GhostBook before asking humans, and enriches open gaps from SEC, MAS, ACRA, OFAC, and Bright Data behind an atomic daily USD budget ceiling in SQLite.
    - **Interviewer:** Dispatches bounded 1:1 Telegram questions with inline buttons, supports 20-second colleague onboarding via 6-digit corporate email OTP plus one-tap approver confirmation, and honors executive approval and holiday snooze rules.
-   - **Compiler:** Transcribes voice notes, processes forwarded emails and meeting transcripts into 60-second 3-line summaries, syncs `/board`, and writes cited Ghostbook diffs while halting on invariant contradictions.
+   - **Compiler:** Transcribes voice notes, processes forwarded emails and meeting transcripts into 60-second 3-line summaries, syncs `/board`, and writes cited GhostBook diffs while halting on invariant contradictions.
    - **Builder:** Delegates heavy CI verification, optional PR auto-approval via a separate reviewer token, staging-only rollout, and post-deploy live plus soak tests to GitHub Actions so the daemon stays within 512M RAM.
 
 ## 2. First-Class Integrations: Calendar-as-a-Service and Meetings
@@ -33,7 +33,7 @@ Instead of requesting OAuth tokens into employees' personal Google Workspace or 
 
 Meeting capture layers cleanly onto the same email and calendar pipeline without running headless browsers on the 512M VM:
 
-- **Phase 1 and 2 Transcript Drop-In:** Forwarded Google Meet Gemini Notes, Zoom AI Companion recaps, or exported transcripts arrive at the Resend inbox, pass through `DecisionGate`, update `/board`, and write cited Ghostbook patches at \$0/hr with zero visible recording bot in executive calls.
+- **Phase 1 and 2 Transcript Drop-In:** Forwarded Google Meet Gemini Notes, Zoom AI Companion recaps, or exported transcripts arrive at the Resend inbox, pass through `DecisionGate`, update `/board`, and write cited GhostBook patches at \$0/hr with zero visible recording bot in executive calls.
 - **Optional Live Silent Observer via Recall.ai:** When live joining is enabled, GhostTeam reads the Meet or Zoom URL from an accepted `.ics` invite or an explicit `/join` command and dispatches a silent Recall.ai bot over REST API. Recall.ai delivers speaker-attributed transcripts or post-call audio plus active-speaker timestamps via webhook for Gemini 4 Neon synthesis.
 - **Meeting Governance Invariants:** Live meeting bots remain strictly opt-in per session, muted on audio, and gated by `pilot_admin` approval whenever external attendees or `never_dm_observer_only` executives appear on the invite roster.
 

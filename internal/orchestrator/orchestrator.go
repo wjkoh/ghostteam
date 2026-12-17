@@ -300,7 +300,7 @@ type Dependencies struct {
 	Telegram        telegram.Sender
 	VoiceDownloader telegram.FileDownloader
 	Email           email.Sender
-	Ghostbook       ghostbook.BookClient
+	GhostBook       ghostbook.BookClient
 	Scout           *scout.Scout
 	Builder         builder.StagingWorker
 	CloudRun        cloudrun.JobRunner
@@ -350,7 +350,7 @@ func New(deps Dependencies) *Orchestrator {
 		tg:            deps.Telegram,
 		voice:         voice,
 		mail:          deps.Email,
-		book:          deps.Ghostbook,
+		book:          deps.GhostBook,
 		scout:         deps.Scout,
 		builder:       deps.Builder,
 		cloudrun:      deps.CloudRun,
@@ -427,7 +427,7 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 		text = strings.TrimSpace(msg.Caption)
 	}
 
-	// Show native Telegram "typing..." indicator during voice download, DecisionGate, and Ghostbook synthesis.
+	// Show native Telegram "typing..." indicator during voice download, DecisionGate, and GhostBook synthesis.
 	stopTyping := o.startTyping(ctx, user.TelegramID)
 	defer stopTyping()
 
@@ -493,7 +493,7 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 			_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 				ChatID: user.TelegramID,
 				Kind:   policy.KindAdminControl,
-				Text:   "Synced /board to Ghostbook.",
+				Text:   "Synced /board to GhostBook.",
 			}, nil)
 			return err
 		}
@@ -505,6 +505,9 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 		}
 		if strings.HasPrefix(text, "/run") {
 			return o.handleRunWorkerCommand(ctx, user, text)
+		}
+		if strings.HasPrefix(text, "/improve") {
+			return o.handleSelfImproveCommand(ctx, user, text)
 		}
 	}
 
@@ -712,7 +715,7 @@ func (o *Orchestrator) DispatchGapQuestion(ctx context.Context, ticketID string,
 		return "", policy.ErrUnknownRecipient
 	}
 
-	// Scout step: check Ghostbook first before asking a human.
+	// Scout step: check GhostBook first before asking a human.
 	var scoutText strings.Builder
 	if o.scout != nil {
 		if dossier, sErr := o.scout.PrecheckAndEnrich(ctx, t.Title, nil); sErr == nil {
@@ -1166,7 +1169,7 @@ func (o *Orchestrator) ReviewGroupPostApproval(ctx context.Context, aprID, actio
 }
 
 // RedraftApproval regenerates a pending proactive_dm or group_post approval draft
-// using gemini-4-neon, grounded in live Ghostbook context, recent meetings, and optional admin guidance.
+// using gemini-4-neon, grounded in live GhostBook context, recent meetings, and optional admin guidance.
 func (o *Orchestrator) RedraftApproval(ctx context.Context, aprID, extraGuidance string) (store.Approval, error) {
 	apr, err := o.store.GetApproval(ctx, aprID)
 	if err != nil {
@@ -1556,7 +1559,7 @@ func (o *Orchestrator) completeOnboardingApproval(ctx context.Context, apr store
 	return err
 }
 
-// RunScoutEnrichment executes Scout Ghostbook pre-check plus public registry enrichment under the daily spend cap.
+// RunScoutEnrichment executes Scout GhostBook pre-check plus public registry enrichment under the daily spend cap.
 func (o *Orchestrator) RunScoutEnrichment(ctx context.Context, ticketID string, providers []string) (scout.Dossier, error) {
 	if o.scout == nil {
 		return scout.Dossier{}, errors.New("orchestrator: scout worker not configured")
@@ -1575,7 +1578,7 @@ func (o *Orchestrator) RunScoutEnrichment(ctx context.Context, ticketID string, 
 	return dossier, err
 }
 
-// SyncBoard renders all gap tickets into a Markdown /board chapter and writes it to Ghostbook.
+// SyncBoard renders all gap tickets into a Markdown /board chapter and writes it to GhostBook.
 func (o *Orchestrator) SyncBoard(ctx context.Context) (string, error) {
 	tickets, err := o.store.ListAllTickets(ctx)
 	if err != nil {
@@ -1601,7 +1604,7 @@ func (o *Orchestrator) SyncBoard(ctx context.Context) (string, error) {
 	return md, nil
 }
 
-// ApplyCitedPatch checks invariants via DecisionGate first, halting on conflict, before patching Ghostbook and syncing /board.
+// ApplyCitedPatch checks invariants via DecisionGate first, halting on conflict, before patching GhostBook and syncing /board.
 func (o *Orchestrator) ApplyCitedPatch(ctx context.Context, user config.User, ticketID, chapter, citation, proposedContent string) (string, error) {
 	check, err := o.gate.CheckContradiction(ctx, chapter, proposedContent)
 	if err != nil {
@@ -2180,6 +2183,86 @@ func (o *Orchestrator) handleRunWorkerCommand(ctx context.Context, admin config.
 		ChatID:    admin.TelegramID,
 		Kind:      policy.KindAdminControl,
 		Text:      fmt.Sprintf("<b>Cloud Run Worker Dispatched</b>\n• Kind: <code>%s</code>\n• Task: <code>%s</code>\n• Execution: <code>%s</code>", html.EscapeString(exec.Kind), html.EscapeString(exec.TaskID), html.EscapeString(exec.Name)),
+		ParseMode: "HTML",
+	}, nil)
+	return err
+}
+
+// handleSelfImproveCommand launches a PR-first Cloud Run coding sandbox targeting GhostBook or GhostTeam
+// with strict guardrails: feature branch only, mandatory go vet + go test -race, zero PII, and no direct pushes to main.
+func (o *Orchestrator) handleSelfImproveCommand(ctx context.Context, admin config.User, text string) error {
+	if o.cloudrun == nil {
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   "Self-improvement sandbox is not configured (set CLOUDRUN_JOB_NAME).",
+		}, nil)
+		return err
+	}
+	if paused, err := o.store.IsPaused(ctx); err != nil {
+		return err
+	} else if paused {
+		return policy.ErrSystemPaused
+	}
+	parts := strings.Fields(strings.TrimSpace(text))
+	if len(parts) < 3 {
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   "Usage: /improve <owner/repo> <sanitized engineering task>",
+		}, nil)
+		return err
+	}
+	repo := strings.TrimSpace(parts[1])
+	if !strings.Contains(repo, "/") || strings.Contains(repo, "..") || strings.Contains(repo, " ") {
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   "Specify repo as owner/name (for example: acme/ghostbook or acme/ghostteam).",
+		}, nil)
+		return err
+	}
+	taskDesc := strings.TrimSpace(strings.Join(parts[2:], " "))
+	objective := fmt.Sprintf(
+		"PR-FIRST SELF-IMPROVEMENT TASK for GitHub repository %s.\n"+
+			"Objective: %s\n\n"+
+			"Mandatory guardrails:\n"+
+			"1. Clone https://github.com/%s.git into /workspace/repo on a new feature branch (agent/improve-...). NEVER push directly to main.\n"+
+			"2. Implement minimal, idiomatic Go changes plus deterministic unit tests.\n"+
+			"3. Run `gofmt -l .`, `go vet ./...`, and `go test -race -count=1 ./...` and confirm 100%% pass.\n"+
+			"4. ZERO PII OR SECRETS: Verify no real private organization names, personal emails, Telegram IDs, or credentials exist in git diff.\n"+
+			"5. NEVER weaken internal/policy or secret-handling guardrails.\n"+
+			"6. If SELF_IMPROVE_GITHUB_TOKEN is set in the environment, push the feature branch and open a GitHub Pull Request via the GitHub REST API; otherwise save the verified `git diff` summary in the final report for human review.",
+		repo, taskDesc, repo,
+	)
+	payloadBytes, _ := json.Marshal(map[string]any{
+		"objective": objective,
+		"repo":      repo,
+		"mode":      "self_improve_pr",
+		"max_turns": 25,
+	})
+	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+		Kind:        "agent_task",
+		PayloadJSON: string(payloadBytes),
+	})
+	if err != nil {
+		_, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   fmt.Sprintf("Self-improve dispatch failed: %v", err),
+		}, nil)
+		return sErr
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:   admin.TelegramID,
+		EventType: "self_improve_dispatched",
+		AfterText: fmt.Sprintf("repo=%s exec=%s task=%s", repo, exec.Name, truncateRunes(taskDesc, 200)),
+		Decision:  "dispatched_pr_sandbox",
+	})
+	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+		ChatID:    admin.TelegramID,
+		Kind:      policy.KindAdminControl,
+		Text:      fmt.Sprintf("<b>Self-Improvement Sandbox Dispatched</b>\n• Repo: <code>%s</code>\n• Mode: PR-first (never pushes to main)\n• Execution: <code>%s</code>", html.EscapeString(repo), html.EscapeString(exec.Name)),
 		ParseMode: "HTML",
 	}, nil)
 	return err

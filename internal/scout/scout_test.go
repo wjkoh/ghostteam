@@ -81,7 +81,7 @@ func TestScoutPrechecksGhostbookAndEnforcesDailyBudgetCeiling(t *testing.T) {
 
 	ctx := context.Background()
 
-	// First enrichment runs Ghostbook pre-check + all 5 providers ($8.00 spent <= $15.00).
+	// First enrichment runs GhostBook pre-check + all 5 providers ($8.00 spent <= $15.00).
 	d1, err := sc.PrecheckAndEnrich(ctx, "Acme Fund IX", []string{
 		ProviderSEC, ProviderMAS, ProviderACRA, ProviderOFAC, ProviderBrightData,
 	})
@@ -89,7 +89,7 @@ func TestScoutPrechecksGhostbookAndEnforcesDailyBudgetCeiling(t *testing.T) {
 		t.Fatalf("PrecheckAndEnrich 1: %v", err)
 	}
 	if len(book.searches) != 1 || d1.GhostbookResult == "" {
-		t.Fatalf("expected Ghostbook pre-check before enrichment, searches=%v", book.searches)
+		t.Fatalf("expected GhostBook pre-check before enrichment, searches=%v", book.searches)
 	}
 	if len(d1.Findings) != 5 {
 		t.Fatalf("expected 5 findings, got %d", len(d1.Findings))
