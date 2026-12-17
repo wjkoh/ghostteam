@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -474,20 +475,28 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		if obj == "" {
 			return map[string]any{"error": "objective is required"}, nil
 		}
+		repoURL := strArg("repo_url")
+		branch := strArg("branch")
 		payloadMap := map[string]any{"objective": obj, "max_turns": 20}
-		if r := strArg("repo_url"); r != "" {
-			payloadMap["repo_url"] = r
+		if repoURL != "" {
+			payloadMap["repo_url"] = repoURL
 		}
-		if br := strArg("branch"); br != "" {
-			payloadMap["branch"] = br
+		if branch != "" {
+			payloadMap["branch"] = branch
 		}
 		pBytes, _ := json.Marshal(payloadMap)
 		exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 			Kind:        "agent_task",
 			PayloadJSON: string(pBytes),
 		})
+		if o.telemetry != nil {
+			o.telemetry.RecordEvent("cloudrun_dispatch", err == nil)
+		}
 		if err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(exec.ResultGCSURI) != "" {
+			o.trackCloudRunPRJob(ctx, exec, normalizeRepoSlug(repoURL), truncateRunes(obj, 100), branch, time.Now().UTC())
 		}
 		return map[string]any{
 			"task_id":        exec.TaskID,
@@ -504,6 +513,55 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		return map[string]any{"result": truncateRunes(out, 8000)}, nil
 	}
 	return map[string]any{"error": fmt.Sprintf("unknown tool %q", name)}, nil
+}
+
+// normalizeRepoSlug extracts a clean "owner/repo" label from a repository URL or slug.
+// It strips credentials, schemes, hosts, queries, and .git suffixes, failing closed to ""
+// for malformed or non-owner/repo inputs so raw credentials are never persisted.
+func normalizeRepoSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var pathPart string
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" {
+			return ""
+		}
+		pathPart = u.Path
+	} else if idx := strings.Index(s, ":"); idx > 0 && !strings.Contains(s[:idx], "/") {
+		pathPart = s[idx+1:]
+	} else {
+		if strings.ContainsAny(s, "@?#") {
+			return ""
+		}
+		pathPart = s
+	}
+	pathPart = strings.Trim(pathPart, "/")
+	parts := strings.Split(pathPart, "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	owner := parts[0]
+	repo := strings.TrimSuffix(parts[1], ".git")
+	if !isSafeRepoSlugPart(owner) || !isSafeRepoSlugPart(repo) {
+		return ""
+	}
+	return owner + "/" + repo
+}
+
+func isSafeRepoSlugPart(part string) bool {
+	if part == "" || part == "." || part == ".." {
+		return false
+	}
+	for i := 0; i < len(part); i++ {
+		c := part[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.User, text, meetingsSummary string) (string, bool) {
