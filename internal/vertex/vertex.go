@@ -783,23 +783,47 @@ func (s *Synthesizer) DraftOutreach(ctx context.Context, req orchestrator.Outrea
 	if maxChars <= 0 {
 		maxChars = 200
 	}
-	sysPrompt := fmt.Sprintf(
-		"You are drafting a short, natural, polite Telegram DM plus 3 fixed one-tap multiple-choice reply buttons from an internal AI project assistant to a teammate. "+
-			"Match the exact language of the question (natural Korean business etiquette with proper honorifics when Korean; crisp executive English when English). "+
-			"Rules: "+
-			"1) Open warmly with the recipient's honorific (e.g. '안녕하세요, OO 과장님/소장님.'). "+
-			"2) Give brief context showing we already reviewed existing project notes, then ask ONE crisp, concrete question. "+
-			"3) Mention they can simply tap one of the buttons below or leave a quick voice/text note. "+
-			"4) NEVER include internal ticket codes like [T1-001], markdown asterisks, bullet lists, quotes, or robotic boilerplate. "+
-			"5) Provide 3 concrete, mutually clear one-tap button labels in `options` (each <= 20 chars, in the same language, e.g. two specific substantive answers plus one '확인 후 회신' or '진행 전 / 예정' option). "+
-			"6) EPISTEMIC HUMILITY: NEVER assume a meeting, call, or external milestone has already occurred unless the provided Master Book context or captured meeting transcripts explicitly confirm it happened with a date. If unconfirmed, ask neutrally about current status and include '아직 진행 전 / 예정' (or 'Not happened yet') as an option. "+
-			"7) Honor any past admin feedback or extra guidance strictly. "+
-			"8) Keep `message` strictly under %d characters. "+
-			"Respond ONLY with JSON: {\"message\": \"string\", \"options\": [\"opt1\", \"opt2\", \"opt3\"]}.",
-		maxChars,
-	)
+	var sysPrompt string
+	if req.Purpose == "interest_share" {
+		sysPrompt = fmt.Sprintf(
+			"You are drafting a short, personalized proactive Telegram heads-up plus 3 fixed one-tap reply buttons from an internal AI project assistant to a teammate. "+
+				"Match the recipient's natural working language (natural Korean business etiquette with proper honorifics if their honorific/name is Korean; crisp executive English if English). "+
+				"Rules: "+
+				"1) Open warmly with their honorific and IMMEDIATELY include a customized, personalized rationale explaining specifically WHY this update matters to THEIR exact focus areas and work (connect concrete details from the update directly to their listed interests; never use generic filler like '관심 있으실 만한 업데이트' or 'thought you might find this interesting'). "+
+				"2) Summarize the concrete takeaway in 1 crisp sentence and include the share URL if provided. "+
+				"3) NEVER include internal ticket codes, markdown asterisks, bullet lists, quotes, or robotic boilerplate. "+
+				"4) Provide 3 short one-tap feedback buttons in `options` (each <= 20 chars, in the recipient's language, e.g. '확인했습니다', '의견 남기기', '이 주제 덜 받기' or 'Got it', 'Share feedback', 'Less on this topic'). "+
+				"5) Also return a concise 1-sentence `rationale` summarizing why this specific teammate was chosen for the admin review card. "+
+				"6) Honor any past admin feedback or extra guidance strictly. "+
+				"7) Keep `message` strictly under %d characters. "+
+				"Respond ONLY with JSON: {\"message\": \"string\", \"rationale\": \"string\", \"options\": [\"opt1\", \"opt2\", \"opt3\"]}.",
+			maxChars,
+		)
+	} else {
+		sysPrompt = fmt.Sprintf(
+			"You are drafting a short, natural, polite Telegram DM plus 3 fixed one-tap multiple-choice reply buttons from an internal AI project assistant to a teammate. "+
+				"Match the exact language of the question (natural Korean business etiquette with proper honorifics when Korean; crisp executive English when English). "+
+				"Rules: "+
+				"1) Open warmly with the recipient's honorific (e.g. '안녕하세요, OO 과장님/소장님.'). "+
+				"2) Give brief context showing we already reviewed existing project notes, then ask ONE crisp, concrete question. "+
+				"3) Mention they can simply tap one of the buttons below or leave a quick voice/text note. "+
+				"4) NEVER include internal ticket codes like [T1-001], markdown asterisks, bullet lists, quotes, or robotic boilerplate. "+
+				"5) Provide 3 concrete, mutually clear one-tap button labels in `options` (each <= 20 chars, in the same language, e.g. two specific substantive answers plus one '확인 후 회신' or '진행 전 / 예정' option). "+
+				"6) EPISTEMIC HUMILITY: NEVER assume a meeting, call, or external milestone has already occurred unless the provided Master Book context or captured meeting transcripts explicitly confirm it happened with a date. If unconfirmed, ask neutrally about current status and include '아직 진행 전 / 예정' (or 'Not happened yet') as an option. "+
+				"7) Honor any past admin feedback or extra guidance strictly. "+
+				"8) Keep `message` strictly under %d characters. "+
+				"Respond ONLY with JSON: {\"message\": \"string\", \"options\": [\"opt1\", \"opt2\", \"opt3\"]}.",
+			maxChars,
+		)
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Recipient: %s (Honorific: %s, Role: %s)\n", req.RecipientName, req.Honorific, req.SeniorityNote)
+	if len(req.RecipientInterests) > 0 {
+		fmt.Fprintf(&b, "Recipient's configured focus areas / interests: %s\n", strings.Join(req.RecipientInterests, ", "))
+	}
+	if strings.TrimSpace(req.ShareLink) != "" {
+		fmt.Fprintf(&b, "Share link URL: %s\n", strings.TrimSpace(req.ShareLink))
+	}
 	if strings.TrimSpace(req.CurrentTime) != "" {
 		fmt.Fprintf(&b, "Current UTC time: %s\n", strings.TrimSpace(req.CurrentTime))
 	}

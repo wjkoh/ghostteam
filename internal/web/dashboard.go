@@ -101,6 +101,8 @@ type approvalView struct {
 	Recipient      string
 	TicketID       string
 	Body           string
+	Rationale      string
+	RelevanceLabel string
 	Options        []string
 	OptionsText    string
 	Status         string
@@ -397,10 +399,20 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		decidedLabel = a.DecidedAt.In(loc).Format("Jan 02, 3:04 PM MST")
 	}
 	var opts []string
+	var rationale, relLabel string
 	if a.Kind == "proactive_dm" {
 		var meta orchestrator.ProactiveDMMeta
-		if json.Unmarshal([]byte(a.MetadataJSON), &meta) == nil && len(meta.Options) > 0 {
-			opts = meta.Options
+		if json.Unmarshal([]byte(a.MetadataJSON), &meta) == nil {
+			if len(meta.Options) > 0 {
+				opts = meta.Options
+			}
+			rationale = strings.TrimSpace(meta.Rationale)
+			if meta.RelevanceScore > 0 {
+				relLabel = fmt.Sprintf("p=%.2f", meta.RelevanceScore)
+			}
+			if meta.SourceKind != "" {
+				kindLabel = "Interest Share"
+			}
 		}
 	}
 	return approvalView{
@@ -410,6 +422,8 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		Recipient:      recipient,
 		TicketID:       a.TicketID,
 		Body:           a.Body,
+		Rationale:      rationale,
+		RelevanceLabel: relLabel,
 		Options:        opts,
 		OptionsText:    strings.Join(opts, "\n"),
 		Status:         a.Status,
@@ -510,6 +524,11 @@ const dashboardHTML = `<!doctype html>
       <form method="POST" action="/approvals/decide">
         <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
         <input type="hidden" name="id" value="{{.ID}}">
+        {{if .Rationale}}
+        <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:10px 12px;margin-bottom:10px;font-size:13px;color:#0c4a6e">
+          <strong>Personalized Rationale{{if .RelevanceLabel}} ({{.RelevanceLabel}}){{end}}:</strong> {{.Rationale}}
+        </div>
+        {{end}}
         <label>{{if .Editable}}Draft Message (editable before sending){{else}}Proposed Action{{end}}</label>
         {{if .Editable}}
           <textarea name="body">{{.Body}}</textarea>

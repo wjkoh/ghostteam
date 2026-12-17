@@ -89,29 +89,38 @@ type MeetingAudioTranscriber interface {
 }
 
 type OutreachDraftRequest struct {
-	RecipientName    string
-	Honorific        string
-	SeniorityNote    string
-	CurrentTime      string
-	UpcomingMeetings string
-	TicketTitle      string
-	TicketQuestion   string
-	Chapter          string
-	GhostbookContext string
-	ScoutFindings    string
-	RecentMeetings   string
-	AdminFeedback    string
-	ExtraGuidance    string
+	RecipientName      string
+	Honorific          string
+	SeniorityNote      string
+	CurrentTime        string
+	UpcomingMeetings   string
+	TicketTitle        string
+	TicketQuestion     string
+	Chapter            string
+	GhostbookContext   string
+	ScoutFindings      string
+	RecentMeetings     string
+	AdminFeedback      string
+	ExtraGuidance      string
+	Purpose            string // "" (default gap question) | "interest_share" (proactive personalized update)
+	RecipientInterests []string
+	ShareLink          string
 }
 
 type OutreachDraftResult struct {
-	Message string   `json:"message"`
-	Options []string `json:"options"`
+	Message   string   `json:"message"`
+	Rationale string   `json:"rationale,omitempty"`
+	Options   []string `json:"options"`
 }
 
-// ProactiveDMMeta stores the fixed one-tap Telegram inline button options for a proactive_dm approval.
+// ProactiveDMMeta stores the fixed one-tap Telegram inline button options and personalized rationale for a proactive_dm approval.
 type ProactiveDMMeta struct {
-	Options []string `json:"options,omitempty"`
+	Options        []string `json:"options,omitempty"`
+	Rationale      string   `json:"rationale,omitempty"`
+	RelevanceScore float64  `json:"relevance_score,omitempty"`
+	SourceKind     string   `json:"source_kind,omitempty"`
+	ShareTitle     string   `json:"share_title,omitempty"`
+	ShareLink      string   `json:"share_link,omitempty"`
 }
 
 type Synthesizer interface {
@@ -1079,18 +1088,36 @@ func (o *Orchestrator) RedraftApproval(ctx context.Context, aprID, extraGuidance
 	if !ok {
 		return apr, policy.ErrUnknownRecipient
 	}
-	var ticket store.Ticket
-	if apr.TicketID != "" {
-		if t, tErr := o.store.GetTicket(ctx, apr.TicketID); tErr == nil {
-			ticket = t
+	var existingMeta ProactiveDMMeta
+	_ = json.Unmarshal([]byte(apr.MetadataJSON), &existingMeta)
+
+	var draft OutreachDraftResult
+	var nextMeta ProactiveDMMeta
+	if existingMeta.SourceKind != "" {
+		draft = o.draftInterestHeadsUp(ctx, user, existingMeta.SourceKind, existingMeta.ShareTitle, apr.Body, existingMeta.ShareLink, extraGuidance)
+		nextMeta = ProactiveDMMeta{
+			Options:        draft.Options,
+			Rationale:      draft.Rationale,
+			RelevanceScore: existingMeta.RelevanceScore,
+			SourceKind:     existingMeta.SourceKind,
+			ShareTitle:     existingMeta.ShareTitle,
+			ShareLink:      existingMeta.ShareLink,
 		}
+	} else {
+		var ticket store.Ticket
+		if apr.TicketID != "" {
+			if t, tErr := o.store.GetTicket(ctx, apr.TicketID); tErr == nil {
+				ticket = t
+			}
+		}
+		if ticket.Question == "" {
+			ticket.Question = apr.Body
+			ticket.Title = apr.TicketID
+		}
+		draft = o.draftGapOutreach(ctx, user, ticket, "", extraGuidance)
+		nextMeta = ProactiveDMMeta{Options: draft.Options}
 	}
-	if ticket.Question == "" {
-		ticket.Question = apr.Body
-		ticket.Title = apr.TicketID
-	}
-	draft := o.draftGapOutreach(ctx, user, ticket, "", extraGuidance)
-	metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
+	metaBytes, _ := json.Marshal(nextMeta)
 	if err := o.store.UpdateApprovalDraft(ctx, apr.ID, draft.Message, string(metaBytes)); err != nil {
 		return apr, err
 	}

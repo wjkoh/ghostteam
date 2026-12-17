@@ -1343,6 +1343,9 @@ func TestInterestMatchedProactiveSharingAndPolicyGuards(t *testing.T) {
 	if err := json.Unmarshal([]byte(pending[0].MetadataJSON), &meta); err != nil || len(meta.Options) != 3 {
 		t.Fatalf("expected 3 one-tap feedback buttons in MetadataJSON, got %q err=%v", pending[0].MetadataJSON, err)
 	}
+	if !strings.Contains(strings.ToLower(pending[0].Body), "settlement rails") || meta.Rationale == "" || meta.RelevanceScore < 0.90 {
+		t.Fatalf("expected personalized rationale in DM body and metadata, body=%q meta=%+v", pending[0].Body, meta)
+	}
 
 	// 2. Commit authored by Bob himself is skipped for master_book_change.
 	nSelf := orch.NotifyInterestedTeammates(ctx, "master_book_change", "book:sha_bob",

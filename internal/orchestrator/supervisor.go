@@ -972,8 +972,15 @@ func (o *Orchestrator) NotifyInterestedTeammates(ctx context.Context, sourceKind
 			continue
 		}
 
-		draft := o.draftInterestHeadsUp(ctx, user, sourceKind, title, summary, linkURL)
-		metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
+		draft := o.draftInterestHeadsUp(ctx, user, sourceKind, title, summary, linkURL, "")
+		metaBytes, _ := json.Marshal(ProactiveDMMeta{
+			Options:        draft.Options,
+			Rationale:      draft.Rationale,
+			RelevanceScore: score,
+			SourceKind:     sourceKind,
+			ShareTitle:     title,
+			ShareLink:      linkURL,
+		})
 		if aprID, err := o.store.CreateApproval(ctx, store.Approval{
 			Kind:         "proactive_dm",
 			TargetUserID: user.TelegramID,
@@ -981,7 +988,11 @@ func (o *Orchestrator) NotifyInterestedTeammates(ctx context.Context, sourceKind
 			Body:         draft.Message,
 			MetadataJSON: string(metaBytes),
 		}); err == nil {
-			o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Interest Share (p=%.2f) -> %s", score, user.DisplayName), draft.Message)
+			preview := draft.Message
+			if strings.TrimSpace(draft.Rationale) != "" {
+				preview = fmt.Sprintf("Why %s: %s\n\n%s", user.DisplayName, draft.Rationale, draft.Message)
+			}
+			o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Interest Share (p=%.2f) -> %s", score, user.DisplayName), preview)
 			queued++
 		}
 	}
@@ -1031,38 +1042,99 @@ func matchesAuthorEmail(summary string, emails []string) bool {
 	return false
 }
 
-func (o *Orchestrator) draftInterestHeadsUp(ctx context.Context, user config.User, sourceKind, title, summary, linkURL string) OutreachDraftResult {
-	defaultOpts := []string{"확인했습니다", "의견 남기기", "이 주제 덜 받기"}
+func (o *Orchestrator) draftInterestHeadsUp(ctx context.Context, user config.User, sourceKind, title, summary, linkURL, extraGuidance string) OutreachDraftResult {
+	isKorean := containsHangul(user.Honorific) || containsHangul(user.DisplayName)
+	defaultOpts := []string{"Got it", "Share feedback", "Less on this topic"}
+	if isKorean {
+		defaultOpts = []string{"확인했습니다", "의견 남기기", "이 주제 덜 받기"}
+	}
 	prefix := strings.TrimSpace(user.Honorific)
 	if prefix == "" {
 		prefix = strings.TrimSpace(user.DisplayName)
 	}
-	fallback := fmt.Sprintf("안녕하세요, %s. 관심 있으실 만한 업데이트(%s)가 올라와 공유드립니다. %s", prefix, truncateRunes(title, 60), linkURL)
+	matchedTopic := matchedInterestPhrase(user.Interests, title+"\n"+summary)
+	var fallbackMsg, fallbackRationale string
+	if isKorean {
+		fallbackRationale = fmt.Sprintf("%s님의 핵심 관심 분야인 '%s'와 직접 맞닿은 %s 업데이트입니다.", prefix, matchedTopic, sourceKind)
+		fallbackMsg = fmt.Sprintf("안녕하세요, %s. 평소에 챙기고 계신 %s 영역과 직접 연결된 업데이트(%s)가 올라와 공유드립니다. %s",
+			prefix, matchedTopic, truncateRunes(title, 60), linkURL)
+	} else {
+		fallbackRationale = fmt.Sprintf("Directly relevant to %s's focus on %s (%s).", prefix, matchedTopic, sourceKind)
+		fallbackMsg = fmt.Sprintf("Hi %s, sharing this because it connects directly to your focus on %s: %s. %s",
+			prefix, matchedTopic, truncateRunes(title, 60), linkURL)
+	}
 	if o.synth == nil {
-		return OutreachDraftResult{Message: truncateRunes(fallback, o.wl.MaxTelegramChars), Options: defaultOpts}
+		return OutreachDraftResult{
+			Message:   truncateRunes(fallbackMsg, o.wl.MaxTelegramChars),
+			Rationale: fallbackRationale,
+			Options:   defaultOpts,
+		}
 	}
 	if _, isTpl := o.synth.(TemplateSynthesizer); isTpl {
-		return OutreachDraftResult{Message: truncateRunes(fallback, o.wl.MaxTelegramChars), Options: defaultOpts}
+		return OutreachDraftResult{
+			Message:   truncateRunes(fallbackMsg, o.wl.MaxTelegramChars),
+			Rationale: fallbackRationale,
+			Options:   defaultOpts,
+		}
 	}
 	draft, err := o.synth.DraftOutreach(ctx, OutreachDraftRequest{
-		RecipientName:    user.DisplayName,
-		Honorific:        user.Honorific,
-		SeniorityNote:    fmt.Sprintf("interested in: %s", strings.Join(user.Interests, ", ")),
-		TicketTitle:      title,
-		TicketQuestion:   fmt.Sprintf("Share a brief, warm 2-sentence heads-up about this %s update tailored to their interests, including link %s if relevant. Suggest 3 short feedback buttons like '확인했습니다', '의견 남기기', '이 주제 덜 받기'.", sourceKind, linkURL),
-		GhostbookContext: truncateRunes(summary, 1800),
+		RecipientName:      user.DisplayName,
+		Honorific:          user.Honorific,
+		SeniorityNote:      fmt.Sprintf("focus areas: %s", strings.Join(user.Interests, ", ")),
+		TicketTitle:        title,
+		TicketQuestion:     fmt.Sprintf("Proactively share this %s update with a personalized rationale connecting concrete facts in the update to their exact focus areas.", sourceKind),
+		GhostbookContext:   truncateRunes(summary, 2200),
+		ExtraGuidance:      extraGuidance,
+		Purpose:            "interest_share",
+		RecipientInterests: user.Interests,
+		ShareLink:          linkURL,
 	}, o.wl.MaxTelegramChars)
 	if err != nil || strings.TrimSpace(draft.Message) == "" {
-		return OutreachDraftResult{Message: truncateRunes(fallback, o.wl.MaxTelegramChars), Options: defaultOpts}
+		return OutreachDraftResult{
+			Message:   truncateRunes(fallbackMsg, o.wl.MaxTelegramChars),
+			Rationale: fallbackRationale,
+			Options:   defaultOpts,
+		}
 	}
 	opts := sanitizeOptions(draft.Options)
 	if len(opts) == 0 {
 		opts = defaultOpts
 	}
-	return OutreachDraftResult{
-		Message: truncateRunes(strings.TrimSpace(draft.Message), o.wl.MaxTelegramChars),
-		Options: opts,
+	rationale := strings.TrimSpace(draft.Rationale)
+	if rationale == "" {
+		rationale = fallbackRationale
 	}
+	return OutreachDraftResult{
+		Message:   truncateRunes(strings.TrimSpace(draft.Message), o.wl.MaxTelegramChars),
+		Rationale: truncateRunes(rationale, 240),
+		Options:   opts,
+	}
+}
+
+func matchedInterestPhrase(interests []string, text string) string {
+	lower := strings.ToLower(text)
+	for _, raw := range interests {
+		phrase := strings.TrimSpace(raw)
+		if phrase != "" && strings.Contains(lower, strings.ToLower(phrase)) {
+			return phrase
+		}
+	}
+	for _, raw := range interests {
+		phrase := strings.TrimSpace(raw)
+		if phrase != "" {
+			return phrase
+		}
+	}
+	return "project updates"
+}
+
+func containsHangul(s string) bool {
+	for _, r := range s {
+		if r >= 0xAC00 && r <= 0xD7A3 {
+			return true
+		}
+	}
+	return false
 }
 
 func inDaytimeWindow(now time.Time, timezone string, startHour, endHour int) bool {
