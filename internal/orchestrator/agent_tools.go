@@ -475,19 +475,31 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			return map[string]any{"error": "objective is required"}, nil
 		}
 		payloadMap := map[string]any{"objective": obj, "max_turns": 20}
-		if r := strArg("repo_url"); r != "" {
-			payloadMap["repo_url"] = r
+		repoURL := strArg("repo_url")
+		if repoURL != "" {
+			payloadMap["repo_url"] = repoURL
 		}
-		if br := strArg("branch"); br != "" {
-			payloadMap["branch"] = br
+		branch := strArg("branch")
+		if branch != "" {
+			payloadMap["branch"] = branch
 		}
 		pBytes, _ := json.Marshal(payloadMap)
 		exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 			Kind:        "agent_task",
 			PayloadJSON: string(pBytes),
 		})
+		if o.telemetry != nil {
+			o.telemetry.RecordEvent("cloudrun_dispatch", err == nil)
+		}
 		if err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(exec.ResultGCSURI) != "" {
+			repoLabel := repoURL
+			if repoLabel == "" {
+				repoLabel = "sandbox"
+			}
+			o.trackCloudRunPRJob(ctx, exec, repoLabel, truncateRunes(obj, 120), branch, time.Now().UTC())
 		}
 		return map[string]any{
 			"task_id":        exec.TaskID,
