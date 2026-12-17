@@ -28,6 +28,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/email"
 	"github.com/wjkoh/ghostteam/internal/ghostbook"
+	"github.com/wjkoh/ghostteam/internal/mcp"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/recall"
 	"github.com/wjkoh/ghostteam/internal/scout"
@@ -272,6 +273,8 @@ type Orchestrator struct {
 	gate          DecisionGate
 	synth         Synthesizer
 	compiler      KnowledgeCompiler
+	agentLoop     AgentLoopRunner
+	mcp           *mcp.Registry
 	otpGen        func() (string, error)
 	log           *slog.Logger
 	botLocks      sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id
@@ -294,6 +297,8 @@ type Dependencies struct {
 	Gate            DecisionGate
 	Synthesizer     Synthesizer
 	Compiler        KnowledgeCompiler
+	AgentLoop       AgentLoopRunner
+	MCPRegistry     *mcp.Registry
 	OTPGenerator    func() (string, error)
 	Logger          *slog.Logger
 }
@@ -342,6 +347,8 @@ func New(deps Dependencies) *Orchestrator {
 		gate:          gate,
 		synth:         synth,
 		compiler:      compiler,
+		agentLoop:     deps.AgentLoop,
+		mcp:           deps.MCPRegistry,
 		otpGen:        otpGen,
 		log:           lg,
 	}
@@ -620,6 +627,10 @@ func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.Use
 		for _, n := range pnotes {
 			fmt.Fprintf(&mb, "- [%s] %s\n", n.Sensitivity, truncateRunes(n.Content, 240))
 		}
+	}
+
+	if reply, ok := o.answerDMWithAgentLoop(ctx, user, text, mb.String()); ok {
+		return reply
 	}
 
 	var gb strings.Builder

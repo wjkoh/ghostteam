@@ -846,8 +846,14 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 	notes := goal.Notes
 	var scoutText strings.Builder
 
-	// 1. Scout sub-agent: research Ghostbook and Bright Data open-web SERP under the daily USD cap.
-	if o.scout != nil {
+	// 1. Multi-turn Research & Execution Agent (gemini-4-neon HIGH + native/MCP tools), falling back to fixed Scout pass offline.
+	if findings, turns, calls, usedLoop := o.runGoalWithAgentLoop(ctx, goal, now); usedLoop {
+		if findings != "" {
+			scoutText.WriteString(findings)
+			scoutText.WriteByte('\n')
+		}
+		notes = fmt.Sprintf("agent_loop turns=%d tools=%d", turns, len(calls))
+	} else if o.scout != nil {
 		query := strings.TrimSpace(goal.Title + " " + goal.Description)
 		var providers []string
 		if o.scout.BrightDataEnabled() {

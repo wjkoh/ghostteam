@@ -23,6 +23,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/email"
 	"github.com/wjkoh/ghostteam/internal/ghostbook"
+	"github.com/wjkoh/ghostteam/internal/mcp"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/recall"
@@ -206,20 +207,42 @@ func runServe(args []string) error {
 	var gate orchestrator.DecisionGate
 	var synth orchestrator.Synthesizer
 	var compiler orchestrator.KnowledgeCompiler
+	var agentLoop orchestrator.AgentLoopRunner
 	vCfg := vertex.ConfigFromEnv()
 	if vCfg.Enabled() {
 		vClient := vertex.NewClient(vCfg)
 		gate = vertex.NewDecisionGate(vClient)
 		synth = vertex.NewSynthesizer(vClient, wl.GhostbookURL)
 		compiler = vertex.NewCompiler(vClient)
+		agentLoop = vertex.NewAgentRunner(vClient)
 		logger.Info("vertex ai adapters enabled",
 			"vertex_project", vCfg.VertexProject,
 			"vertex_location", vCfg.VertexLocation,
 			"decision_model", vCfg.DecisionModel,
 			"neon_model", vCfg.NeonModel,
+			"multi_turn_agent_loop", true,
 		)
 	} else {
 		logger.Info("VERTEX_PROJECT and GEMINI_API_KEY unset; using deterministic offline gate, synthesizer, and compiler")
+	}
+
+	var mcpConfigs []mcp.ServerConfig
+	mcpConfigs = append(mcpConfigs, wl.MCPServers...)
+	if rawMCP := strings.TrimSpace(os.Getenv("MCP_SERVERS_JSON")); rawMCP != "" {
+		var envServers []mcp.ServerConfig
+		if err := json.Unmarshal([]byte(rawMCP), &envServers); err != nil {
+			logger.Warn("failed to parse MCP_SERVERS_JSON", "err", err)
+		} else {
+			mcpConfigs = append(mcpConfigs, envServers...)
+		}
+	}
+	var mcpRegistry *mcp.Registry
+	if len(mcpConfigs) > 0 {
+		mcpRegistry = mcp.NewRegistry(mcpConfigs)
+		discCtx, cancelDisc := context.WithTimeout(context.Background(), 15*time.Second)
+		tools, errs := mcpRegistry.DiscoverAll(discCtx)
+		cancelDisc()
+		logger.Info("external mcp servers discovered", "servers", len(mcpConfigs), "tools", len(tools), "errors", len(errs))
 	}
 
 	var recallClient *recall.Client
@@ -268,6 +291,8 @@ func runServe(args []string) error {
 		Gate:            gate,
 		Synthesizer:     synth,
 		Compiler:        compiler,
+		AgentLoop:       agentLoop,
+		MCPRegistry:     mcpRegistry,
 		Logger:          logger,
 	})
 	if n, err := orch.SeedInitialGaps(context.Background()); err == nil {

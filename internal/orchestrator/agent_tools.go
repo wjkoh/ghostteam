@@ -1,0 +1,492 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/wjkoh/ghostteam/internal/cloudrun"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/ghostbook"
+	"github.com/wjkoh/ghostteam/internal/scout"
+	"github.com/wjkoh/ghostteam/internal/store"
+)
+
+// AgentToolSpec declares one callable tool exposed to the multi-turn gemini-4-neon function-calling loop.
+type AgentToolSpec struct {
+	Name        string
+	Description string
+	Parameters  map[string]any
+}
+
+// AgentToolExecutor executes a single tool call requested by gemini-4-neon and returns a JSON-serializable map.
+type AgentToolExecutor func(ctx context.Context, name string, args map[string]any) (map[string]any, error)
+
+// AgentLoopRequest configures one bounded multi-turn thinking and tool-calling session.
+type AgentLoopRequest struct {
+	Model         string
+	ThinkingLevel string // "LOW" | "HIGH"
+	SystemPrompt  string
+	UserPrompt    string
+	MaxTurns      int
+	Tools         []AgentToolSpec
+	Execute       AgentToolExecutor
+}
+
+// AgentLoopResult captures the final grounded response plus telemetry for trajectory auditing.
+type AgentLoopResult struct {
+	Text      string
+	TurnsUsed int
+	ToolCalls []string
+}
+
+// AgentLoopRunner abstracts the multi-turn Vertex AI function-calling loop for hermetic offline testing.
+type AgentLoopRunner interface {
+	RunAgentLoop(ctx context.Context, req AgentLoopRequest) (AgentLoopResult, error)
+}
+
+func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
+	tools := []AgentToolSpec{
+		{
+			Name:        "search_book",
+			Description: "Full-text BM25 and exact substring search across all chapters of the Master Book.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "STRING", "description": "Keywords, topic, or exact phrase to find"},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			Name:        "read_chapter",
+			Description: "Read the full Markdown content, revision SHA, and live URL of a Master Book chapter (or STYLE_GUIDE) by slug.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"slug": map[string]any{"type": "STRING", "description": "Chapter slug without .md, e.g. 04-settlement-rails or briefing-2026-12-15-acme-call"},
+				},
+				"required": []string{"slug"},
+			},
+		},
+		{
+			Name:        "list_recent_book_changes",
+			Description: "List recent Git commits made to the Master Book with authors, commit messages, and changed files.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"limit": map[string]any{"type": "INTEGER", "description": "Number of recent commits (1-15)"},
+				},
+			},
+		},
+		{
+			Name:        "list_open_gaps",
+			Description: "List all tracked /board gap tickets, their statuses, target chapters, and owners.",
+			Parameters:  map[string]any{"type": "OBJECT", "properties": map[string]any{}},
+		},
+		{
+			Name:        "list_recent_meetings",
+			Description: "List recently captured meeting recordings, participants, summaries, and transcript excerpts.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"limit": map[string]any{"type": "INTEGER", "description": "Maximum number of meetings (1-6)"},
+				},
+			},
+		},
+		{
+			Name:        "list_private_notes",
+			Description: "List private working-memory notes stored in GhostTeam SQLite (strictly scoped to caller visibility).",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"limit": map[string]any{"type": "INTEGER", "description": "Maximum notes to return (1-10)"},
+				},
+			},
+		},
+	}
+
+	if o.scout != nil && o.scout.BrightDataEnabled() {
+		tools = append(tools, AgentToolSpec{
+			Name:        "search_web_brightdata",
+			Description: "Run a live open-web Google SERP search via Bright Data (strictly bounded by the daily USD budget cap).",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "STRING", "description": "Focused web search query"},
+				},
+				"required": []string{"query"},
+			},
+		})
+	}
+
+	if !readOnly {
+		tools = append(tools,
+			AgentToolSpec{
+				Name:        "save_private_note",
+				Description: "Store a sensitive, early, or working-draft finding strictly in private GhostTeam SQLite memory (never published to Master Book).",
+				Parameters: map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"sensitivity":  map[string]any{"type": "STRING", "enum": []string{"private_only", "working_draft", "candidate_for_book"}},
+						"chapter_hint": map[string]any{"type": "STRING"},
+						"content":      map[string]any{"type": "STRING"},
+					},
+					"required": []string{"content"},
+				},
+			},
+			AgentToolSpec{
+				Name:        "queue_teammate_outreach",
+				Description: "Queue an approval-gated 1:1 Telegram DM draft in the Admin Approval Inbox for a proactive_pilot teammate. Never sends directly.",
+				Parameters: map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"telegram_id": map[string]any{"type": "INTEGER", "description": "Numeric Telegram user ID of an eligible proactive_pilot teammate"},
+						"title":       map[string]any{"type": "STRING"},
+						"question":    map[string]any{"type": "STRING"},
+					},
+					"required": []string{"telegram_id", "title", "question"},
+				},
+			},
+		)
+		if o.cloudrun != nil {
+			tools = append(tools, AgentToolSpec{
+				Name:        "dispatch_sandbox_agent",
+				Description: "Launch an isolated ephemeral Cloud Run Linux sandbox worker (4 vCPU, 8 GiB, Playwright Chromium, git, Node, Python, ffmpeg) for heavy coding or browser verification.",
+				Parameters: map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"objective": map[string]any{"type": "STRING", "description": "Clear engineering or browser verification task"},
+						"repo_url":  map[string]any{"type": "STRING", "description": "Optional https:// git repository URL to clone"},
+						"branch":    map[string]any{"type": "STRING", "description": "Optional git branch name"},
+					},
+					"required": []string{"objective"},
+				},
+			})
+		}
+	}
+
+	if o.mcp != nil {
+		for _, t := range o.mcp.Tools(readOnly) {
+			tools = append(tools, AgentToolSpec{
+				Name:        t.FullName,
+				Description: fmt.Sprintf("[MCP:%s] %s", t.ServerName, t.Description),
+				Parameters:  t.Parameters,
+			})
+		}
+	}
+	return tools
+}
+
+func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, caller config.User, name string, args map[string]any) (map[string]any, error) {
+	strArg := func(k string) string {
+		if v, ok := args[k].(string); ok {
+			return strings.TrimSpace(v)
+		}
+		return ""
+	}
+	intArg := func(k string, def int) int {
+		switch v := args[k].(type) {
+		case float64:
+			if int(v) > 0 {
+				return int(v)
+			}
+		case int:
+			if v > 0 {
+				return v
+			}
+		case int64:
+			if int(v) > 0 {
+				return int(v)
+			}
+		}
+		return def
+	}
+
+	switch name {
+	case "search_book":
+		if o.book == nil {
+			return map[string]any{"error": "ghostbook client not configured"}, nil
+		}
+		q := strArg("query")
+		if q == "" {
+			return map[string]any{"error": "query is required"}, nil
+		}
+		res, err := o.book.Search(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"matches": truncateRunes(strings.TrimSpace(res), 6000)}, nil
+
+	case "read_chapter":
+		if o.book == nil {
+			return map[string]any{"error": "ghostbook client not configured"}, nil
+		}
+		slug := normalizeChapterSlug(strArg("slug"))
+		if slug == "" && strings.EqualFold(strArg("slug"), "STYLE_GUIDE") {
+			slug = "STYLE_GUIDE"
+		}
+		if slug == "" {
+			return map[string]any{"error": "valid chapter slug is required"}, nil
+		}
+		raw, err := o.book.ReadChapter(ctx, slug)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"slug":     slug,
+			"live_url": o.chapterURL(slug),
+			"content":  truncateRunes(extractChapterMarkdown(raw), 10000),
+		}, nil
+
+	case "list_recent_book_changes":
+		watcher, ok := o.book.(ghostbook.BookWatcher)
+		if !ok || o.book == nil {
+			return map[string]any{"commits": []any{}}, nil
+		}
+		lim := intArg("limit", 8)
+		if lim > 15 {
+			lim = 15
+		}
+		commits, err := watcher.ListRecentChanges(ctx, lim)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"commits": commits}, nil
+
+	case "list_open_gaps":
+		tickets, err := o.store.ListAllTickets(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"tickets": tickets}, nil
+
+	case "list_recent_meetings":
+		lim := intArg("limit", 4)
+		if lim > 6 {
+			lim = 6
+		}
+		arts, err := o.store.ListRecentMeetingArtifacts(ctx, lim)
+		if err != nil {
+			return nil, err
+		}
+		rows := make([]map[string]any, 0, len(arts))
+		for _, a := range arts {
+			rows = append(rows, map[string]any{
+				"bot_id":       a.BotID,
+				"title":        a.Title,
+				"participants": a.Participants,
+				"summary":      truncateRunes(a.Summary, 1000),
+				"excerpt":      truncateRunes(a.Transcript, 1600),
+				"updated_at":   a.UpdatedAt.UTC().Format(time.RFC3339),
+			})
+		}
+		return map[string]any{"meetings": rows}, nil
+
+	case "list_private_notes":
+		lim := intArg("limit", 6)
+		if lim > 10 {
+			lim = 10
+		}
+		isAdmin := caller.Tier == config.TierPilotAdmin || (!readOnly && caller.TelegramID == 0)
+		notes, err := o.store.ListPrivateNotesForUser(ctx, caller.TelegramID, isAdmin, lim)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"notes": notes}, nil
+
+	case "search_web_brightdata":
+		if o.scout == nil || !o.scout.BrightDataEnabled() {
+			return map[string]any{"error": "brightdata search not enabled"}, nil
+		}
+		q := strArg("query")
+		if q == "" {
+			return map[string]any{"error": "query is required"}, nil
+		}
+		dossier, err := o.scout.PrecheckAndEnrich(ctx, q, []string{scout.ProviderBrightData})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"findings":         dossier.Findings,
+			"daily_spend_usd":  dossier.DailySpendUSD,
+			"budget_exhausted": dossier.BudgetExhausted,
+		}, nil
+
+	case "save_private_note":
+		if readOnly {
+			return map[string]any{"error": "not allowed in read-only mode"}, nil
+		}
+		content := strArg("content")
+		if content == "" {
+			return map[string]any{"error": "content is required"}, nil
+		}
+		sens := strArg("sensitivity")
+		if sens == "" {
+			sens = "working_draft"
+		}
+		id, err := o.store.CreatePrivateNote(ctx, store.PrivateNote{
+			OwnerUserID: caller.TelegramID,
+			SourceKind:  "agent_loop",
+			SourceRef:   "supervisor",
+			Sensitivity: sens,
+			ChapterHint: strArg("chapter_hint"),
+			Content:     content,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"note_id": id, "status": "saved"}, nil
+
+	case "queue_teammate_outreach":
+		if readOnly {
+			return map[string]any{"error": "not allowed in read-only mode"}, nil
+		}
+		targetID := int64(intArg("telegram_id", 0))
+		user, ok := o.wl.LookupUser(targetID)
+		if !ok || user.Tier == config.TierNeverDM || user.Tier == config.TierPilotAdmin || user.Tier != config.TierProactivePilot {
+			return map[string]any{"error": "recipient is not eligible for proactive_pilot outreach"}, nil
+		}
+		title := strArg("title")
+		question := strArg("question")
+		if title == "" || question == "" {
+			return map[string]any{"error": "title and question are required"}, nil
+		}
+		draft := o.draftGapOutreach(ctx, user, store.Ticket{Title: title, Question: question}, "", "")
+		metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
+		aprID, err := o.store.CreateApproval(ctx, store.Approval{
+			Kind:         "proactive_dm",
+			TargetUserID: targetID,
+			Body:         draft.Message,
+			MetadataJSON: string(metaBytes),
+		})
+		if err != nil {
+			return nil, err
+		}
+		o.notifyAdminsApproval(ctx, aprID, "Agent Outreach Draft -> "+user.DisplayName, draft.Message)
+		return map[string]any{"approval_id": aprID, "status": "queued_for_admin_approval"}, nil
+
+	case "dispatch_sandbox_agent":
+		if readOnly {
+			return map[string]any{"error": "not allowed in read-only mode"}, nil
+		}
+		if o.cloudrun == nil {
+			return map[string]any{"error": "cloud run worker not configured"}, nil
+		}
+		obj := strArg("objective")
+		if obj == "" {
+			return map[string]any{"error": "objective is required"}, nil
+		}
+		payloadMap := map[string]any{"objective": obj, "max_turns": 20}
+		if r := strArg("repo_url"); r != "" {
+			payloadMap["repo_url"] = r
+		}
+		if br := strArg("branch"); br != "" {
+			payloadMap["branch"] = br
+		}
+		pBytes, _ := json.Marshal(payloadMap)
+		exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+			Kind:        "agent_task",
+			PayloadJSON: string(pBytes),
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"task_id":        exec.TaskID,
+			"execution":      exec.Name,
+			"result_gcs_uri": exec.ResultGCSURI,
+		}, nil
+	}
+
+	if strings.HasPrefix(name, "mcp_") && o.mcp != nil {
+		out, err := o.mcp.Call(ctx, name, args, readOnly)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"result": truncateRunes(out, 8000)}, nil
+	}
+	return map[string]any{"error": fmt.Sprintf("unknown tool %q", name)}, nil
+}
+
+func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.User, text, meetingsSummary string) (string, bool) {
+	if o.agentLoop == nil {
+		return "", false
+	}
+	maxChars := o.directReplyLimit()
+	sysPrompt := fmt.Sprintf(
+		"You are GhostTeam, an autonomous internal AI agent team replying to a teammate in Telegram DM. "+
+			"Use your tools (search_book, read_chapter, list_recent_book_changes, list_open_gaps, list_recent_meetings, list_private_notes, search_web_brightdata, and any MCP tools) across multiple turns whenever needed to verify exact facts, compare chapters, or inspect recent meetings before answering. "+
+			"Reply in the exact same language as the user's message (Korean or English). "+
+			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
+			"Use a crisp bold header line, clean newline bullets starting with '• ', and end with clickable links to the exact related Master Book chapter or section URL(s) (%s/chapters/<slug>#<section>) rather than the bare homepage whenever specific chapters apply. "+
+			"Escape literal & as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags. "+
+			"Never fabricate facts. Keep the entire reply strictly under %d characters.",
+		strings.TrimRight(o.wl.GhostbookURL, "/"), maxChars,
+	)
+	var prompt strings.Builder
+	fmt.Fprintf(&prompt, "Teammate: %s (%s, role: %s)\n", user.DisplayName, user.Honorific, user.Role)
+	fmt.Fprintf(&prompt, "Current UTC time: %s\n", time.Now().UTC().Format(time.RFC3339))
+	if strings.TrimSpace(meetingsSummary) != "" {
+		fmt.Fprintf(&prompt, "\nUpcoming calendar snapshot:\n%s\n", truncateRunes(meetingsSummary, 1000))
+	}
+	fmt.Fprintf(&prompt, "\nUser message:\n%s", strings.TrimSpace(text))
+
+	res, err := o.agentLoop.RunAgentLoop(ctx, AgentLoopRequest{
+		ThinkingLevel: "LOW",
+		SystemPrompt:  sysPrompt,
+		UserPrompt:    prompt.String(),
+		MaxTurns:      6,
+		Tools:         o.buildAgentTools(true),
+		Execute: func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
+			return o.executeAgentTool(tctx, true, user, name, args)
+		},
+	})
+	if err != nil || strings.TrimSpace(res.Text) == "" {
+		if err != nil {
+			o.log.Warn("multi-turn DM agent loop fallback", "err", err)
+		}
+		return "", false
+	}
+	if len(res.ToolCalls) > 0 {
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			ActorID:    user.TelegramID,
+			EventType:  "dm_agent_loop",
+			BeforeText: truncateRunes(text, 240),
+			AfterText:  fmt.Sprintf("turns=%d tools=%s", res.TurnsUsed, strings.Join(res.ToolCalls, ",")),
+			Decision:   "replied",
+		})
+	}
+	return truncateRunes(strings.TrimSpace(res.Text), maxChars), true
+}
+
+func (o *Orchestrator) runGoalWithAgentLoop(ctx context.Context, goal store.Goal, now time.Time) (findings string, turns int, toolCalls []string, ok bool) {
+	if o.agentLoop == nil {
+		return "", 0, nil, false
+	}
+	sysPrompt := "You are the autonomous GhostTeam Research and Execution Agent working a tracked team goal in a bounded multi-turn tool loop. " +
+		"Investigate the goal thoroughly using search_book, read_chapter, list_recent_meetings, list_open_gaps, list_private_notes, search_web_brightdata, and any configured MCP tools. " +
+		"You may store early/sensitive findings via save_private_note, launch heavy coding/Playwright checks via dispatch_sandbox_agent when genuinely needed, or queue an approval-gated teammate question via queue_teammate_outreach only when a concrete human binary decision is required. " +
+		"Return a crisp, citation-backed synthesis of verified facts discovered in this cycle so the Knowledge Compiler can decide whether Master Book chapters need updates."
+
+	prompt := fmt.Sprintf("Current UTC time: %s\nGoal ID: %s\nPriority: %d\nLinked Ticket: %s\nTitle: %s\nDescription: %s\nPrior notes: %s",
+		now.UTC().Format(time.RFC3339), goal.ID, goal.Priority, goal.TicketID, goal.Title, goal.Description, goal.Notes)
+
+	res, err := o.agentLoop.RunAgentLoop(ctx, AgentLoopRequest{
+		ThinkingLevel: "HIGH",
+		SystemPrompt:  sysPrompt,
+		UserPrompt:    prompt,
+		MaxTurns:      8,
+		Tools:         o.buildAgentTools(false),
+		Execute: func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
+			return o.executeAgentTool(tctx, false, config.User{Tier: config.TierPilotAdmin}, name, args)
+		},
+	})
+	if err != nil {
+		o.log.Warn("goal agent loop fallback", "goal_id", goal.ID, "err", err)
+		return "", 0, nil, false
+	}
+	return strings.TrimSpace(res.Text), res.TurnsUsed, res.ToolCalls, true
+}

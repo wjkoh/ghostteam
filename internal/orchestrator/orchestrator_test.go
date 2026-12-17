@@ -1507,3 +1507,100 @@ func TestPerMeetingGroupRoutingAndAdminOverrideApproval(t *testing.T) {
 		t.Fatalf("expected approved recap posted to -999003, sent=%+v", tg.sent)
 	}
 }
+
+type fakeAgentLoop struct {
+	fn func(ctx context.Context, req AgentLoopRequest) (AgentLoopResult, error)
+}
+
+func (f *fakeAgentLoop) RunAgentLoop(ctx context.Context, req AgentLoopRequest) (AgentLoopResult, error) {
+	return f.fn(ctx, req)
+}
+
+func TestMultiTurnAgentLoopToolsEnforceReadOnlyAndPolicyGuards(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "agentloop.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	book := &fakeBookClient{
+		patches: map[string]string{
+			"04-rails": "# Chapter 4\nDirect wire confirmed.",
+		},
+	}
+	loop := &fakeAgentLoop{
+		fn: func(ctx context.Context, req AgentLoopRequest) (AgentLoopResult, error) {
+			if req.ThinkingLevel == "LOW" {
+				// DM mode: read_chapter succeeds, write tool is blocked fail-closed.
+				chRes, err := req.Execute(ctx, "read_chapter", map[string]any{"slug": "04-rails"})
+				if err != nil || !strings.Contains(chRes["content"].(string), "Direct wire confirmed") {
+					t.Fatalf("expected read_chapter content, got %+v err=%v", chRes, err)
+				}
+				wrRes, _ := req.Execute(ctx, "save_private_note", map[string]any{"content": "forbidden in DM"})
+				if _, hasErr := wrRes["error"]; !hasErr {
+					t.Fatalf("expected save_private_note blocked in read-only DM mode, got %+v", wrRes)
+				}
+				return AgentLoopResult{
+					Text:      "<b>Wire Rules</b>\n• Confirmed per <a href=\"https://book.example.com/chapters/04-rails\">Chapter 4</a>.",
+					TurnsUsed: 2,
+					ToolCalls: []string{"read_chapter"},
+				}, nil
+			}
+			// Supervisor mode: never_dm_observer_only (10004) blocked; proactive_pilot (10002) queues approval only.
+			badOut, _ := req.Execute(ctx, "queue_teammate_outreach", map[string]any{"telegram_id": 10004, "title": "Test", "question": "Blocked?"})
+			if _, hasErr := badOut["error"]; !hasErr {
+				t.Fatalf("expected never_dm_observer_only blocked in outreach tool, got %+v", badOut)
+			}
+			goodOut, err := req.Execute(ctx, "queue_teammate_outreach", map[string]any{"telegram_id": 10002, "title": "Wire Check", "question": "Confirm wire timing?"})
+			if err != nil || goodOut["status"] != "queued_for_admin_approval" {
+				t.Fatalf("expected approval-gated outreach queued, got %+v err=%v", goodOut, err)
+			}
+			return AgentLoopResult{
+				Text:      "Verified chapter 4 and queued outreach.",
+				TurnsUsed: 3,
+				ToolCalls: []string{"queue_teammate_outreach"},
+			}, nil
+		},
+	}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		Ghostbook: book,
+		AgentLoop: loop,
+	})
+	ctx := context.Background()
+
+	// 1. DM uses multi-turn agent loop and returns chapter deep link.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			Chat: telegram.Chat{ID: 10002, Type: "private"},
+			From: &telegram.User{ID: 10002},
+			Text: "Check wire rules in chapter 4",
+		},
+	}); err != nil {
+		t.Fatalf("DM agent loop: %v", err)
+	}
+	if len(tg.sent) == 0 || !strings.Contains(tg.sent[len(tg.sent)-1].Text, "/chapters/04-rails") {
+		t.Fatalf("expected chapter deep link reply from multi-turn DM loop, got %+v", tg.sent)
+	}
+
+	// 2. Supervisor goal cycle uses HIGH-thinking multi-turn loop and queues approval instead of DMing directly.
+	_, _ = st.UpsertGoal(ctx, store.Goal{ID: "goal_loop_1", Title: "Audit wire timing", Status: "active", Priority: 10})
+	supRes, err := orch.RunSupervisorTick(ctx, time.Now().UTC())
+	if err != nil || supRes.GoalsWorked != 1 {
+		t.Fatalf("RunSupervisorTick with agent loop failed: %+v err=%v", supRes, err)
+	}
+	pending, _ := st.ListApprovals(ctx, "pending", 10)
+	if len(pending) != 1 || pending[0].TargetUserID != 10002 {
+		t.Fatalf("expected 1 queued outreach approval from agent loop, got %+v", pending)
+	}
+}

@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/wjkoh/ghostteam/internal/mcp"
 )
 
 type Tier string
@@ -25,21 +27,22 @@ const (
 )
 
 type Whitelist struct {
-	TeamID                string            `json:"team_id"`
-	BotHandle             string            `json:"bot_handle"`
-	EmailAddress          string            `json:"email_address"`
-	GhostbookURL          string            `json:"ghostbook_url"`
-	AllowedEmailDomains   []string          `json:"allowed_email_domains"`
-	MaxProactiveDMPerDay  int               `json:"max_proactive_dm_per_user_per_day"`
-	MaxTelegramChars      int               `json:"max_telegram_chars"`
-	MaxDirectReplyChars   int               `json:"max_direct_reply_chars,omitempty"`
-	MaxEmailSummaryChars  int               `json:"max_email_summary_chars"`
-	DailyEnrichmentBudget float64           `json:"daily_enrichment_budget_usd"`
-	AutoPatchMasterBook   bool              `json:"auto_patch_master_book,omitempty"`
-	SilentGroupChats      []SilentGroupChat `json:"silent_group_chats"`
-	ApprovalGatedGroups   []GroupChat       `json:"approval_gated_groups,omitempty"`
-	Users                 []User            `json:"users"`
-	InitialGaps           []GapSeed         `json:"initial_gaps"`
+	TeamID                string             `json:"team_id"`
+	BotHandle             string             `json:"bot_handle"`
+	EmailAddress          string             `json:"email_address"`
+	GhostbookURL          string             `json:"ghostbook_url"`
+	AllowedEmailDomains   []string           `json:"allowed_email_domains"`
+	MaxProactiveDMPerDay  int                `json:"max_proactive_dm_per_user_per_day"`
+	MaxTelegramChars      int                `json:"max_telegram_chars"`
+	MaxDirectReplyChars   int                `json:"max_direct_reply_chars,omitempty"`
+	MaxEmailSummaryChars  int                `json:"max_email_summary_chars"`
+	DailyEnrichmentBudget float64            `json:"daily_enrichment_budget_usd"`
+	AutoPatchMasterBook   bool               `json:"auto_patch_master_book,omitempty"`
+	SilentGroupChats      []SilentGroupChat  `json:"silent_group_chats"`
+	ApprovalGatedGroups   []GroupChat        `json:"approval_gated_groups,omitempty"`
+	MCPServers            []mcp.ServerConfig `json:"mcp_servers,omitempty"`
+	Users                 []User             `json:"users"`
+	InitialGaps           []GapSeed          `json:"initial_gaps"`
 	usersByTelegramID     map[int64]User
 	usersByEmail          map[string]User
 	silentChatsByID       map[int64]SilentGroupChat
