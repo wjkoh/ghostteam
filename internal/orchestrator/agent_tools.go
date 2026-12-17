@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -474,20 +475,28 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		if obj == "" {
 			return map[string]any{"error": "objective is required"}, nil
 		}
+		repoURL := strArg("repo_url")
+		branch := strArg("branch")
 		payloadMap := map[string]any{"objective": obj, "max_turns": 20}
-		if r := strArg("repo_url"); r != "" {
-			payloadMap["repo_url"] = r
+		if repoURL != "" {
+			payloadMap["repo_url"] = repoURL
 		}
-		if br := strArg("branch"); br != "" {
-			payloadMap["branch"] = br
+		if branch != "" {
+			payloadMap["branch"] = branch
 		}
 		pBytes, _ := json.Marshal(payloadMap)
 		exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 			Kind:        "agent_task",
 			PayloadJSON: string(pBytes),
 		})
+		if o.telemetry != nil {
+			o.telemetry.RecordEvent("cloudrun_dispatch", err == nil)
+		}
 		if err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(exec.ResultGCSURI) != "" {
+			o.trackCloudRunPRJob(ctx, exec, normalizeRepoSlug(repoURL), truncateRunes(obj, 100), branch, time.Now().UTC())
 		}
 		return map[string]any{
 			"task_id":        exec.TaskID,
@@ -585,4 +594,58 @@ func (o *Orchestrator) runGoalWithAgentLoop(ctx context.Context, goal store.Goal
 		return "", 0, nil, false
 	}
 	return strings.TrimSpace(res.Text), res.TurnsUsed, res.ToolCalls, true
+}
+
+// normalizeRepoSlug extracts a clean "owner/repo" slug from a plain slug, HTTPS URL, or SSH URL.
+// It fails closed by returning "" for empty, traversal, or malformed inputs, and strips credentials,
+// query strings, fragments, and trailing ".git" suffixes.
+func normalizeRepoSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		s = u.Path
+	} else if idx := strings.Index(s, ":"); idx >= 0 {
+		s = s[idx+1:]
+	} else if at := strings.Index(s, "@"); at >= 0 {
+		if slash := strings.Index(s, "/"); slash < 0 || at < slash {
+			u, err := url.Parse("https://" + s)
+			if err != nil {
+				return ""
+			}
+			s = u.Path
+		}
+	}
+	if q := strings.IndexAny(s, "?#"); q >= 0 {
+		s = s[:q]
+	}
+	s = strings.Trim(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.Trim(s, "/")
+	parts := strings.Split(s, "/")
+	if len(parts) != 2 {
+		return ""
+	}
+	if !isValidRepoSlugPart(parts[0]) || !isValidRepoSlugPart(parts[1]) {
+		return ""
+	}
+	return parts[0] + "/" + parts[1]
+}
+
+func isValidRepoSlugPart(part string) bool {
+	if part == "" || part == "." || part == ".." || strings.Contains(part, "..") {
+		return false
+	}
+	for _, r := range part {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
