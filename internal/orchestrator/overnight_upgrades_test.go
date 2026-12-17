@@ -206,6 +206,20 @@ func TestCloudRunPRFeedbackLoopAndDailySQLiteBackup(t *testing.T) {
 	if !strings.Contains(lastMsg, "PR Worker Finished") || !strings.Contains(lastMsg, "https://github.com/acme/demo-v0/pull/42") {
 		t.Fatalf("expected admin notification with clickable GitHub PR URL, got %q", lastMsg)
 	}
+	// Completed Draft PR also surfaces a draft_pr_review card in the top dashboard inbox.
+	pendingReviews, err := st.ListApprovals(ctx, "pending", 10)
+	if err != nil {
+		t.Fatalf("ListApprovals: %v", err)
+	}
+	foundDraftCard := false
+	for _, a := range pendingReviews {
+		if a.Kind == "draft_pr_review" && strings.Contains(a.MetadataJSON, "https://github.com/acme/demo-v0/pull/42") {
+			foundDraftCard = true
+		}
+	}
+	if !foundDraftCard {
+		t.Fatalf("expected pending draft_pr_review card on dashboard inbox, got %+v", pendingReviews)
+	}
 	// Second tick does not duplicate notification.
 	if n := orch.ReconcileCloudRunPRJobs(ctx, t0.Add(10*time.Minute)); n != 0 {
 		t.Fatalf("expected 0 completed on second tick after drain, got %d", n)

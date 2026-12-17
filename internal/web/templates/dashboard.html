@@ -157,7 +157,11 @@
         <label>Feedback or Rejection Reason (saved to agent memory)</label>
         <input type="text" name="reason" placeholder="Optional for approve; recommended when rejecting (e.g. soften Korean tone, wait until after meeting)">
         <div class="actions">
-          {{if .IsReconcile}}
+          {{if .IsDraftPR}}
+          {{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;padding:9px 14px;border-radius:8px;background:#0f5132;color:#fff;font-size:13px;font-weight:600;text-decoration:none">Open Draft PR on GitHub &rarr;</a>{{end}}
+          <button type="submit" name="action" value="approve" class="btn-ghost">Mark Reviewed</button>
+          <button type="submit" name="action" value="reject" class="btn-reject">Dismiss</button>
+          {{else if .IsReconcile}}
           <button type="submit" name="action" value="record_open" class="btn-approve">Record as Open Question</button>
           <button type="submit" name="action" value="adopt_synthesis" class="btn-ghost">Adopt Synthesis</button>
           <button type="submit" name="action" value="adopt_a" class="btn-ghost">Adopt A</button>

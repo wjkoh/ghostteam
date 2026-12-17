@@ -123,8 +123,8 @@ func (o *Orchestrator) handleSelfImproveCommand(ctx context.Context, admin confi
 			"3. Run `gofmt -l .`, `go vet ./...`, and `go test -race -count=1 ./...` and confirm 100%% pass.\n"+
 			"4. ZERO PII OR SECRETS: Verify no real private organization names, personal emails, Telegram IDs, or credentials exist in git diff.\n"+
 			"5. NEVER weaken internal/policy or secret-handling guardrails.\n"+
-			"6. If SELF_IMPROVE_GITHUB_TOKEN is set in the environment, push the feature branch and open a GitHub Pull Request via the GitHub REST API; otherwise save the verified `git diff` summary in the final report for human review.",
-		repo, taskDesc, repo,
+			"6. If GITHUB_TOKEN is set in the environment, push the feature branch and open a GitHub DRAFT Pull Request (\"draft\": true) via the GitHub REST API; otherwise save the verified `git diff` summary in the final report for human review.\n\n%s",
+		repo, taskDesc, repo, o.prAuthorshipAndBodyRules(),
 	)
 	payloadBytes, _ := json.Marshal(map[string]any{
 		"objective": objective,

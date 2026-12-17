@@ -46,6 +46,7 @@ type Whitelist struct {
 	SelfImproveMaxPRsPerDay     int                `json:"self_improve_max_prs_per_day,omitempty"`
 	SelfImproveMinScore         float64            `json:"self_improve_min_score,omitempty"`
 	SelfImproveRequireApproval  bool               `json:"self_improve_require_approval,omitempty"`
+	PRCoAuthor                  string             `json:"pr_co_author,omitempty"`
 	SilentGroupChats            []SilentGroupChat  `json:"silent_group_chats"`
 	ApprovalGatedGroups         []GroupChat        `json:"approval_gated_groups,omitempty"`
 	MCPServers                  []mcp.ServerConfig `json:"mcp_servers,omitempty"`

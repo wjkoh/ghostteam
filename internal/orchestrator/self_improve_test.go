@@ -86,6 +86,7 @@ func TestAutonomousSelfImprovementIdleGateApprovalGateAndAutonomousModes(t *test
 	wl.SelfImproveMaxPRsPerDay = 2
 	wl.SelfImproveMinScore = 0.85
 	wl.SelfImproveRequireApproval = true
+	wl.PRCoAuthor = "Acme GhostTeam <agent@example.com>"
 	if err := wl.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
@@ -266,10 +267,14 @@ func TestAutonomousSelfImprovementIdleGateApprovalGateAndAutonomousModes(t *test
 	if rAuto.DispatchedPRs != 2 || len(cr.dispatched) != 3 {
 		t.Fatalf("expected exactly 2 autonomous PRs capped per day (3 total dispatched), got rAuto=%+v total=%d", rAuto, len(cr.dispatched))
 	}
-	// Regression: Cloud Run worker agent_runner.py strictly requires payload.objective (never payload.task).
+	// Regression: Cloud Run worker agent_runner.py strictly requires payload.objective (never payload.task),
+	// 5-section PR template, and configured Co-authored-by trailer.
 	for i, job := range cr.dispatched {
 		if !strings.Contains(job.PayloadJSON, `"objective":`) || strings.Contains(job.PayloadJSON, `"task":`) {
 			t.Fatalf("dispatched job %d missing required payload.objective contract: %s", i, job.PayloadJSON)
+		}
+		if !strings.Contains(job.PayloadJSON, "Complexity Audit") || !strings.Contains(job.PayloadJSON, "Net Positive vs. Net Negative") || !strings.Contains(job.PayloadJSON, "Co-authored-by: Acme GhostTeam") {
+			t.Fatalf("dispatched job %d missing 5-section PR template or Co-authored-by trailer: %s", i, job.PayloadJSON)
 		}
 	}
 }

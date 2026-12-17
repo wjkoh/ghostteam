@@ -503,6 +503,21 @@ type selfImprovePRMeta struct {
 	Rationale     string  `json:"rationale"`
 }
 
+func (o *Orchestrator) prAuthorshipAndBodyRules() string {
+	coAuthor := strings.TrimSpace(o.wl.PRCoAuthor)
+	var b strings.Builder
+	b.WriteString("MANDATORY PR BODY STRUCTURE (write all 5 sections cleanly in Strunk & White active prose):\n")
+	b.WriteString("## 1. Why (Problem & Evidence)\nState the concrete defect, telemetry signal, or Master Book trigger that motivated this change.\n")
+	b.WriteString("## 2. How (Before vs. After)\nContrast the exact previous behavior against the new behavior and summarize how the fix works.\n")
+	b.WriteString("## 3. Expected Outcome & Net Positive vs. Net Negative\nExplain the tangible user/team benefit, measurable impact, and an honest net-positive vs. net-negative trade-off check.\n")
+	b.WriteString("## 4. Complexity Audit (Is the Added Complexity Worth It?)\nState the exact files touched, LOC delta, any new state or surface area, and why the payoff clearly justifies the added complexity.\n")
+	b.WriteString("## 5. Four-Persona Scorecard & Test Verification\nInclude the persona scorecard and exact `go vet` / `go test -race` verification output.\n")
+	if coAuthor != "" {
+		fmt.Fprintf(&b, "\nCOMMIT CO-AUTHOR TRAILER (REQUIRED on every git commit): Append a blank line followed by `Co-authored-by: %s` at the end of every commit message.", coAuthor)
+	}
+	return b.String()
+}
+
 func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store.Approval, adminID int64) error {
 	if o.cloudrun == nil {
 		return fmt.Errorf("cloudrun worker not configured")
@@ -515,14 +530,15 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 	}
 	branchName := fmt.Sprintf("agent/approved-%d", time.Now().UTC().Unix())
 	taskPrompt := fmt.Sprintf(
-		"Admin-approved self-improvement PR for repository https://github.com/%s.git.\n\n%s\n\n"+
+		"Admin-approved self-improvement DRAFT PR for repository https://github.com/%s.git.\n\n%s\n\n"+
 			"STRICT RULES:\n"+
 			"1) Shallow-clone https://x-access-token:${GITHUB_TOKEN}@github.com/%s.git into /workspace/repo.\n"+
 			"2) Create feature branch %s (NEVER commit or push to main).\n"+
 			"3) Implement the approved change cleanly with full unit tests and zero real PII, emails, tokens, or organization names.\n"+
 			"4) Run full repository verification and verify green.\n"+
-			"5) Push branch %s and open a GitHub Pull Request including the scorecard and test output in the PR body.",
-		repo, strings.TrimSpace(apr.Body), repo, branchName, branchName,
+			"5) Push branch %s and open a GitHub DRAFT Pull Request (\"draft\": true via GitHub REST API POST https://api.github.com/repos/%s/pulls using Authorization: Bearer ${GITHUB_TOKEN}).\n"+
+			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.\n\n%s",
+		repo, strings.TrimSpace(apr.Body), repo, branchName, branchName, repo, repo, o.prAuthorshipAndBodyRules(),
 	)
 	payload, _ := json.Marshal(map[string]any{
 		"repo":      repo,
@@ -602,10 +618,10 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 			"2) Create feature branch %s (NEVER commit or push to main).\n"+
 			"3) Implement the change cleanly with full unit tests and zero real PII, emails, tokens, or organization names.\n"+
 			"4) Run full repository verification (go vet, go test -race, static build or repo verify scripts) and verify green.\n"+
-			"5) Push branch %s and open a GitHub DRAFT Pull Request (\"draft\": true via GitHub REST API POST https://api.github.com/repos/%s/pulls using Bearer ${GITHUB_TOKEN}) including the multi-persona scorecard and test output in the PR body.\n"+
-			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.",
+			"5) Push branch %s and open a GitHub DRAFT Pull Request (\"draft\": true via GitHub REST API POST https://api.github.com/repos/%s/pulls using Bearer ${GITHUB_TOKEN}).\n"+
+			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.\n\n%s",
 		repo, prop.Title, prop.TriggerSource, prop.ProblemEvidence, prop.ProposedChange,
-		eval.MinScore, eval.AvgScore, scorecard, repo, branchName, branchName, repo, repo,
+		eval.MinScore, eval.AvgScore, scorecard, repo, branchName, branchName, repo, repo, o.prAuthorshipAndBodyRules(),
 	)
 	payload, _ := json.Marshal(map[string]any{
 		"repo":      repo,
@@ -758,6 +774,24 @@ func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Tim
 		}
 		if prURL != "" {
 			fmt.Fprintf(&msg, "\n\n<a href=\"%s\">Open Pull Request on GitHub</a>", html.EscapeString(prURL))
+			reviewMeta, _ := json.Marshal(map[string]any{
+				"repo":      job.Repo,
+				"title":     job.Title,
+				"branch":    job.Branch,
+				"pr_url":    prURL,
+				"status":    status,
+				"rationale": fmt.Sprintf("Autonomous Draft PR opened on %s (branch %s). Inspect diff, CI status, and net-positive trade-offs on GitHub before merging.", job.Repo, job.Branch),
+			})
+			reviewTicket := "pr:" + job.Repo + ":" + job.TaskID
+			if hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "draft_pr_review", reviewTicket); !hasPending {
+				_, _ = o.store.CreateApproval(ctx, store.Approval{
+					Kind:         "draft_pr_review",
+					TargetUserID: primaryAdminID,
+					TicketID:     reviewTicket,
+					Body:         fmt.Sprintf("Repo: %s\nTitle: %s\nBranch: %s\nPR: %s\n\n%s", job.Repo, job.Title, job.Branch, prURL, truncateRunes(summary, 900)),
+					MetadataJSON: string(reviewMeta),
+				})
+			}
 		}
 		o.notifyAdminsHTML(ctx, msg.String())
 		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{

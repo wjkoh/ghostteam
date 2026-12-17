@@ -140,6 +140,8 @@ type approvalView struct {
 	ShowOptions    bool
 	IsGroupPost    bool
 	IsReconcile    bool
+	IsDraftPR      bool
+	PRURL          string
 	TargetChatID   int64
 	ReconcileTopic string
 	ReconcileChap  string
@@ -513,6 +515,8 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		kindLabel = "Master Book Patch"
 	case "self_improve_pr":
 		kindLabel = "Self-Improve PR Proposal"
+	case "draft_pr_review":
+		kindLabel = "Draft PR Ready for Review"
 	case "conflict_escalation":
 		kindLabel = "Conflict Halt"
 	case "opinion_reconciliation":
@@ -572,6 +576,32 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 			}
 		}
 	}
+	var prURL string
+	if a.Kind == "draft_pr_review" && a.MetadataJSON != "" {
+		var meta struct {
+			Repo      string `json:"repo"`
+			Title     string `json:"title"`
+			Branch    string `json:"branch"`
+			PRURL     string `json:"pr_url"`
+			Rationale string `json:"rationale"`
+		}
+		if json.Unmarshal([]byte(a.MetadataJSON), &meta) == nil {
+			if meta.Repo != "" {
+				recipient = meta.Repo
+				if meta.Title != "" {
+					recipient = meta.Repo + " · " + meta.Title
+				}
+			}
+			prURL = strings.TrimSpace(meta.PRURL)
+			rationale = strings.TrimSpace(meta.Rationale)
+			if meta.Branch != "" {
+				relLabel = meta.Branch
+			}
+		}
+		if prURL == "" {
+			prURL = activityGHPRRe.FindString(a.Body)
+		}
+	}
 	var recTopic, recChap, posA, srcA, posB, srcB string
 	if a.Kind == "opinion_reconciliation" {
 		var meta orchestrator.OpinionReconciliationMeta
@@ -607,6 +637,8 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		ShowOptions:    a.Kind == "proactive_dm",
 		IsGroupPost:    a.Kind == "group_post",
 		IsReconcile:    a.Kind == "opinion_reconciliation",
+		IsDraftPR:      a.Kind == "draft_pr_review",
+		PRURL:          prURL,
 		TargetChatID:   a.TargetUserID,
 		ReconcileTopic: recTopic,
 		ReconcileChap:  recChap,

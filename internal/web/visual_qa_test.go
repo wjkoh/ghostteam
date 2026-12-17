@@ -121,6 +121,13 @@ func TestDashboardVisualQAHeadlessChrome(t *testing.T) {
 		MetadataJSON: string(recMeta),
 	})
 	_, _ = st.CreateApproval(ctx, store.Approval{
+		Kind:         "draft_pr_review",
+		TargetUserID: 10001,
+		TicketID:     "pr:acme/demo-v0:t1",
+		Body:         "Repo: acme/demo-v0\nTitle: Add direct wire banner\nBranch: agent/draft-1\nPR: https://github.com/acme/demo-v0/pull/42\n\nAll tests green.",
+		MetadataJSON: `{"repo":"acme/demo-v0","title":"Add direct wire banner","branch":"agent/draft-1","pr_url":"https://github.com/acme/demo-v0/pull/42","rationale":"Autonomous Draft PR ready for review on GitHub."}`,
+	})
+	_, _ = st.CreateApproval(ctx, store.Approval{
 		Kind:         "self_improve_pr",
 		TargetUserID: 10001,
 		TicketID:     "improve:acme/demo-v0",
