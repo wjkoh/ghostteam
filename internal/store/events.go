@@ -116,6 +116,33 @@ func (s *Store) RecordTrajectory(ctx context.Context, tr Trajectory) (string, er
 	return tr.ID, err
 }
 
+func (s *Store) ListRecentTrajectories(ctx context.Context, limit int) ([]Trajectory, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, ticket_id, actor_id, event_type, before_text, after_text, decision, created_at
+		FROM trajectories
+		ORDER BY created_at DESC, rowid DESC
+		LIMIT ?
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Trajectory
+	for rows.Next() {
+		var tr Trajectory
+		var createdRaw string
+		if err := rows.Scan(&tr.ID, &tr.TicketID, &tr.ActorID, &tr.EventType, &tr.BeforeText, &tr.AfterText, &tr.Decision, &createdRaw); err != nil {
+			return nil, err
+		}
+		tr.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+		out = append(out, tr)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) SpendForDay(ctx context.Context, dayKey string) (float64, error) {
 	var total float64
 	err := s.db.QueryRowContext(ctx, `

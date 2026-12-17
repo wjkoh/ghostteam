@@ -128,6 +128,25 @@ func TestDashboardVisualQAHeadlessChrome(t *testing.T) {
 		MetadataJSON: `{"repo":"acme/demo-v0","title":"Add direct wire validation banner","trigger_source":"Master Book commit abc1234","min_score":0.88,"avg_score":0.91,"rationale":"4-persona consensus (min 0.88, avg 0.91) on acme/demo-v0."}`,
 	})
 
+	_, _ = st.RecordTrajectory(ctx, store.Trajectory{
+		EventType:  "self_improve_pr_queued",
+		BeforeText: "acme/demo-v0: Add direct wire validation banner",
+		AfterText:  "- product_value: 0.92 — Direct UX gain\n- architect_security: 0.90 — Zero auth surface\n- simplicity_roi: 0.89 — Focused diff\n- strategic_alignment: 0.91 — Matches zero-custody",
+		Decision:   "queued:apr_pr1",
+	})
+	_, _ = st.RecordTrajectory(ctx, store.Trajectory{
+		EventType:  "self_improve_dropped",
+		BeforeText: "acme/ghostteam: Speculative rewrite of HTTP router",
+		AfterText:  "- simplicity_roi: 0.40 — Unneeded churn with zero user pain",
+		Decision:   "dropped:min=0.40,veto=false",
+	})
+	_, _ = st.RecordTrajectory(ctx, store.Trajectory{
+		EventType:  "passive_group_digest",
+		BeforeText: "Core Working Group",
+		AfterText:  "messages=4 speakers=2 auto_patched=1 queued=0",
+		Decision:   "digested",
+	})
+
 	dash := NewDashboard("visual-qa-token", wl, st, orch)
 	col := telemetry.NewCollector()
 	col.RecordLLMCall(telemetry.LLMCallTrace{

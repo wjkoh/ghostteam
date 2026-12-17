@@ -194,6 +194,25 @@
   </table>
   {{end}}
 
+  {{if .Activity}}
+  <h2>Agent Team Activity &amp; Persona Handoffs</h2>
+  <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:20px">
+    {{range .Activity}}
+    <div class="card" style="padding:12px 14px;margin-bottom:0">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
+          <span class="pill {{.BadgeClass}}">{{.FromRole}} &rarr; {{.ToRole}}</span>
+          {{if .Title}}<strong style="font-size:13px">{{.Title}}</strong>{{end}}
+        </div>
+        <span style="font-size:12px;color:var(--muted);white-space:nowrap">{{.TimeLabel}}</span>
+      </div>
+      {{if .Detail}}<div style="font-size:13px;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45">{{.Detail}}</div>{{end}}
+      {{if .Decision}}<div style="font-size:12px;color:var(--muted);margin-top:4px;overflow-wrap:anywhere">Outcome: <code>{{.Decision}}</code></div>{{end}}
+    </div>
+    {{end}}
+  </div>
+  {{end}}
+
   {{if .Meetings}}
   <h2>Recently Captured Meetings</h2>
   {{range .Meetings}}

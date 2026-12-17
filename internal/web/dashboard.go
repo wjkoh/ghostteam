@@ -175,6 +175,16 @@ type goalView struct {
 	Notes       string
 }
 
+type activityView struct {
+	FromRole   string
+	ToRole     string
+	BadgeClass string
+	Title      string
+	Detail     string
+	Decision   string
+	TimeLabel  string
+}
+
 type dashboardData struct {
 	TeamID            string
 	GhostbookURL      string
@@ -184,6 +194,7 @@ type dashboardData struct {
 	ApprovalGroups    []config.GroupChat
 	GroupOnlyOutreach bool
 	Goals             []goalView
+	Activity          []activityView
 	Recent            []approvalView
 	Meetings          []meetingView
 	Notes             []noteView
@@ -218,6 +229,7 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 	adminID, loc := d.primaryAdmin(ctx)
 	notesRaw, _ := d.store.ListPrivateNotesForUser(ctx, adminID, true, 8)
 	goalsRaw, _ := d.store.ListGoals(ctx, "")
+	trajRaw, _ := d.store.ListRecentTrajectories(ctx, 18)
 
 	pending := make([]approvalView, 0, len(pendingRaw))
 	for _, a := range pendingRaw {
@@ -278,6 +290,11 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	activity := make([]activityView, 0, len(trajRaw))
+	for _, tr := range trajRaw {
+		activity = append(activity, toActivityView(tr, loc))
+	}
+
 	var snapPtr *telemetry.Snapshot
 	var recentErrs []telemetry.LogEntry
 	var recentLLM []telemetry.LLMCallTrace
@@ -303,6 +320,7 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 		ApprovalGroups:    d.wl.ApprovalGroups(),
 		GroupOnlyOutreach: d.wl.GroupOnlyOutreach,
 		Goals:             goals,
+		Activity:          activity,
 		Recent:            recent,
 		Meetings:          meetings,
 		Notes:             notes,
@@ -638,6 +656,68 @@ func renderTelegramPreviewHTML(raw string) template.HTML {
 	out = strings.ReplaceAll(out, "<blockquote><br>", "<blockquote>")
 	out = strings.ReplaceAll(out, "<br></blockquote>", "</blockquote>")
 	return template.HTML(out)
+}
+
+func toActivityView(tr store.Trajectory, loc *time.Location) activityView {
+	fromRole, toRole, badge := "Agent Team", tr.EventType, "kind"
+	switch tr.EventType {
+	case "book_guardian_commit", "book_guardian_synced":
+		fromRole, toRole, badge = "Book Guardian", "Knowledge Compiler", "approved"
+	case "passive_group_digest":
+		fromRole, toRole, badge = "Passive Observer", "Knowledge Compiler", "kind"
+	case "compiler_auto_patched", "compiler_created_chapter", "compiler_approved_patch":
+		fromRole, toRole, badge = "Knowledge Compiler", "Master Book", "approved"
+	case "compiler_auto_patch_failed":
+		fromRole, toRole, badge = "Knowledge Compiler", "Diagnostics", "rejected"
+	case "contradiction_halt":
+		fromRole, toRole, badge = "Decision Gate", "Admin Inbox", "rejected"
+	case "opinion_reconciled", "opinion_recorded_open":
+		fromRole, toRole, badge = "Opinion Reconciler", "Master Book", "approved"
+	case "opinion_reconciliation_ask_both":
+		fromRole, toRole, badge = "Opinion Reconciler", "Team Stakeholders", "kind"
+	case "supervisor_goal_cycle":
+		fromRole, toRole, badge = "Goal Supervisor", "Scout Agent", "kind"
+	case "self_improve_pr_queued":
+		fromRole, toRole, badge = "4-Persona Panel", "Admin Inbox", "approved"
+	case "self_improve_decision_queued":
+		fromRole, toRole, badge = "4-Persona Panel", "Team Decision", "kind"
+	case "self_improve_dropped":
+		fromRole, toRole, badge = "4-Persona Panel", "Vetoed / Dropped", "rejected"
+	case "self_improve_pr_dispatched":
+		fromRole, toRole, badge = "Coordinator", "Cloud Run Builder", "approved"
+	case "self_improve_pr_completed":
+		fromRole, toRole, badge = "Cloud Run Builder", "Pilot Admin", "approved"
+	case "self_improve_pr_timeout":
+		fromRole, toRole, badge = "Cloud Run Builder", "Timeout Alert", "rejected"
+	case "group_recap_skipped_low_importance", "interest_share_skipped":
+		fromRole, toRole, badge = "Decision Gate", "Filtered Noise", "kind"
+	case "admin_approval":
+		fromRole, toRole, badge = "Pilot Admin", "Coordinator", "approved"
+	case "admin_rejection":
+		fromRole, toRole, badge = "Pilot Admin", "Agent Memory", "rejected"
+	}
+
+	title := strings.TrimSpace(tr.BeforeText)
+	if len([]rune(title)) > 120 {
+		title = string([]rune(title)[:117]) + "..."
+	}
+	detail := strings.TrimSpace(tr.AfterText)
+	if len([]rune(detail)) > 360 {
+		detail = string([]rune(detail)[:357]) + "..."
+	}
+	timeLabel := ""
+	if !tr.CreatedAt.IsZero() {
+		timeLabel = tr.CreatedAt.In(loc).Format("Jan 02, 3:04 PM MST")
+	}
+	return activityView{
+		FromRole:   fromRole,
+		ToRole:     toRole,
+		BadgeClass: badge,
+		Title:      title,
+		Detail:     detail,
+		Decision:   strings.TrimSpace(tr.Decision),
+		TimeLabel:  timeLabel,
+	}
 }
 
 //go:embed templates/dashboard.html
