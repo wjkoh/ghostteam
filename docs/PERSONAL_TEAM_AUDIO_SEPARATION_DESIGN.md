@@ -149,51 +149,101 @@ User A configures GhostTeam once in `~/.gemini/config/mcp_config.json` with User
 3. `agy` writes clean Markdown directly into User A's local private Git repo using User A's local Git credentials.
 4. `agy` calls `ack_private_export` with `purge_raw: true` for personal quarantined items so zero un-redacted personal text lingers on the shared server.
 
-## 7. Complete Offline Test Plan
+## 7. Complete Test Plan
 
-Every test must pass `go test -race -count=1 ./...` completely offline with zero network calls and \$0.00 API spend.
+Every package under `internal/` must pass `go test -race -count=1 ./...` completely offline with zero network calls and \$0.00 API spend.
 
-### 7.1 Store and Token Tests in `internal/store`
-
-| Test Name | Assertion |
-| :--- | :--- |
-| `TestUserAPITokensMintVerifyRevoke` | Verifies plaintext token hashes via SHA-256, authenticates valid scopes, rejects wrong scopes, and fails closed after revocation |
-| `TestSchemaMigrationAdditiveIdempotent` | Opens a pre-migration legacy SQLite database without the new columns, runs `store.Open`, and confirms existing `audio_ingests` and `meeting_artifacts` rows remain intact |
-| `TestListMeetingsStrictACL` | Seeds User A `uploader_only`, User A+B `attendees_only`, User B-only `attendees_only`, and `team_shared` rows; asserts User A never sees User B's `uploader_only` or non-attended meetings |
-| `TestMarkExportedAndPurgeRaw` | Verifies `ack_private_export` with `purge_raw: true` clears `transcript` and sets `raw_purged_at` while retaining `sha256` dedupe tombstone |
-
-### 7.2 Audio Separation and Quarantine Tests in `internal/orchestrator`
+### 7.1 Store, Schema, and Token Tests in `internal/store`
 
 | Test Name | Assertion |
 | :--- | :--- |
-| `TestCheckLocalAudioNonAttendeeFailsClosedToQuarantine` | User A uploads audio overlapping User B's calendar meeting where User A is not on the roster; verifies it routes to `uploader_only` quarantine instead of `mode: "meeting"` |
-| `TestQuarantineApprovalTargetedStrictlyToUploader` | Verifies `quarantine_brief` and `audio_upload` approvals set `TargetUserID = owner_user_id`, notify ONLY `owner_user_id`, and reject approval attempts from a different `pilot_admin` |
-| `TestReconcileRawMediaPurgeRespectsTTLAndDeletesGCS` | Verifies expired raw MP3 files on disk and GCS slice URIs are deleted cleanly and marked `raw_purged_at`, while unexpired files remain untouched |
+| `TestUserAPITokensMintVerifyRevoke` | Verifies plaintext token hashes via SHA-256, never stores plaintext tokens in SQLite, authenticates valid scopes, rejects wrong scopes, and fails closed after revocation |
+| `TestSchemaMigrationAdditiveIdempotent` | Opens a pre-migration legacy SQLite database without the new columns, runs `store.Open` twice, and confirms idempotent migration with all prior `audio_ingests` and `meeting_artifacts` rows intact |
+| `TestAudioIngestsCrossUserSHA256CollisionForbidden` | Seeds `sha256` owned by User A, runs upsert with User B, and verifies original `owner_user_id` stays immutable so User B cannot hijack User A's ingest |
+| `TestListMeetingsStrictACL` | Seeds User A `uploader_only`, User A+B `attendees_only` with mixed-case email aliases, User B-only `attendees_only`, and `team_shared` rows; asserts User A never sees User B's `uploader_only` or non-attended meetings |
+| `TestMarkExportedAndPurgeRaw` | Verifies `ack_private_export` with `purge_raw: true` clears `transcript` and sets `exported_at` plus `raw_purged_at` while retaining `sha256` dedupe tombstone |
 
-### 7.3 HTTP Auth, Dashboard Filter, and MCP Tests in `internal/app` and `internal/web`
+### 7.2 Audio Separation, Quarantine, and Purge Tests in `internal/orchestrator`
 
 | Test Name | Assertion |
 | :--- | :--- |
-| `TestAudioEndpointsPerUserTokenBinding` | Verifies `/api/audio/check` and `/api/audio/upload` reject revoked or wrong-scope tokens, bind `owner_user_id` from user tokens, and preserve legacy `AUDIO_INGEST_TOKEN` fallback only when no user tokens exist |
-| `TestDashboardHidesOtherUsersQuarantineApprovals` | Verifies `GET /` never leaks User A's `quarantine_brief` or `audio_upload` card to User B |
-| `TestMCPEndpointCrossUserIsolationAndExportAck` | Issues JSON-RPC 2.0 `tools/list` and `tools/call` against `POST /mcp` for User A and User B tokens; asserts zero cross-user leakage across all four tools and verifies `ack_private_export` scrub behavior |
+| `TestCheckLocalAudioNonAttendeeFailsClosedToQuarantine` | User A uploads audio overlapping User B's calendar meeting where User A is not on the roster; verifies it routes to `uploader_only` quarantine with reason `uploader_not_on_meeting_roster` |
+| `TestCheckLocalAudioAttendeeAliasMatchSucceeds` | User A uploads audio matching a calendar invite listing a mixed-case secondary email from `user.Emails`; verifies roster check passes cleanly |
+| `TestValidateLocalAudioUploadRejectsCrossUserDigest` | User B attempts to upload a `sha256` already registered by User A; verifies fail-closed rejection before touching disk |
+| `TestQuarantineApprovalTargetedStrictlyToUploader` | Verifies `quarantine_brief` and `audio_upload` approvals set `TargetUserID = owner_user_id`, DM ONLY `owner_user_id`, and reject approval or rejection attempts from a different `pilot_admin` |
+| `TestPurgeRawAudioKeeps7DayPullWindow` | Verifies quarantined MP3 bytes on disk delete immediately after transcription while the text-only `uploader_only` transcript stays pullable until 7-day TTL expires or `ack_private_export` scrubs it |
+| `TestReconcileRawMediaPurgeRespectsTTLAndDeletesGCS` | Verifies expired team MP3 files on disk and GCS slice URIs are deleted cleanly and marked `raw_purged_at`, while unexpired files remain untouched |
 
-## 8. Complete Deployment and Rollback Plan
+### 7.3 HTTP Auth, Dashboard Isolation, MCP ACL, and Fuzz Tests in `internal/app` and `internal/web`
 
-### 8.1 Phased Rollout
+| Test Name | Assertion |
+| :--- | :--- |
+| `TestAudioEndpointsPerUserTokenBinding` | Verifies `/api/audio/check` and `/api/audio/upload` reject missing, revoked, or wrong-scope tokens and bind `owner_user_id` strictly from verified user tokens |
+| `TestLegacyAudioTokenUnaffectedByMCPOnlyToken` | Mints an `mcp_read`-only token for User A and verifies legacy `AUDIO_INGEST_TOKEN` still functions on `/api/audio/*` until an active `audio_upload` token exists or `require_user_audio_tokens` is enabled |
+| `TestDashboardHidesAllPersonalQuarantineApprovals` | Seeds `quarantine_brief` and `audio_upload` pending approvals alongside normal team approvals and verifies shared-token `GET /` renders zero personal quarantine cards |
+| `TestMCPEndpointCrossUserIsolationAndExportAck` | Issues JSON-RPC 2.0 `tools/list` and `tools/call` against `POST /mcp` for User A and User B tokens; asserts zero cross-user leakage across all four tools and verifies `ack_private_export` scrubbing |
+| `TestMCPAuthScopeAndMethodFailClosed` | Verifies `audio_upload`-only tokens fail with HTTP `403 Forbidden` on `POST /mcp`, non-POST methods fail with `405`, and unknown tool names return clean JSON-RPC error codes |
+| `FuzzMCPJSONRPCRequest` | Fuzzes arbitrary JSON payloads against the `POST /mcp` parser to guarantee zero panics and bounded body reads |
+
+### 7.4 Pre-Merge Verification Gate
+
+Run locally before every commit and release:
+
+```bash
+direnv exec . task fmt
+direnv exec . task lint
+direnv exec . task test
+direnv exec . go test -fuzz=FuzzMCPJSONRPCRequest -fuzztime=5s ./internal/app
+direnv exec . task build:linux
+```
+
+Plus zero-PII audit confirming zero real names, emails, tokens, or private organization identifiers anywhere in `cmd/`, `internal/`, `docs/`, `scripts/`, or `Taskfile.yml`.
+
+### 7.5 Live Verification and 48-Hour Soak Criteria
+
+1. **Smoke Test User Token Auth:** Mint a test token via `ghostteam token mint`, verify `POST /api/audio/check` returns `200`, verify an `audio_upload`-only token returns `403` on `POST /mcp`, and revoke the test token confirming immediate `401`.
+2. **Smoke Test `agy` CLI MCP Pull:** Register User A's `mcp_read` token in `~/.gemini/config/mcp_config.json`, call `list_my_meetings` and `get_my_meeting_bundle`, verify sanitized Master Book links plus full transcript arrive cleanly, and commit locally.
+3. **Verify Zero Cross-User Leak:** Mint a second token for a non-attendee test user, call `list_my_meetings` and `get_my_meeting_bundle` on User A's quarantined upload and unattended meetings, and confirm zero results and explicit access denial.
+4. **48-Hour Live Soak Criteria:**
+   - Zero `watch-audio` upload failures or broken dedupe retries across Mac mini and laptop uploads.
+   - Zero raw MP3 files left in `/tmp/ghostteam-quarantine` after transcription completes.
+   - Zero expired raw MP3s or GCS slices left older than 24 hours after `ReconcileRawMediaPurge` runs.
+   - Zero `quarantine_brief` or `audio_upload` cards rendered on shared `GET /`.
+
+## 8. Complete Deployment, Graceful Drain, and Rollback Plan
+
+### 8.1 Phased Rollout Schedule
 
 | Phase | Scope | Risk | Verification Gate |
 | :--- | :--- | :--- | :--- |
-| **Phase 1** | Additive SQLite columns, `user_api_tokens` table, `ghostteam token mint` CLI, and `owner_user_id` binding on `/api/audio/*` with legacy fallback | Low; fully backward compatible | All offline unit and race tests green; existing `watch-audio` continues working uninterrupted |
-| **Phase 2** | Roster-verified calendar matching, uploader-only quarantine DM and dashboard isolation, and `ReconcileRawMediaPurge` TTL sweep | Low; strictly tightens privacy | Verified cross-admin isolation tests and dry-run purge log check on production VM |
-| **Phase 3** | Mint User A scoped token, switch User A's `watch-audio` config to the user token, and deploy read-only `POST /mcp` endpoint | Low; additive endpoint | Live `agy` CLI smoke test pulling one meeting bundle over MCP into local private Git repo |
+| **Phase 1** | Additive SQLite columns, `user_api_tokens` table, `ghostteam token mint` CLI, `owner_user_id` binding with scoped legacy fallback, and `TimeoutStopSec=95s` systemd hardening | Low; fully backward compatible | All offline race tests green; existing `watch-audio` continues uninterrupted |
+| **Phase 2** | Roster-verified calendar matching, uploader-only quarantine DM plus shared dashboard hiding, and `ReconcileRawMediaPurge` TTL sweep | Low; strictly tightens privacy | Cross-admin isolation tests green; live dry-run verifies disk and GCS cleanup |
+| **Phase 3** | Deploy read-only `POST /mcp` endpoint, mint per-user `audio_upload,mcp_read` tokens, switch `watch-audio` clients off legacy shared token, and connect `agy` CLI | Low; additive endpoint | Live `agy` CLI pull, cross-user negative `403` test, and 48-hour soak pass |
+| **Phase 4** | Enable `require_user_audio_tokens: true` and remove legacy shared `AUDIO_INGEST_TOKEN` from VM env | Low once all clients migrated | Confirm zero legacy deprecation warnings in `journalctl` for 48 hours |
 
-### 8.2 Deployment and Instant Rollback Steps
+### 8.2 Exact Production Deployment Steps
 
-1. **Backup Prior Binary and SQLite DB:** Copy `/usr/local/bin/ghostteam` to `/usr/local/bin/ghostteam.prev` and run `ghostteam-backup.sh` before restart.
-2. **Build Clean Static Linux Binary:** Build `CGO_ENABLED=0 GOOS=linux GOARCH=amd64` from a detached worktree of the verified commit SHA.
-3. **Install and Health Check:** Install via IAP SSH, restart `ghostteam.service`, verify `active`, `/healthz` = `ok`, and `/readyz` = `ready`.
-4. **Instant Rollback in 15 Seconds:** Restore `/usr/local/bin/ghostteam.prev` and restart `ghostteam.service`. Because all SQLite changes are strictly additive nullable/defaulted columns and one new table, rolling back the binary leaves existing SQLite queries 100 percent compatible.
+1. **Backup Binary and SQLite Database on VM:**
+   Copy `/usr/local/bin/ghostteam` to `/usr/local/bin/ghostteam.prev` and run `/usr/local/bin/ghostteam-backup.sh` before any binary swap.
+2. **Harden Systemd Graceful Drain Margin Once:**
+   Ensure `/etc/systemd/system/ghostteam.service` sets `TimeoutStopSec=95s` so systemd always waits longer than Go's 75-second `DrainTimeout` before considering `SIGKILL`, then run `sudo systemctl daemon-reload`.
+3. **Build Clean Static Linux Binary:**
+   Build `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath` from a detached git worktree of the exact verified commit SHA so local uncommitted edits never leak into production.
+4. **Atomic Install and Graceful Restart:**
+   Upload via IAP `gcloud compute scp` to `/tmp/ghostteam-new`, install via `sudo install -m 0755 /tmp/ghostteam-new /usr/local/bin/ghostteam`, delete `/tmp/ghostteam-new`, and run `sudo systemctl restart ghostteam.service`. Systemd sends `SIGTERM`, Go stops accepting new requests, drains all in-flight HTTP and worker goroutines cleanly, closes SQLite WAL, and restarts on the new binary.
+5. **Post-Deploy Health and Migration Verification:**
+   Confirm `systemctl is-active ghostteam.service` equals `active`, verify loopback `http://127.0.0.1:8090/healthz` returns `ok` and `/readyz` returns `ready`, and inspect `sudo journalctl -u ghostteam.service -n 25 --no-pager` for clean shutdown drain logs and zero schema migration errors.
+6. **Client Token Rollout in Phase 3:**
+   Run `ghostteam token mint --user-id <telegram_id> --scopes audio_upload,mcp_read --label mac-mini` on the VM, update the user's local `watch-audio` token and `~/.gemini/config/mcp_config.json`, and run the live MCP smoke test.
+
+### 8.3 Instant Multi-Layer Rollback Plan
+
+| Rollback Layer | Recovery Time | Procedure |
+| :--- | :--- | :--- |
+| **Single-User Token Revocation** | 5 seconds | Run `ghostteam token revoke --hash <prefix>` on the VM to invalidate a compromised laptop or `agy` token immediately without restarting the daemon |
+| **Audio Mode Config Rollback** | 10 seconds | Set `unscheduled_audio_mode` to `ignore` or set `require_user_audio_tokens` to `false` in `whitelist.json` and run `sudo systemctl restart ghostteam.service` |
+| **Full Binary Rollback** | 15 seconds | Run `sudo install -m 0755 /usr/local/bin/ghostteam.prev /usr/local/bin/ghostteam && sudo systemctl restart ghostteam.service` and confirm `/healthz` and `/readyz` return green; additive SQLite columns and `user_api_tokens` remain 100 percent compatible with the prior binary |
+| **SQLite Snapshot Restore** | 60 seconds | Stop `ghostteam.service`, restore the pre-deploy snapshot created in Step 1, and start `ghostteam.service` only if a data-level revert is ever required |
 
 ## 9. Line-by-Line Design Review and Risk Audit
 
