@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -145,6 +148,134 @@ func New(book ghostbook.BookClient, st *store.Store, cfg Config) *Scout {
 // BrightDataEnabled reports whether a Bright Data API key is configured for open-web SERP research.
 func (s *Scout) BrightDataEnabled() bool {
 	return s != nil && s.brightDataEnabled
+}
+
+// FetchURL retrieves and extracts readable plain text from a public http(s) URL for passive group link ingestion.
+// Blocks private/loopback/metadata IPs fail-closed (SSRF guard) and falls back to Bright Data if a public site blocks direct requests.
+func (s *Scout) FetchURL(ctx context.Context, rawURL string) (string, error) {
+	u, err := validatePublicHTTPURL(rawURL)
+	if err != nil {
+		return "", err
+	}
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("scout: too many redirects")
+			}
+			_, vErr := validatePublicHTTPURL(req.URL.String())
+			return vErr
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "GhostTeam-Scout/1.0 (+https://github.com/wjkoh/ghostteam)")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5")
+
+	var raw []byte
+	var contentType string
+	resp, err := client.Do(req)
+	if err == nil {
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			contentType = strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+			raw, err = io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+			err = fmt.Errorf("scout fetch status %d", resp.StatusCode)
+		}
+	}
+
+	// If direct fetch was blocked or failed, try Bright Data web unlocker when configured.
+	if (err != nil || len(raw) == 0) && s.BrightDataEnabled() {
+		if bd, ok := s.fetchers[ProviderBrightData].(*brightDataFetcher); ok && bd != nil && bd.apiKey != "" {
+			if bdRaw, bdErr := bd.fetchRawURL(ctx, u.String()); bdErr == nil && len(bdRaw) > 0 {
+				raw = bdRaw
+				contentType = "text/html"
+				err = nil
+			}
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if len(raw) == 0 {
+		return "", errors.New("scout: empty response body")
+	}
+	if strings.Contains(contentType, "application/pdf") || strings.Contains(contentType, "image/") || strings.Contains(contentType, "audio/") || strings.Contains(contentType, "video/") {
+		return fmt.Sprintf("Binary resource (%s) at %s", contentType, u.Host), nil
+	}
+	extracted := extractReadableWebText(string(raw))
+	if extracted == "" {
+		return "", errors.New("scout: no readable text extracted")
+	}
+	return trimRunes(extracted, 3500), nil
+}
+
+func validatePublicHTTPURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("scout: invalid url: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, errors.New("scout: only http and https URLs allowed")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") || host == "metadata.google.internal" {
+		return nil, fmt.Errorf("scout: blocked internal host %q", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedIP(ip) {
+			return nil, fmt.Errorf("scout: blocked non-public ip %q", host)
+		}
+		return u, nil
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return nil, fmt.Errorf("scout: dns lookup failed for %q: %w", host, err)
+	}
+	for _, ip := range ips {
+		if isBlockedIP(ip) {
+			return nil, fmt.Errorf("scout: host %q resolved to non-public ip", host)
+		}
+	}
+	return u, nil
+}
+
+func isBlockedIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+var (
+	reScriptBlock = regexp.MustCompile(`(?is)<(script|style|noscript|svg)[^>]*>.*?</(script|style|noscript|svg)>`)
+	reTitleTag    = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	reHTMLTag     = regexp.MustCompile(`(?is)<[^>]+>`)
+	reMultiSpace  = regexp.MustCompile(`\s+`)
+)
+
+func extractReadableWebText(raw string) string {
+	var title string
+	if m := reTitleTag.FindStringSubmatch(raw); len(m) > 1 {
+		title = strings.TrimSpace(reMultiSpace.ReplaceAllString(html.UnescapeString(m[1]), " "))
+	}
+	cleaned := reScriptBlock.ReplaceAllString(raw, " ")
+	cleaned = reHTMLTag.ReplaceAllString(cleaned, " ")
+	cleaned = html.UnescapeString(cleaned)
+	cleaned = strings.TrimSpace(reMultiSpace.ReplaceAllString(cleaned, " "))
+	if title != "" && !strings.HasPrefix(strings.ToLower(cleaned), strings.ToLower(title)) {
+		return title + ": " + cleaned
+	}
+	return cleaned
+}
+
+func trimRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "..."
 }
 
 // RegisterFetcher replaces or registers a provider fetcher (primarily for hermetic tests).
@@ -335,6 +466,38 @@ func (f *brightDataFetcher) Fetch(ctx context.Context, query string) (Finding, e
 		SourceURL: topURL,
 		CostUSD:   f.costUSD,
 	}, nil
+}
+
+func (f *brightDataFetcher) fetchRawURL(ctx context.Context, targetURL string) ([]byte, error) {
+	if f.apiKey == "" {
+		return nil, errors.New("brightdata: BRIGHTDATA_API_KEY not configured")
+	}
+	payload, err := json.Marshal(map[string]any{
+		"zone":   f.zone,
+		"url":    targetURL,
+		"format": "raw",
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.apiURL, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+f.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := f.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("brightdata status %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 }
 
 func summarizeBrightDataSERP(raw []byte) (summary, topURL string) {

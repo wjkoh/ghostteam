@@ -1,6 +1,8 @@
 package orchestrator
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -2443,4 +2445,171 @@ func TestPassiveGroupDigestSweepCompilesSilentAndApprovalGroupsWithZeroOutbound(
 	if err != nil || digested2 != 0 || compiled2 != 0 {
 		t.Fatalf("expected 0 duplicate work on second sweep, got digested=%d compiled=%d err=%v", digested2, compiled2, err)
 	}
+}
+
+type fakeAttachmentSynth struct {
+	TemplateSynthesizer
+	summaries map[string]string
+}
+
+func (f fakeAttachmentSynth) TranscribeVoice(_ context.Context, _ []byte, _ string) (string, error) {
+	return "Quarterly liquidity confirmed at 2.5% cash yield.", nil
+}
+
+func (f fakeAttachmentSynth) AnalyzeAttachment(_ context.Context, _ []byte, _, fileName, _ string) (string, error) {
+	if s, ok := f.summaries[fileName]; ok {
+		return s, nil
+	}
+	return "Extracted summary for " + fileName, nil
+}
+
+type fakeURLFetcher struct {
+	pages map[string]string
+}
+
+func (f fakeURLFetcher) FetchURL(_ context.Context, rawURL string) (string, error) {
+	if p, ok := f.pages[rawURL]; ok {
+		return p, nil
+	}
+	return "", errors.New("not found")
+}
+
+func TestPassiveGroupDigestIngestsAttachmentsOfficeVoiceAndHiddenURLs(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "attach_digest.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	// Build a minimal valid in-memory .pptx archive to verify pure-Go OOXML text extraction.
+	var pptBuf bytes.Buffer
+	zw := zip.NewWriter(&pptBuf)
+	slideW, _ := zw.Create("ppt/slides/slide1.xml")
+	_, _ = slideW.Write([]byte(`<p:sld><a:t>Q1 Tokenization Roadmap</a:t><a:t>Zero-Custody Target Launch May 2027</a:t></p:sld>`))
+	_ = zw.Close()
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{
+		pol:   pol,
+		store: st,
+		files: map[string][]byte{
+			"pdf_memo_1":  []byte("%PDF-1.7 sample memo"),
+			"pptx_deck_1": pptBuf.Bytes(),
+			"photo_hi_1":  []byte("\xff\xd8\xff\xe0jpeg-bytes"),
+			"voice_grp_1": []byte("OggS-group-voice"),
+		},
+	}
+	synth := fakeAttachmentSynth{
+		TemplateSynthesizer: TemplateSynthesizer{BookURL: wl.GhostbookURL},
+		summaries: map[string]string{
+			"term_sheet.pdf": "Credit fund targets 3% quarterly distribution with 2-year lockup.",
+			"photo.jpg":      "Whiteboard diagram showing PB direct wire settlement flow.",
+		},
+	}
+	fetcher := fakeURLFetcher{
+		pages: map[string]string{
+			"https://mas.example.org/circular-13o": "MAS Circular 13O: family office tax incentive threshold remains S$20M.",
+			"https://news.example.org/gpu-credit":  "GPU financing note: 18-month amortizing yield structure.",
+		},
+	}
+	var capturedRaw string
+	capComp := captureCompiler{onCompile: func(req CompileKnowledgeRequest) { capturedRaw = req.RawContent }}
+	orch := New(Dependencies{
+		Whitelist:   wl,
+		Store:       st,
+		Policy:      pol,
+		Telegram:    tg,
+		Synthesizer: synth,
+		URLFetcher:  fetcher,
+		Compiler:    capComp,
+	})
+	ctx := context.Background()
+
+	// 1. PDF attachment with caption.
+	_ = orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			MessageID: 10,
+			Chat:      telegram.Chat{ID: -1001000001, Type: "group", Title: "Silent Room"},
+			From:      &telegram.User{ID: 10002},
+			Caption:   "Sharing term sheet",
+			Document:  &telegram.Document{FileID: "pdf_memo_1", FileName: "term_sheet.pdf", MimeType: "application/pdf"},
+		},
+	})
+	// 2. Office .pptx deck with NO caption.
+	_ = orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			MessageID: 11,
+			Chat:      telegram.Chat{ID: -1001000001, Type: "group", Title: "Silent Room"},
+			From:      &telegram.User{ID: 10002},
+			Document:  &telegram.Document{FileID: "pptx_deck_1", FileName: "roadmap.pptx"},
+		},
+	})
+	// 3. Screenshot photo with NO caption (picks highest-res photo_hi_1).
+	_ = orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			MessageID: 12,
+			Chat:      telegram.Chat{ID: -1001000001, Type: "group", Title: "Silent Room"},
+			From:      &telegram.User{ID: 10003},
+			Photo: []telegram.PhotoSize{
+				{FileID: "photo_lo_1", Width: 90, Height: 90},
+				{FileID: "photo_hi_1", Width: 1280, Height: 720},
+			},
+		},
+	})
+	// 4. Group voice note.
+	_ = orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			MessageID: 13,
+			Chat:      telegram.Chat{ID: -1001000001, Type: "group", Title: "Silent Room"},
+			From:      &telegram.User{ID: 10002},
+			Voice:     &telegram.Voice{FileID: "voice_grp_1", Duration: 14, MimeType: "audio/ogg"},
+		},
+	})
+	// 5. Message with BOTH a hidden text_link entity AND a visible bare URL.
+	_ = orch.HandleTelegramUpdate(ctx, telegram.Update{
+		Message: &telegram.Message{
+			MessageID: 14,
+			Chat:      telegram.Chat{ID: -1001000001, Type: "group", Title: "Silent Room"},
+			From:      &telegram.User{ID: 10003},
+			Text:      "Check MAS circular here and also https://news.example.org/gpu-credit.",
+			Entities: []telegram.MessageEntity{
+				{Type: "text_link", Offset: 6, Length: 12, URL: "https://mas.example.org/circular-13o"},
+			},
+		},
+	})
+
+	digested, _, err := orch.RunPassiveGroupDigestSweep(ctx, time.Now().UTC())
+	if err != nil || digested != 1 {
+		t.Fatalf("expected 1 digested room, got digested=%d err=%v", digested, err)
+	}
+	for _, want := range []string{
+		"Credit fund targets 3% quarterly distribution",
+		"Q1 Tokenization Roadmap",
+		"Whiteboard diagram showing PB direct wire settlement flow",
+		"Quarterly liquidity confirmed at 2.5% cash yield",
+		"MAS Circular 13O: family office tax incentive threshold remains S$20M",
+		"GPU financing note: 18-month amortizing yield structure",
+	} {
+		if !strings.Contains(capturedRaw, want) {
+			t.Fatalf("expected compiled group digest to include %q, got:\n%s", want, capturedRaw)
+		}
+	}
+	if len(tg.sent) != 0 {
+		t.Fatalf("silent group attachment/link sweep must send ZERO outbound messages, got %+v", tg.sent)
+	}
+}
+
+type captureCompiler struct {
+	onCompile func(CompileKnowledgeRequest)
+}
+
+func (c captureCompiler) CompileKnowledge(_ context.Context, req CompileKnowledgeRequest) (CompilationResult, error) {
+	if c.onCompile != nil {
+		c.onCompile(req)
+	}
+	return CompilationResult{}, nil
 }

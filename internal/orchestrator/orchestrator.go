@@ -177,6 +177,16 @@ type GroupRecapRouter interface {
 	RouteGroupRecap(ctx context.Context, req GroupRouteRequest, maxChars int) (GroupRouteResult, error)
 }
 
+// AttachmentAnalyzer is an optional multimodal capability that extracts factual content from PDFs, images, and media attachments.
+type AttachmentAnalyzer interface {
+	AnalyzeAttachment(ctx context.Context, data []byte, mimeType, fileName, caption string) (string, error)
+}
+
+// URLFetcher retrieves readable plain text from public http(s) URLs shared in Telegram group chats.
+type URLFetcher interface {
+	FetchURL(ctx context.Context, rawURL string) (string, error)
+}
+
 type Synthesizer interface {
 	SummarizeEmail(ctx context.Context, msg email.InboundEmail, maxChars int) (string, error)
 	SummarizeMeeting(ctx context.Context, req MeetingSummaryRequest, maxChars int) (string, error)
@@ -285,6 +295,7 @@ type Orchestrator struct {
 	mail          email.Sender
 	book          ghostbook.BookClient
 	scout         *scout.Scout
+	urlFetcher    URLFetcher
 	builder       builder.StagingWorker
 	cloudrun      cloudrun.JobRunner
 	recall        recall.MeetingClient
@@ -309,6 +320,7 @@ type Dependencies struct {
 	Email           email.Sender
 	GhostBook       ghostbook.BookClient
 	Scout           *scout.Scout
+	URLFetcher      URLFetcher
 	Builder         builder.StagingWorker
 	CloudRun        cloudrun.JobRunner
 	Recall          recall.MeetingClient
@@ -350,6 +362,10 @@ func New(deps Dependencies) *Orchestrator {
 	if otpGen == nil {
 		otpGen = generateSixDigitOTP
 	}
+	urlFetcher := deps.URLFetcher
+	if urlFetcher == nil && deps.Scout != nil {
+		urlFetcher = deps.Scout
+	}
 	return &Orchestrator{
 		wl:            deps.Whitelist,
 		store:         deps.Store,
@@ -359,6 +375,7 @@ func New(deps Dependencies) *Orchestrator {
 		mail:          deps.Email,
 		book:          deps.GhostBook,
 		scout:         deps.Scout,
+		urlFetcher:    urlFetcher,
 		builder:       deps.Builder,
 		cloudrun:      deps.CloudRun,
 		recall:        deps.Recall,

@@ -1,11 +1,17 @@
 package orchestrator
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"html"
+	"io"
+	"net/url"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -13,6 +19,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/ghostbook"
@@ -1257,6 +1264,10 @@ func (o *Orchestrator) RunPassiveGroupDigestSweep(ctx context.Context, now time.
 	}
 	var order []int64
 	batches := make(map[int64]*groupBatch)
+	attachmentsProcessed := 0
+	const maxAttachmentsPerSweep = 4
+	const maxURLsPerRoom = 4
+	fetchedURLsByRoom := make(map[int64]map[string]struct{})
 
 	for _, ev := range events {
 		var msg telegram.Message
@@ -1275,7 +1286,9 @@ func (o *Orchestrator) RunPassiveGroupDigestSweep(ctx context.Context, now time.
 		if text == "" {
 			text = strings.TrimSpace(msg.Caption)
 		}
-		if text == "" || isTrivialGroupAck(text) {
+		hasAttachment := msg.Document != nil || len(msg.Photo) > 0 || msg.Voice != nil || msg.Audio != nil
+		urls := extractMessageURLs(msg)
+		if !hasAttachment && len(urls) == 0 && (text == "" || isTrivialGroupAck(text)) {
 			continue
 		}
 		b, exists := batches[ev.ChatID]
@@ -1311,8 +1324,50 @@ func (o *Orchestrator) RunPassiveGroupDigestSweep(ctx context.Context, now time.
 			b.speakerSet[speaker] = struct{}{}
 			b.speakers = append(b.speakers, speaker)
 		}
-		b.lines = append(b.lines, fmt.Sprintf("[%s]: %s", speaker, text))
-		b.totalRunes += len([]rune(text))
+		if text != "" && !isTrivialGroupAck(text) {
+			b.lines = append(b.lines, fmt.Sprintf("[%s]: %s", speaker, text))
+			b.totalRunes += len([]rune(text))
+		} else if text != "" && (hasAttachment || len(urls) > 0) {
+			b.lines = append(b.lines, fmt.Sprintf("[%s]: %s", speaker, text))
+			b.totalRunes += len([]rune(text))
+		}
+
+		// Ingest group attachments (PDF, PNG/JPEG screenshots, Office docs, plain text, voice/audio).
+		if hasAttachment && attachmentsProcessed < maxAttachmentsPerSweep {
+			if note := o.ingestGroupAttachment(ctx, msg, text); note != "" {
+				b.lines = append(b.lines, fmt.Sprintf("[%s attachment]: %s", speaker, note))
+				b.totalRunes += len([]rune(note))
+				attachmentsProcessed++
+			}
+		}
+
+		// Fetch and read linked public web pages (both bare URLs and hidden Telegram text_link entities).
+		if len(urls) > 0 && o.urlFetcher != nil {
+			seenRoomURLs := fetchedURLsByRoom[ev.ChatID]
+			if seenRoomURLs == nil {
+				seenRoomURLs = make(map[string]struct{})
+				fetchedURLsByRoom[ev.ChatID] = seenRoomURLs
+			}
+			for _, rawURL := range urls {
+				if len(seenRoomURLs) >= maxURLsPerRoom {
+					break
+				}
+				if _, dup := seenRoomURLs[rawURL]; dup || o.shouldSkipGroupURL(rawURL) {
+					continue
+				}
+				seenRoomURLs[rawURL] = struct{}{}
+				if pageText, fErr := o.urlFetcher.FetchURL(ctx, rawURL); fErr == nil && strings.TrimSpace(pageText) != "" {
+					entry := fmt.Sprintf("Linked page (%s): %s", rawURL, truncateRunes(strings.TrimSpace(pageText), 1800))
+					b.lines = append(b.lines, fmt.Sprintf("[%s link]: %s", speaker, entry))
+					b.totalRunes += len([]rune(entry))
+				} else {
+					// Record hidden hyperlink URL even if behind login wall so the Compiler still sees the link.
+					entry := fmt.Sprintf("Shared URL: %s", rawURL)
+					b.lines = append(b.lines, fmt.Sprintf("[%s link]: %s", speaker, entry))
+					b.totalRunes += len([]rune(entry))
+				}
+			}
+		}
 		if ev.CreatedAt.After(b.latestAt) {
 			b.latestAt = ev.CreatedAt
 		}
@@ -1386,6 +1441,206 @@ func isTrivialGroupAck(text string) bool {
 		}
 	}
 	return len([]rune(trimmed)) < 5
+}
+
+var reGroupURL = regexp.MustCompile(`https?://[^\s<>()\[\]"']+`)
+
+func extractMessageURLs(msg telegram.Message) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		clean := strings.TrimRight(strings.TrimSpace(raw), ".,;:!?)]}>\"'")
+		if clean == "" || (!strings.HasPrefix(clean, "http://") && !strings.HasPrefix(clean, "https://")) {
+			return
+		}
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	for _, ent := range msg.Entities {
+		if ent.Type == "text_link" && ent.URL != "" {
+			add(ent.URL)
+		}
+	}
+	for _, ent := range msg.CaptionEntities {
+		if ent.Type == "text_link" && ent.URL != "" {
+			add(ent.URL)
+		}
+	}
+	for _, m := range reGroupURL.FindAllString(msg.Text, -1) {
+		add(m)
+	}
+	for _, m := range reGroupURL.FindAllString(msg.Caption, -1) {
+		add(m)
+	}
+	return out
+}
+
+func (o *Orchestrator) shouldSkipGroupURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return true
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "t.me" || host == "telegram.me" || host == "telegram.org" {
+		return true
+	}
+	if o.wl != nil && strings.TrimSpace(o.wl.GhostbookURL) != "" {
+		if bu, bErr := url.Parse(strings.TrimSpace(o.wl.GhostbookURL)); bErr == nil && strings.EqualFold(host, bu.Hostname()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) ingestGroupAttachment(ctx context.Context, msg telegram.Message, caption string) string {
+	if o.voice == nil {
+		return ""
+	}
+	var fileID, fileName, hintMime string
+	var isAudioOrVoice bool
+	switch {
+	case msg.Document != nil && strings.TrimSpace(msg.Document.FileID) != "":
+		fileID = msg.Document.FileID
+		fileName = strings.TrimSpace(msg.Document.FileName)
+		hintMime = strings.TrimSpace(msg.Document.MimeType)
+	case len(msg.Photo) > 0:
+		best := msg.Photo[len(msg.Photo)-1]
+		fileID = best.FileID
+		fileName = "photo.jpg"
+		hintMime = "image/jpeg"
+	case msg.Voice != nil && strings.TrimSpace(msg.Voice.FileID) != "":
+		fileID = msg.Voice.FileID
+		fileName = "voice.ogg"
+		hintMime = strings.TrimSpace(msg.Voice.MimeType)
+		if hintMime == "" {
+			hintMime = "audio/ogg"
+		}
+		isAudioOrVoice = true
+	case msg.Audio != nil && strings.TrimSpace(msg.Audio.FileID) != "":
+		fileID = msg.Audio.FileID
+		fileName = strings.TrimSpace(msg.Audio.FileName)
+		if fileName == "" {
+			fileName = "audio.mp3"
+		}
+		hintMime = strings.TrimSpace(msg.Audio.MimeType)
+		if hintMime == "" {
+			hintMime = "audio/mpeg"
+		}
+		isAudioOrVoice = true
+	default:
+		return ""
+	}
+
+	data, dlMime, err := o.voice.DownloadFile(ctx, fileID)
+	if err != nil {
+		o.log.Warn("passive group attachment download failed", "file", fileName, "err", err)
+		if fileName != "" {
+			return fmt.Sprintf("File shared (%s; download skipped: %v)", fileName, err)
+		}
+		return ""
+	}
+	mimeType := hintMime
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		mimeType = strings.TrimSpace(dlMime)
+	}
+	if fileName == "" {
+		fileName = "attachment"
+	}
+
+	ext := strings.ToLower(path.Ext(fileName))
+	lowerMime := strings.ToLower(mimeType)
+
+	// Plain text, Markdown, CSV, JSON documents can be read directly at $0 LLM cost.
+	if ext == ".txt" || ext == ".md" || ext == ".csv" || ext == ".json" || strings.HasPrefix(lowerMime, "text/") || lowerMime == "application/json" {
+		if utf8.Valid(data) {
+			return fmt.Sprintf("Document (%s): %s", fileName, truncateRunes(strings.TrimSpace(string(data)), 3000))
+		}
+	}
+
+	// OOXML Office files (.docx, .pptx, .xlsx) are extracted in pure Go without external binaries.
+	if ext == ".docx" || ext == ".pptx" || ext == ".xlsx" ||
+		strings.Contains(lowerMime, "wordprocessingml") ||
+		strings.Contains(lowerMime, "presentationml") ||
+		strings.Contains(lowerMime, "spreadsheetml") {
+		if txt := extractOOXMLText(data); txt != "" {
+			return fmt.Sprintf("Office file (%s): %s", fileName, truncateRunes(txt, 3200))
+		}
+	}
+
+	// PDFs and images (PNG/JPEG/WebP) use multimodal Gemini extraction.
+	if ext == ".pdf" || lowerMime == "application/pdf" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || strings.HasPrefix(lowerMime, "image/") {
+		if analyzer, ok := o.synth.(AttachmentAnalyzer); ok {
+			if summary, aErr := analyzer.AnalyzeAttachment(ctx, data, mimeType, fileName, caption); aErr == nil && strings.TrimSpace(summary) != "" {
+				return fmt.Sprintf("File (%s): %s", fileName, truncateRunes(strings.TrimSpace(summary), 2500))
+			} else if aErr != nil {
+				o.log.Warn("multimodal attachment analysis failed", "file", fileName, "err", aErr)
+			}
+		}
+	}
+
+	// Voice notes and audio files are transcribed faithfully via Gemini multimodal audio.
+	if isAudioOrVoice || ext == ".mp3" || ext == ".m4a" || ext == ".wav" || ext == ".ogg" || ext == ".oga" || (ext == "" && strings.HasPrefix(lowerMime, "audio/")) {
+		if o.synth != nil {
+			if tr, tErr := o.synth.TranscribeVoice(ctx, data, mimeType); tErr == nil && strings.TrimSpace(tr) != "" {
+				return fmt.Sprintf("Audio (%s): %s", fileName, truncateRunes(strings.TrimSpace(tr), 2400))
+			}
+		}
+		return fmt.Sprintf("Audio file shared (%s, %d bytes)", fileName, len(data))
+	}
+
+	return fmt.Sprintf("File shared (%s, %s, %d KB)", fileName, mimeType, (len(data)+1023)/1024)
+}
+
+// extractOOXMLText extracts readable text from .docx, .pptx, and .xlsx ZIP archives in pure Go.
+func extractOOXMLText(data []byte) string {
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return ""
+	}
+	var targets []*zip.File
+	for _, f := range zr.File {
+		name := strings.ToLower(f.Name)
+		if name == "word/document.xml" ||
+			(strings.HasPrefix(name, "ppt/slides/slide") && strings.HasSuffix(name, ".xml")) ||
+			name == "xl/sharedstrings.xml" {
+			targets = append(targets, f)
+		}
+	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i].Name < targets[j].Name })
+	var out strings.Builder
+	for _, f := range targets {
+		rc, oErr := f.Open()
+		if oErr != nil {
+			continue
+		}
+		dec := xml.NewDecoder(io.LimitReader(rc, 2<<20))
+		for {
+			tok, tErr := dec.Token()
+			if tErr != nil {
+				break
+			}
+			if cd, ok := tok.(xml.CharData); ok {
+				chunk := strings.TrimSpace(string(cd))
+				if chunk != "" {
+					if out.Len() > 0 {
+						out.WriteByte(' ')
+					}
+					out.WriteString(chunk)
+					if out.Len() >= 8000 {
+						break
+					}
+				}
+			}
+		}
+		_ = rc.Close()
+		if out.Len() >= 8000 {
+			break
+		}
+	}
+	return strings.TrimSpace(out.String())
 }
 
 func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now time.Time) (worked bool, queuedApprovals int, compiledPatches int) {

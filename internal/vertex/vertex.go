@@ -1252,6 +1252,54 @@ func (s *Synthesizer) TranscribeVoice(ctx context.Context, audio []byte, mimeTyp
 	return strings.TrimSpace(out), nil
 }
 
+var _ orchestrator.AttachmentAnalyzer = (*Synthesizer)(nil)
+
+// AnalyzeAttachment inspects a PDF, image/screenshot, or audio file shared in a Telegram group
+// using Gemini 4 Neon multimodal (inlineData up to 12 MiB, or GCS fileData for larger files up to 20 MiB)
+// and returns a dense, factual extraction grounded strictly in the file contents.
+func (s *Synthesizer) AnalyzeAttachment(ctx context.Context, data []byte, mimeType, fileName, caption string) (string, error) {
+	if s.client == nil {
+		return "", ErrNotConfigured
+	}
+	if len(data) == 0 {
+		return "", errors.New("vertex: empty attachment payload")
+	}
+	mimeType = strings.TrimSpace(mimeType)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	sysPrompt := "You are extracting factual knowledge from an attachment shared in an internal team Telegram group. " +
+		"Write a concise, dense, factual summary in the document's primary language (Korean or English) capturing: " +
+		"1) document title/type and author/organization if shown, 2) exact key numbers, dates, percentages, fees, timelines, and decisions, " +
+		"3) main table or slide takeaways, and 4) any open questions or action items. " +
+		"Never fabricate details not visible in the file. Keep strictly under 2400 characters."
+	userPrompt := fmt.Sprintf("File name: %s\nMessage caption: %s\n\nExtract the factual content from this attachment.", strings.TrimSpace(fileName), strings.TrimSpace(caption))
+
+	var (
+		out string
+		err error
+	)
+	bucket := s.client.cfg.Normalized().MediaBucket
+	if len(data) > inlineAudioThresholdBytes && bucket != "" {
+		safeName := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(strings.TrimSpace(fileName))
+		if safeName == "" {
+			safeName = "attachment"
+		}
+		objName := fmt.Sprintf("attachments/%d-%s", time.Now().UTC().UnixNano(), safeName)
+		gcsURI, upErr := s.client.UploadMediaToGCS(ctx, bucket, objName, mimeType, data)
+		if upErr != nil {
+			return "", fmt.Errorf("vertex: upload attachment to gcs: %w", upErr)
+		}
+		out, err = s.client.generateWithMedia(ctx, s.client.cfg.NeonModel, "MEDIUM", sysPrompt, userPrompt, mimeType, nil, gcsURI, false)
+	} else {
+		out, err = s.client.generateWithMedia(ctx, s.client.cfg.NeonModel, "MEDIUM", sysPrompt, userPrompt, mimeType, data, "", false)
+	}
+	if err != nil {
+		return "", err
+	}
+	return truncateRunes(strings.TrimSpace(out), 2500), nil
+}
+
 // Compiler implements orchestrator.KnowledgeCompiler using Gemini 4 Neon at HIGH thinking level
 // to separate mature Master Book chapter updates from private or early working-memory notes.
 type Compiler struct {

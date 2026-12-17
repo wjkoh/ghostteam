@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -117,5 +118,25 @@ func TestScoutPrechecksGhostbookAndEnforcesDailyBudgetCeiling(t *testing.T) {
 	}
 	if secHits.Load() != 2 || masHits.Load() != 1 || acraHits.Load() != 1 || ofacHits.Load() != 2 {
 		t.Fatalf("unexpected hit counts sec=%d mas=%d acra=%d ofac=%d", secHits.Load(), masHits.Load(), acraHits.Load(), ofacHits.Load())
+	}
+}
+
+func TestFetchURLSSRFGuardAndHTMLTextExtraction(t *testing.T) {
+	sc := New(nil, nil, Config{})
+	ctx := context.Background()
+	for _, blocked := range []string{
+		"http://127.0.0.1:8080/admin",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://metadata.google.internal/computeMetadata/v1/",
+		"http://localhost/secret",
+		"file:///etc/passwd",
+	} {
+		if _, err := sc.FetchURL(ctx, blocked); err == nil {
+			t.Fatalf("expected SSRF guard to block %q", blocked)
+		}
+	}
+	got := extractReadableWebText(`<html><head><title>MAS Update</title><style>body{color:red}</style></head><body><script>evil()</script><h1>New 13O Guidelines</h1><p>Direct PB wires remain allowed.</p></body></html>`)
+	if !strings.Contains(got, "MAS Update") || !strings.Contains(got, "New 13O Guidelines") || !strings.Contains(got, "Direct PB wires remain allowed.") || strings.Contains(got, "evil()") {
+		t.Fatalf("unexpected extracted HTML text: %q", got)
 	}
 }

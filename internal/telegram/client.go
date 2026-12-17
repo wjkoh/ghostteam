@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/store"
 )
 
-const maxDownloadBytes = 10 << 20 // 10 MiB ceiling protects the 512M VM budget.
+const maxDownloadBytes = 20 << 20 // 20 MiB ceiling matches Telegram Bot API limit.
 
 type InlineKeyboardMarkup struct {
 	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
@@ -34,14 +35,48 @@ type Update struct {
 }
 
 type Message struct {
-	MessageID      int64    `json:"message_id"`
-	From           *User    `json:"from,omitempty"`
-	Chat           Chat     `json:"chat"`
-	ReplyToMessage *Message `json:"reply_to_message,omitempty"`
-	Text           string   `json:"text,omitempty"`
-	Caption        string   `json:"caption,omitempty"`
-	Voice          *Voice   `json:"voice,omitempty"`
-	Date           int64    `json:"date"`
+	MessageID       int64           `json:"message_id"`
+	From            *User           `json:"from,omitempty"`
+	Chat            Chat            `json:"chat"`
+	ReplyToMessage  *Message        `json:"reply_to_message,omitempty"`
+	Text            string          `json:"text,omitempty"`
+	Caption         string          `json:"caption,omitempty"`
+	Entities        []MessageEntity `json:"entities,omitempty"`
+	CaptionEntities []MessageEntity `json:"caption_entities,omitempty"`
+	Voice           *Voice          `json:"voice,omitempty"`
+	Audio           *Audio          `json:"audio,omitempty"`
+	Document        *Document       `json:"document,omitempty"`
+	Photo           []PhotoSize     `json:"photo,omitempty"`
+	Date            int64           `json:"date"`
+}
+
+type MessageEntity struct {
+	Type   string `json:"type"`
+	Offset int    `json:"offset"`
+	Length int    `json:"length"`
+	URL    string `json:"url,omitempty"`
+}
+
+type Document struct {
+	FileID   string `json:"file_id"`
+	FileName string `json:"file_name,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
+}
+
+type PhotoSize struct {
+	FileID   string `json:"file_id"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	FileSize int64  `json:"file_size,omitempty"`
+}
+
+type Audio struct {
+	FileID   string `json:"file_id"`
+	FileName string `json:"file_name,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+	Duration int    `json:"duration,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
 }
 
 type Voice struct {
@@ -369,7 +404,55 @@ func (c *Client) DownloadFile(ctx context.Context, fileID string) ([]byte, strin
 		contentType = strings.TrimSpace(contentType[:idx])
 	}
 	if contentType == "" || contentType == "application/octet-stream" {
-		contentType = "audio/ogg"
+		contentType = inferTelegramMimeType(f.FilePath, data)
 	}
 	return data, contentType, nil
+}
+
+func inferTelegramMimeType(filePath string, data []byte) string {
+	switch strings.ToLower(path.Ext(strings.TrimSpace(filePath))) {
+	case ".pdf":
+		return "application/pdf"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".m4a":
+		return "audio/mp4"
+	case ".wav":
+		return "audio/wav"
+	case ".ogg", ".oga":
+		return "audio/ogg"
+	case ".txt":
+		return "text/plain"
+	case ".md", ".markdown":
+		return "text/markdown"
+	case ".csv":
+		return "text/csv"
+	case ".json":
+		return "application/json"
+	case ".docx":
+		return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case ".pptx":
+		return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+	case ".xlsx":
+		return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	}
+	if strings.Contains(strings.ToLower(filePath), "voice/") {
+		return "audio/ogg"
+	}
+	if len(data) > 0 {
+		detected := http.DetectContentType(data)
+		if idx := strings.IndexByte(detected, ';'); idx >= 0 {
+			detected = strings.TrimSpace(detected[:idx])
+		}
+		if detected != "" && detected != "application/octet-stream" {
+			return detected
+		}
+	}
+	return "audio/ogg"
 }
