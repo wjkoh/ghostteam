@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -316,74 +317,120 @@ func runServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// Graceful drain context: stops new polls immediately on SIGTERM/SIGINT while giving
+	// in-flight HTTP webhooks, Telegram replies, MP3 downloads, and HIGH-thinking compilations
+	// up to 45s to finish cleanly before SQLite closes.
+	const drainTimeout = 45 * time.Second
+	workCtx, cancelWork := context.WithCancel(context.Background())
+	defer cancelWork()
+
+	var wg sync.WaitGroup
+	startWorker := func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+	}
+
 	if tgToken != "" {
-		go pollTelegram(ctx, tgClient, orch, logger)
+		startWorker(func() { pollTelegram(ctx, workCtx, tgClient, orch, logger) })
 	} else {
 		logger.Info("TELEGRAM_BOT_TOKEN unset; running HTTP/webhook mode only")
 	}
 
 	if resendKey != "" && webhookSecret == "" {
-		go pollResend(ctx, mailClient, orch, logger)
+		startWorker(func() { pollResend(ctx, workCtx, mailClient, orch, logger) })
 		logger.Info("resend receiving poller enabled (10s interval; set RESEND_WEBHOOK_SECRET to switch to push webhooks)", "address", wl.EmailAddress)
 	}
 
 	if recallClient != nil {
-		go scheduleRecurringMeetings(ctx, orch, logger)
-		go reconcileRecallMeetings(ctx, orch, logger)
+		startWorker(func() { scheduleRecurringMeetings(ctx, workCtx, orch, logger) })
+		startWorker(func() { reconcileRecallMeetings(ctx, workCtx, orch, logger) })
 	}
 
 	supervisorMinutes := envInt("SUPERVISOR_INTERVAL_MINUTES", 15)
 	if supervisorMinutes > 0 {
-		go runGoalSupervisor(ctx, orch, time.Duration(supervisorMinutes)*time.Minute, logger)
+		startWorker(func() { runGoalSupervisor(ctx, workCtx, orch, time.Duration(supervisorMinutes)*time.Minute, logger) })
 		logger.Info("24/7 autonomous goal supervisor enabled", "interval_minutes", supervisorMinutes)
 	}
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		logger.Info("shutdown signal received; draining in-flight requests and workers", "drain_timeout", drainTimeout.String())
+		shutCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		if err := srv.Shutdown(shutCtx); err != nil {
+			logger.Warn("http server graceful shutdown timeout", "err", err)
+		}
+		doneWorkers := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(doneWorkers)
+		}()
+		select {
+		case <-doneWorkers:
+			logger.Info("all background workers drained cleanly")
+		case <-shutCtx.Done():
+			logger.Warn("background worker drain timed out; cancelling remaining work")
+			cancelWork()
+			<-doneWorkers
+		}
 	}()
 
 	logger.Info("ghostdesk listening", "addr", *listen, "team_id", wl.TeamID, "version", BuildVersion)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = srv.ListenAndServe()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		stop()
+		cancelWork()
+		wg.Wait()
 		return err
 	}
+	<-shutdownDone
 	return nil
 }
 
-func pollTelegram(ctx context.Context, cli *telegram.Client, orch *orchestrator.Orchestrator, log *slog.Logger) {
+func pollTelegram(stopCtx, workCtx context.Context, cli *telegram.Client, orch *orchestrator.Orchestrator, log *slog.Logger) {
 	var offset int64
 	for {
-		if ctx.Err() != nil {
+		if stopCtx.Err() != nil {
 			return
 		}
-		updates, err := cli.GetUpdates(ctx, offset, 25)
+		updates, err := cli.GetUpdates(stopCtx, offset, 25)
 		if err != nil {
-			if ctx.Err() != nil {
+			if stopCtx.Err() != nil {
 				return
 			}
 			log.Warn("telegram getUpdates error", "err", err)
-			time.Sleep(3 * time.Second)
+			select {
+			case <-stopCtx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
 			continue
 		}
 		for _, upd := range updates {
 			if upd.UpdateID >= offset {
 				offset = upd.UpdateID + 1
 			}
-			if err := orch.HandleTelegramUpdate(ctx, upd); err != nil {
+			if err := orch.HandleTelegramUpdate(workCtx, upd); err != nil {
 				log.Warn("handle telegram update error", "update_id", upd.UpdateID, "err", err)
 			}
 		}
 	}
 }
 
-func pollResend(ctx context.Context, cli *email.ResendClient, orch *orchestrator.Orchestrator, log *slog.Logger) {
+func pollResend(stopCtx, workCtx context.Context, cli *email.ResendClient, orch *orchestrator.Orchestrator, log *slog.Logger) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
-		if n, err := cli.PollReceivedOnce(ctx, orch.HandleInboundEmail); err != nil {
-			if ctx.Err() != nil {
+		if stopCtx.Err() != nil {
+			return
+		}
+		if n, err := cli.PollReceivedOnce(workCtx, orch.HandleInboundEmail); err != nil {
+			if workCtx.Err() != nil {
 				return
 			}
 			log.Warn("resend receiving poll error", "err", err)
@@ -391,19 +438,22 @@ func pollResend(ctx context.Context, cli *email.ResendClient, orch *orchestrator
 			log.Info("resend receiving poll processed emails", "count", n)
 		}
 		select {
-		case <-ctx.Done():
+		case <-stopCtx.Done():
 			return
 		case <-ticker.C:
 		}
 	}
 }
 
-func scheduleRecurringMeetings(ctx context.Context, orch *orchestrator.Orchestrator, log *slog.Logger) {
+func scheduleRecurringMeetings(stopCtx, workCtx context.Context, orch *orchestrator.Orchestrator, log *slog.Logger) {
 	ticker := time.NewTicker(30 * time.Minute)
 	defer ticker.Stop()
 	for {
-		if n, err := orch.ScheduleUpcomingRecurringBots(ctx, time.Now().UTC(), 48*time.Hour); err != nil {
-			if ctx.Err() != nil {
+		if stopCtx.Err() != nil {
+			return
+		}
+		if n, err := orch.ScheduleUpcomingRecurringBots(workCtx, time.Now().UTC(), 48*time.Hour); err != nil {
+			if workCtx.Err() != nil {
 				return
 			}
 			log.Warn("recurring meeting scheduler error", "err", err)
@@ -411,23 +461,23 @@ func scheduleRecurringMeetings(ctx context.Context, orch *orchestrator.Orchestra
 			log.Info("scheduled upcoming recurring meeting bots", "count", n)
 		}
 		select {
-		case <-ctx.Done():
+		case <-stopCtx.Done():
 			return
 		case <-ticker.C:
 		}
 	}
 }
 
-func reconcileRecallMeetings(ctx context.Context, orch *orchestrator.Orchestrator, log *slog.Logger) {
+func reconcileRecallMeetings(stopCtx, workCtx context.Context, orch *orchestrator.Orchestrator, log *slog.Logger) {
 	ticker := time.NewTicker(2 * time.Minute)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-stopCtx.Done():
 			return
 		case <-ticker.C:
-			if n, err := orch.ReconcileCompletedBots(ctx, time.Now().UTC()); err != nil {
-				if ctx.Err() != nil {
+			if n, err := orch.ReconcileCompletedBots(workCtx, time.Now().UTC()); err != nil {
+				if workCtx.Err() != nil {
 					return
 				}
 				log.Warn("recall fallback reconciler error", "err", err)
@@ -438,19 +488,22 @@ func reconcileRecallMeetings(ctx context.Context, orch *orchestrator.Orchestrato
 	}
 }
 
-func runGoalSupervisor(ctx context.Context, orch *orchestrator.Orchestrator, interval time.Duration, log *slog.Logger) {
+func runGoalSupervisor(stopCtx, workCtx context.Context, orch *orchestrator.Orchestrator, interval time.Duration, log *slog.Logger) {
 	// Wait 30 seconds after startup so seed-gaps and initial pollers settle before the first autonomous tick.
 	select {
-	case <-ctx.Done():
+	case <-stopCtx.Done():
 		return
 	case <-time.After(30 * time.Second):
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		res, err := orch.RunSupervisorTick(ctx, time.Now().UTC())
+		if stopCtx.Err() != nil {
+			return
+		}
+		res, err := orch.RunSupervisorTick(workCtx, time.Now().UTC())
 		if err != nil {
-			if ctx.Err() != nil {
+			if workCtx.Err() != nil {
 				return
 			}
 			if !errors.Is(err, policy.ErrSystemPaused) {
@@ -465,7 +518,7 @@ func runGoalSupervisor(ctx context.Context, orch *orchestrator.Orchestrator, int
 			)
 		}
 		select {
-		case <-ctx.Done():
+		case <-stopCtx.Done():
 			return
 		case <-ticker.C:
 		}
