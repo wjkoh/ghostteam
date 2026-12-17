@@ -149,22 +149,23 @@ func (s TemplateSynthesizer) SummarizeMeeting(_ context.Context, req MeetingSumm
 }
 
 type Orchestrator struct {
-	wl       *config.Whitelist
-	store    *store.Store
-	policy   *policy.Engine
-	tg       telegram.Sender
-	voice    telegram.FileDownloader
-	mail     email.Sender
-	book     ghostbook.BookClient
-	scout    *scout.Scout
-	builder  builder.StagingWorker
-	recall   recall.MeetingClient
-	mediaDir string
-	gate     DecisionGate
-	synth    Synthesizer
-	compiler KnowledgeCompiler
-	otpGen   func() (string, error)
-	log      *slog.Logger
+	wl            *config.Whitelist
+	store         *store.Store
+	policy        *policy.Engine
+	tg            telegram.Sender
+	voice         telegram.FileDownloader
+	mail          email.Sender
+	book          ghostbook.BookClient
+	scout         *scout.Scout
+	builder       builder.StagingWorker
+	recall        recall.MeetingClient
+	mediaDir      string
+	publicBaseURL string
+	gate          DecisionGate
+	synth         Synthesizer
+	compiler      KnowledgeCompiler
+	otpGen        func() (string, error)
+	log           *slog.Logger
 }
 
 type Dependencies struct {
@@ -179,6 +180,7 @@ type Dependencies struct {
 	Builder         builder.StagingWorker
 	Recall          recall.MeetingClient
 	MediaDir        string
+	PublicBaseURL   string
 	Gate            DecisionGate
 	Synthesizer     Synthesizer
 	Compiler        KnowledgeCompiler
@@ -214,22 +216,23 @@ func New(deps Dependencies) *Orchestrator {
 		otpGen = generateSixDigitOTP
 	}
 	return &Orchestrator{
-		wl:       deps.Whitelist,
-		store:    deps.Store,
-		policy:   deps.Policy,
-		tg:       deps.Telegram,
-		voice:    voice,
-		mail:     deps.Email,
-		book:     deps.Ghostbook,
-		scout:    deps.Scout,
-		builder:  deps.Builder,
-		recall:   deps.Recall,
-		mediaDir: strings.TrimSpace(deps.MediaDir),
-		gate:     gate,
-		synth:    synth,
-		compiler: compiler,
-		otpGen:   otpGen,
-		log:      lg,
+		wl:            deps.Whitelist,
+		store:         deps.Store,
+		policy:        deps.Policy,
+		tg:            deps.Telegram,
+		voice:         voice,
+		mail:          deps.Email,
+		book:          deps.Ghostbook,
+		scout:         deps.Scout,
+		builder:       deps.Builder,
+		recall:        deps.Recall,
+		mediaDir:      strings.TrimSpace(deps.MediaDir),
+		publicBaseURL: strings.TrimRight(strings.TrimSpace(deps.PublicBaseURL), "/"),
+		gate:          gate,
+		synth:         synth,
+		compiler:      compiler,
+		otpGen:        otpGen,
+		log:           lg,
 	}
 }
 
@@ -672,56 +675,11 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 			_ = o.tg.AnswerCallback(ctx, cb.ID, "Admin only.")
 			return nil
 		}
-		status := "rejected"
-		if action == "approve" {
-			status = "approved"
-		}
-		if err := o.store.DecideApproval(ctx, aprID, status, user.TelegramID); err != nil {
+		decided, err := o.ReviewApproval(ctx, aprID, action, "", "", user.TelegramID)
+		if err != nil {
 			return err
 		}
-		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
-			TicketID:  apr.TicketID,
-			ActorID:   user.TelegramID,
-			EventType: "admin_approval",
-			AfterText: apr.Body,
-			Decision:  status,
-		})
-		switch {
-		case status == "approved" && apr.Kind == "proactive_dm":
-			_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
-				ChatID:          apr.TargetUserID,
-				Kind:            policy.KindProactiveQuestion,
-				Text:            apr.Body,
-				AdminPreApprove: true,
-			}, nil)
-			if err != nil {
-				return err
-			}
-			if apr.TicketID != "" {
-				_ = o.store.UpdateTicketStatus(ctx, apr.TicketID, "awaiting_reply", "")
-			}
-		case apr.Kind == "onboarding":
-			if err := o.completeOnboardingApproval(ctx, apr, status, user.TelegramID); err != nil {
-				return err
-			}
-		case status == "approved" && apr.Kind == "staging_promotion":
-			if err := o.executeStagingPromotion(ctx, apr, user.TelegramID); err != nil {
-				return err
-			}
-		case status == "approved" && apr.Kind == "meeting_join":
-			if err := o.executeMeetingJoinApproval(ctx, apr, user.TelegramID); err != nil {
-				return err
-			}
-		case status == "approved" && apr.Kind == "calendar_invite":
-			if err := o.executeCalendarInviteApproval(ctx, apr); err != nil {
-				return err
-			}
-		case status == "approved" && apr.Kind == "book_patch":
-			if err := o.executeBookPatchApproval(ctx, apr, user.TelegramID); err != nil {
-				return err
-			}
-		}
-		_ = o.tg.AnswerCallback(ctx, cb.ID, "Decision saved: "+status)
+		_ = o.tg.AnswerCallback(ctx, cb.ID, "Decision saved: "+decided.Status)
 		return nil
 	}
 
@@ -768,8 +726,96 @@ func (o *Orchestrator) escalateConflict(ctx context.Context, user config.User, t
 	return nil
 }
 
+// ReviewApproval approves or rejects a pending approval with optional edited message body and feedback reason.
+// Shared by both Telegram inline callbacks and the web approval dashboard so every action stays policy-gated.
+func (o *Orchestrator) ReviewApproval(ctx context.Context, aprID, action, editedBody, reason string, actorID int64) (store.Approval, error) {
+	apr, err := o.store.GetApproval(ctx, aprID)
+	if err != nil {
+		return store.Approval{}, err
+	}
+	status := "rejected"
+	if strings.EqualFold(strings.TrimSpace(action), "approve") {
+		status = "approved"
+	}
+	editedBody = strings.TrimSpace(editedBody)
+	reason = strings.TrimSpace(reason)
+	if err := o.store.DecideApprovalWithReason(ctx, aprID, status, actorID, editedBody, reason); err != nil {
+		return store.Approval{}, err
+	}
+	if editedBody != "" {
+		apr.Body = editedBody
+	}
+	apr.Status = status
+	apr.DecisionReason = reason
+	apr.DecidedBy = actorID
+
+	afterLog := apr.Body
+	if reason != "" {
+		afterLog = fmt.Sprintf("reason=%s | body=%s", reason, apr.Body)
+	}
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		TicketID:   apr.TicketID,
+		ActorID:    actorID,
+		EventType:  "admin_approval",
+		BeforeText: apr.Kind,
+		AfterText:  afterLog,
+		Decision:   status,
+	})
+
+	if status == "rejected" && reason != "" {
+		_, _ = o.store.CreatePrivateNote(ctx, store.PrivateNote{
+			OwnerUserID: actorID,
+			SourceKind:  "approval_rejection",
+			SourceRef:   apr.ID,
+			Sensitivity: "working_draft",
+			ChapterHint: apr.TicketID,
+			Content:     fmt.Sprintf("Rejected %s (%s) feedback: %s | Draft was: %s", apr.Kind, apr.TicketID, reason, truncateRunes(apr.Body, 240)),
+		})
+	}
+
+	switch {
+	case status == "approved" && apr.Kind == "proactive_dm":
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID:          apr.TargetUserID,
+			Kind:            policy.KindProactiveQuestion,
+			Text:            apr.Body,
+			AdminPreApprove: true,
+		}, nil)
+		if err != nil {
+			return apr, err
+		}
+		if apr.TicketID != "" {
+			_ = o.store.UpdateTicketStatus(ctx, apr.TicketID, "awaiting_reply", "")
+		}
+	case apr.Kind == "onboarding":
+		if err := o.completeOnboardingApproval(ctx, apr, status, actorID); err != nil {
+			return apr, err
+		}
+	case status == "approved" && apr.Kind == "staging_promotion":
+		if err := o.executeStagingPromotion(ctx, apr, actorID); err != nil {
+			return apr, err
+		}
+	case status == "approved" && apr.Kind == "meeting_join":
+		if err := o.executeMeetingJoinApproval(ctx, apr, actorID); err != nil {
+			return apr, err
+		}
+	case status == "approved" && apr.Kind == "calendar_invite":
+		if err := o.executeCalendarInviteApproval(ctx, apr); err != nil {
+			return apr, err
+		}
+	case status == "approved" && apr.Kind == "book_patch":
+		if err := o.executeBookPatchApproval(ctx, apr, actorID); err != nil {
+			return apr, err
+		}
+	}
+	return apr, nil
+}
+
 func (o *Orchestrator) notifyAdminsApproval(ctx context.Context, aprID, subject, preview string) {
 	text := fmt.Sprintf("[Approval %s] %s\n%s", aprID, subject, preview)
+	if o.publicBaseURL != "" {
+		text += fmt.Sprintf("\nReview & edit: %s/", o.publicBaseURL)
+	}
 	markup := &telegram.InlineKeyboardMarkup{
 		InlineKeyboard: [][]telegram.InlineKeyboardButton{
 			{

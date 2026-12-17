@@ -1,0 +1,178 @@
+package web
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/wjkoh/ghostdesk/internal/config"
+	"github.com/wjkoh/ghostdesk/internal/orchestrator"
+	"github.com/wjkoh/ghostdesk/internal/policy"
+	"github.com/wjkoh/ghostdesk/internal/store"
+	"github.com/wjkoh/ghostdesk/internal/telegram"
+)
+
+type fakeSender struct {
+	pol  *policy.Engine
+	sent []policy.TelegramRequest
+}
+
+func (f *fakeSender) SendMessage(ctx context.Context, req policy.TelegramRequest, _ *telegram.InlineKeyboardMarkup) (policy.Decision, error) {
+	dec, err := f.pol.CheckTelegramSend(ctx, req)
+	if err != nil {
+		return dec, err
+	}
+	if dec.Allow {
+		f.sent = append(f.sent, req)
+	}
+	return dec, nil
+}
+
+func (f *fakeSender) AnswerCallback(_ context.Context, _, _ string) error { return nil }
+
+func TestDashboardAuthRenderApproveEditAndRejectWithReason(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "web.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeSender{pol: pol}
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+	})
+	ctx := context.Background()
+
+	aprApproveID, err := st.CreateApproval(ctx, store.Approval{
+		Kind:         "proactive_dm",
+		TargetUserID: 10002,
+		TicketID:     "T1-001",
+		Body:         "Rough draft <script>alert(1)</script>",
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval 1: %v", err)
+	}
+	aprRejectID, err := st.CreateApproval(ctx, store.Approval{
+		Kind:         "proactive_dm",
+		TargetUserID: 10002,
+		TicketID:     "T1-002",
+		Body:         "Blunt draft message",
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval 2: %v", err)
+	}
+
+	// 1. Disabled dashboard fails closed with 404.
+	disabledMux := http.NewServeMux()
+	NewDashboard("", wl, st, orch).Register(disabledMux)
+	recDisabled := httptest.NewRecorder()
+	disabledMux.ServeHTTP(recDisabled, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recDisabled.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when DASHBOARD_TOKEN unset, got %d", recDisabled.Code)
+	}
+
+	// 2. Enabled dashboard requires token; magic ?token= sets HttpOnly cookie and redirects.
+	dash := NewDashboard("secret-dash-token", wl, st, orch)
+	mux := http.NewServeMux()
+	dash.Register(mux)
+
+	recUnauth := httptest.NewRecorder()
+	mux.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", recUnauth.Code)
+	}
+
+	recLogin := httptest.NewRecorder()
+	mux.ServeHTTP(recLogin, httptest.NewRequest(http.MethodGet, "/?token=secret-dash-token", nil))
+	if recLogin.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 redirect after magic token login, got %d", recLogin.Code)
+	}
+	cookies := recLogin.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].Name != cookieName || !cookies[0].HttpOnly {
+		t.Fatalf("expected HttpOnly %s cookie, got %+v", cookieName, cookies)
+	}
+	authCookie := cookies[0]
+
+	// 3. Authenticated GET / renders escaped HTML with both pending cards.
+	reqIndex := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqIndex.AddCookie(authCookie)
+	recIndex := httptest.NewRecorder()
+	mux.ServeHTTP(recIndex, reqIndex)
+	if recIndex.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /, got %d", recIndex.Code)
+	}
+	htmlBody := recIndex.Body.String()
+	if strings.Contains(htmlBody, "<script>alert(1)</script>") {
+		t.Fatal("raw script tag must be HTML-escaped")
+	}
+	if !strings.Contains(htmlBody, aprApproveID) || !strings.Contains(htmlBody, aprRejectID) {
+		t.Fatalf("expected both pending approvals rendered in HTML")
+	}
+
+	// 4. POST without valid CSRF fails closed with 403.
+	badForm := url.Values{"id": {aprApproveID}, "action": {"approve"}, "csrf": {"bad"}}
+	reqBadCSRF := httptest.NewRequest(http.MethodPost, "/approvals/decide", strings.NewReader(badForm.Encode()))
+	reqBadCSRF.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqBadCSRF.AddCookie(authCookie)
+	recBadCSRF := httptest.NewRecorder()
+	mux.ServeHTTP(recBadCSRF, reqBadCSRF)
+	if recBadCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on bad csrf, got %d", recBadCSRF.Code)
+	}
+
+	// 5. Approve with edited body sends the polished text to recipient 10002.
+	okForm := url.Values{
+		"csrf":   {dash.csrfToken()},
+		"id":     {aprApproveID},
+		"action": {"approve"},
+		"body":   {"Polished polite message for Bob."},
+		"reason": {"Polished tone before sending"},
+	}
+	reqApprove := httptest.NewRequest(http.MethodPost, "/approvals/decide", strings.NewReader(okForm.Encode()))
+	reqApprove.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqApprove.AddCookie(authCookie)
+	recApprove := httptest.NewRecorder()
+	mux.ServeHTTP(recApprove, reqApprove)
+	if recApprove.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 after approve, got %d", recApprove.Code)
+	}
+	if len(tg.sent) != 1 || tg.sent[0].Text != "Polished polite message for Bob." {
+		t.Fatalf("expected edited message sent to Telegram, got %+v", tg.sent)
+	}
+
+	// 6. Reject with reason persists decision_reason and stores a private working-memory feedback note.
+	rejForm := url.Values{
+		"csrf":   {dash.csrfToken()},
+		"id":     {aprRejectID},
+		"action": {"reject"},
+		"reason": {"Too blunt; wait until after tomorrow's call"},
+	}
+	reqReject := httptest.NewRequest(http.MethodPost, "/approvals/decide", strings.NewReader(rejForm.Encode()))
+	reqReject.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqReject.AddCookie(authCookie)
+	recReject := httptest.NewRecorder()
+	mux.ServeHTTP(recReject, reqReject)
+	if recReject.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 after reject, got %d", recReject.Code)
+	}
+	gotRej, err := st.GetApproval(ctx, aprRejectID)
+	if err != nil || gotRej.Status != "rejected" || !strings.Contains(gotRej.DecisionReason, "Too blunt") {
+		t.Fatalf("expected rejected approval with reason, got %+v err=%v", gotRej, err)
+	}
+	notes, err := st.ListPrivateNotesForUser(ctx, 10001, true, 10)
+	if err != nil || len(notes) == 0 || !strings.Contains(notes[0].Content, "Too blunt") {
+		t.Fatalf("expected rejection feedback saved to private_notes, got %+v err=%v", notes, err)
+	}
+}

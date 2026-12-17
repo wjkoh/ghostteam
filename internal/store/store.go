@@ -42,17 +42,18 @@ type Ticket struct {
 }
 
 type Approval struct {
-	ID           string
-	Kind         string
-	TargetUserID int64
-	TargetEmail  string
-	TicketID     string
-	Body         string
-	MetadataJSON string
-	Status       string
-	DecidedBy    int64
-	CreatedAt    time.Time
-	DecidedAt    *time.Time
+	ID             string
+	Kind           string
+	TargetUserID   int64
+	TargetEmail    string
+	TicketID       string
+	Body           string
+	MetadataJSON   string
+	Status         string
+	DecidedBy      int64
+	DecisionReason string
+	CreatedAt      time.Time
+	DecidedAt      *time.Time
 }
 
 type Trajectory struct {
@@ -220,6 +221,7 @@ CREATE TABLE IF NOT EXISTS approvals (
 	metadata_json TEXT NOT NULL DEFAULT '{}',
 	status TEXT NOT NULL,
 	decided_by INTEGER NOT NULL DEFAULT 0,
+	decision_reason TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	decided_at TEXT NOT NULL DEFAULT ''
 );
@@ -379,6 +381,7 @@ func Open(path string) (*Store, error) {
 	_, _ = db.Exec(`ALTER TABLE meetings ADD COLUMN rrule TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE meetings ADD COLUMN bot_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE meeting_artifacts ADD COLUMN compiled_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE approvals ADD COLUMN decision_reason TEXT NOT NULL DEFAULT ''`)
 	return &Store{db: db}, nil
 }
 
@@ -566,9 +569,9 @@ func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
 	var a Approval
 	var createdRaw, decidedRaw string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, kind, target_user_id, target_email, ticket_id, body, metadata_json, status, decided_by, created_at, decided_at
+		SELECT id, kind, target_user_id, target_email, ticket_id, body, metadata_json, status, decided_by, decision_reason, created_at, decided_at
 		FROM approvals WHERE id=?
-	`, id).Scan(&a.ID, &a.Kind, &a.TargetUserID, &a.TargetEmail, &a.TicketID, &a.Body, &a.MetadataJSON, &a.Status, &a.DecidedBy, &createdRaw, &decidedRaw)
+	`, id).Scan(&a.ID, &a.Kind, &a.TargetUserID, &a.TargetEmail, &a.TicketID, &a.Body, &a.MetadataJSON, &a.Status, &a.DecidedBy, &a.DecisionReason, &createdRaw, &decidedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Approval{}, ErrNotFound
 	}
@@ -585,11 +588,62 @@ func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
 	return a, nil
 }
 
+func (s *Store) ListApprovals(ctx context.Context, statusFilter string, limit int) ([]Approval, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var rows *sql.Rows
+	var err error
+	if statusFilter == "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, kind, target_user_id, target_email, ticket_id, body, metadata_json, status, decided_by, decision_reason, created_at, decided_at
+			FROM approvals ORDER BY created_at DESC LIMIT ?
+		`, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, kind, target_user_id, target_email, ticket_id, body, metadata_json, status, decided_by, decision_reason, created_at, decided_at
+			FROM approvals WHERE status=? ORDER BY created_at DESC LIMIT ?
+		`, statusFilter, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Approval
+	for rows.Next() {
+		var a Approval
+		var createdRaw, decidedRaw string
+		if err := rows.Scan(&a.ID, &a.Kind, &a.TargetUserID, &a.TargetEmail, &a.TicketID, &a.Body, &a.MetadataJSON, &a.Status, &a.DecidedBy, &a.DecisionReason, &createdRaw, &decidedRaw); err != nil {
+			return nil, err
+		}
+		a.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+		if decidedRaw != "" {
+			if t, err := time.Parse(time.RFC3339, decidedRaw); err == nil {
+				a.DecidedAt = &t
+			}
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) DecideApproval(ctx context.Context, id, status string, decidedBy int64) error {
+	return s.DecideApprovalWithReason(ctx, id, status, decidedBy, "", "")
+}
+
+func (s *Store) DecideApprovalWithReason(ctx context.Context, id, status string, decidedBy int64, editedBody, reason string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE approvals SET status=?, decided_by=?, decided_at=? WHERE id=? AND status='pending'
-	`, status, decidedBy, now, id)
+	var res sql.Result
+	var err error
+	if editedBody != "" {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE approvals SET status=?, decided_by=?, decision_reason=?, body=?, decided_at=? WHERE id=? AND status='pending'
+		`, status, decidedBy, reason, editedBody, now, id)
+	} else {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE approvals SET status=?, decided_by=?, decision_reason=?, decided_at=? WHERE id=? AND status='pending'
+		`, status, decidedBy, reason, now, id)
+	}
 	if err != nil {
 		return err
 	}

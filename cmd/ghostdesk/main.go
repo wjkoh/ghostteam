@@ -29,6 +29,7 @@ import (
 	"github.com/wjkoh/ghostdesk/internal/store"
 	"github.com/wjkoh/ghostdesk/internal/telegram"
 	"github.com/wjkoh/ghostdesk/internal/vertex"
+	"github.com/wjkoh/ghostdesk/internal/web"
 )
 
 var (
@@ -247,6 +248,7 @@ func runServe(args []string) error {
 		Builder:         builderWorker,
 		Recall:          recallPort,
 		MediaDir:        mediaDir,
+		PublicBaseURL:   strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")),
 		Gate:            gate,
 		Synthesizer:     synth,
 		Compiler:        compiler,
@@ -307,6 +309,12 @@ func runServe(args []string) error {
 		w.Header().Set("Content-Type", "text/calendar; charset=utf-8")
 		_, _ = w.Write([]byte(feed))
 	})
+
+	dashToken := strings.TrimSpace(os.Getenv("DASHBOARD_TOKEN"))
+	web.NewDashboard(dashToken, wl, st, orch).Register(mux)
+	if dashToken != "" {
+		logger.Info("web approval dashboard enabled at /")
+	}
 
 	srv := &http.Server{
 		Addr:              *listen,
