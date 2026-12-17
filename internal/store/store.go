@@ -107,22 +107,23 @@ type MeetingChatMessage struct {
 }
 
 type MeetingArtifact struct {
-	BotID           string
-	MeetingUID      string
-	Title           string
-	Transcript      string
-	ChatMessages    []MeetingChatMessage
-	Participants    []string
-	AudioURL        string
-	AudioPath       string
-	AudioBytes      int64
-	Summary         string
-	LastEvent       string
-	ConflictChecked bool
-	NotifiedAt      string
-	CompiledAt      string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	BotID              string
+	MeetingUID         string
+	Title              string
+	Transcript         string
+	ChatMessages       []MeetingChatMessage
+	Participants       []string
+	AudioURL           string
+	AudioPath          string
+	AudioBytes         int64
+	Summary            string
+	LastEvent          string
+	ConflictChecked    bool
+	NotifiedAt         string
+	CompiledAt         string
+	AudioTranscribedAt string
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 type PrivateNote struct {
@@ -328,6 +329,7 @@ CREATE TABLE IF NOT EXISTS meeting_artifacts (
 	conflict_checked INTEGER NOT NULL DEFAULT 0,
 	notified_at TEXT NOT NULL DEFAULT '',
 	compiled_at TEXT NOT NULL DEFAULT '',
+	audio_transcribed_at TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -381,6 +383,7 @@ func Open(path string) (*Store, error) {
 	_, _ = db.Exec(`ALTER TABLE meetings ADD COLUMN rrule TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE meetings ADD COLUMN bot_id TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE meeting_artifacts ADD COLUMN compiled_at TEXT NOT NULL DEFAULT ''`)
+	_, _ = db.Exec(`ALTER TABLE meeting_artifacts ADD COLUMN audio_transcribed_at TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE approvals ADD COLUMN decision_reason TEXT NOT NULL DEFAULT ''`)
 	return &Store{db: db}, nil
 }
@@ -1129,6 +1132,9 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 	if in.CompiledAt != "" {
 		merged.CompiledAt = in.CompiledAt
 	}
+	if in.AudioTranscribedAt != "" {
+		merged.AudioTranscribedAt = in.AudioTranscribedAt
+	}
 
 	chatJSON, err := json.Marshal(merged.ChatMessages)
 	if err != nil {
@@ -1145,8 +1151,8 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 		ccInt = 1
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO meeting_artifacts(bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO meeting_artifacts(bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(bot_id) DO UPDATE SET
 			meeting_uid=excluded.meeting_uid,
 			title=excluded.title,
@@ -1161,8 +1167,9 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 			conflict_checked=excluded.conflict_checked,
 			notified_at=excluded.notified_at,
 			compiled_at=excluded.compiled_at,
+			audio_transcribed_at=excluded.audio_transcribed_at,
 			updated_at=excluded.updated_at
-	`, merged.BotID, merged.MeetingUID, merged.Title, merged.Transcript, string(chatJSON), string(partJSON), merged.AudioURL, merged.AudioPath, merged.AudioBytes, merged.Summary, merged.LastEvent, ccInt, merged.NotifiedAt, merged.CompiledAt, nowStr, nowStr)
+	`, merged.BotID, merged.MeetingUID, merged.Title, merged.Transcript, string(chatJSON), string(partJSON), merged.AudioURL, merged.AudioPath, merged.AudioBytes, merged.Summary, merged.LastEvent, ccInt, merged.NotifiedAt, merged.CompiledAt, merged.AudioTranscribedAt, nowStr, nowStr)
 	if err != nil {
 		return MeetingArtifact{}, err
 	}
@@ -1178,9 +1185,9 @@ func (s *Store) GetMeetingArtifact(ctx context.Context, botID string) (MeetingAr
 	var chatRaw, partRaw, createdRaw, updatedRaw string
 	var ccInt int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, created_at, updated_at
+		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, created_at, updated_at
 		FROM meeting_artifacts WHERE bot_id=?
-	`, botID).Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &createdRaw, &updatedRaw)
+	`, botID).Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &createdRaw, &updatedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MeetingArtifact{}, ErrNotFound
 	}
@@ -1200,7 +1207,7 @@ func (s *Store) ListRecentMeetingArtifacts(ctx context.Context, limit int) ([]Me
 		limit = 5
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, created_at, updated_at
+		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, created_at, updated_at
 		FROM meeting_artifacts ORDER BY updated_at DESC LIMIT ?
 	`, limit)
 	if err != nil {
@@ -1212,7 +1219,7 @@ func (s *Store) ListRecentMeetingArtifacts(ctx context.Context, limit int) ([]Me
 		var a MeetingArtifact
 		var chatRaw, partRaw, createdRaw, updatedRaw string
 		var ccInt int
-		if err := rows.Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &createdRaw, &updatedRaw); err != nil {
+		if err := rows.Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &createdRaw, &updatedRaw); err != nil {
 			return nil, err
 		}
 		a.ConflictChecked = ccInt == 1

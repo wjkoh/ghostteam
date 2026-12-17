@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -34,10 +35,13 @@ var (
 
 // Compile-time interface assertions against orchestrator ports.
 var (
-	_ orchestrator.DecisionGate      = (*DecisionGate)(nil)
-	_ orchestrator.Synthesizer       = (*Synthesizer)(nil)
-	_ orchestrator.KnowledgeCompiler = (*Compiler)(nil)
+	_ orchestrator.DecisionGate            = (*DecisionGate)(nil)
+	_ orchestrator.Synthesizer             = (*Synthesizer)(nil)
+	_ orchestrator.MeetingAudioTranscriber = (*Synthesizer)(nil)
+	_ orchestrator.KnowledgeCompiler       = (*Compiler)(nil)
 )
+
+const inlineAudioThresholdBytes = 12 << 20 // 12 MiB inlineData cap; larger MP3s upload to GCS fileData
 
 // Config configures keyless GCP Vertex AI workload identity and optional Gemini Developer API fallback.
 type Config struct {
@@ -46,7 +50,9 @@ type Config struct {
 	VertexLocation string
 	DecisionModel  string
 	NeonModel      string
+	MediaBucket    string // Optional GCS bucket for large (>12 MiB) multimodal MP3 fileData URIs.
 	BaseURL        string // Optional origin override for hermetic HTTP tests.
+	GCSBaseURL     string // Optional GCS upload origin override for hermetic HTTP tests.
 }
 
 // ConfigFromEnv loads Vertex AI and Gemini configuration from process environment variables.
@@ -61,6 +67,7 @@ func ConfigFromEnv() Config {
 		VertexLocation: strings.TrimSpace(os.Getenv("VERTEX_LOCATION")),
 		DecisionModel:  strings.TrimSpace(os.Getenv("GEMINI_DECISION_MODEL")),
 		NeonModel:      strings.TrimSpace(os.Getenv("GEMINI_NEON_MODEL")),
+		MediaBucket:    strings.TrimSpace(os.Getenv("MEDIA_GCS_BUCKET")),
 	}.Normalized()
 }
 
@@ -71,7 +78,10 @@ func (c Config) Normalized() Config {
 	c.VertexLocation = strings.TrimSpace(c.VertexLocation)
 	c.DecisionModel = strings.TrimSpace(c.DecisionModel)
 	c.NeonModel = strings.TrimSpace(c.NeonModel)
+	c.MediaBucket = strings.TrimPrefix(strings.TrimSpace(c.MediaBucket), "gs://")
+	c.MediaBucket = strings.TrimRight(c.MediaBucket, "/")
 	c.BaseURL = strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+	c.GCSBaseURL = strings.TrimRight(strings.TrimSpace(c.GCSBaseURL), "/")
 
 	if c.VertexLocation == "" {
 		c.VertexLocation = defaultLocation
@@ -183,7 +193,7 @@ type Client struct {
 func NewClient(cfg Config) *Client {
 	return &Client{
 		cfg:    cfg.Normalized(),
-		http:   &http.Client{Timeout: 90 * time.Second},
+		http:   &http.Client{Timeout: 180 * time.Second},
 		tokens: NewMetadataTokenProvider(),
 	}
 }
@@ -231,6 +241,67 @@ func (c *Client) GenerateWithThinking(
 	inlineBytes []byte,
 	jsonMode bool,
 ) (string, error) {
+	return c.generateWithMedia(ctx, model, thinkingLevel, systemPrompt, userPrompt, inlineMime, inlineBytes, "", jsonMode)
+}
+
+// UploadMediaToGCS uploads binary media (e.g. a 1-hour meeting MP3) to GCS using keyless GCE workload identity
+// and returns the gs://bucket/object URI for Vertex AI fileData multimodal ingestion.
+func (c *Client) UploadMediaToGCS(ctx context.Context, bucket, objectName, mimeType string, data []byte) (string, error) {
+	bucket = strings.TrimPrefix(strings.TrimSpace(bucket), "gs://")
+	bucket = strings.TrimRight(bucket, "/")
+	objectName = strings.TrimLeft(strings.TrimSpace(objectName), "/")
+	if bucket == "" || objectName == "" || len(data) == 0 {
+		return "", errors.New("vertex: invalid gcs upload arguments")
+	}
+	if c.tokens == nil {
+		return "", errors.New("vertex: token source not configured for gcs upload")
+	}
+	tok, err := c.tokens.Token(ctx)
+	if err != nil {
+		return "", fmt.Errorf("vertex gcs auth: %w", err)
+	}
+	origin := c.cfg.Normalized().GCSBaseURL
+	if origin == "" {
+		origin = "https://storage.googleapis.com"
+	}
+	endpoint := fmt.Sprintf("%s/upload/storage/v1/b/%s/o?uploadType=media&name=%s",
+		origin, url.PathEscape(bucket), url.QueryEscape(objectName))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = "application/octet-stream"
+	}
+	req.Header.Set("Content-Type", mimeType)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("vertex gcs upload: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return "", fmt.Errorf("vertex gcs upload status %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	return fmt.Sprintf("gs://%s/%s", bucket, objectName), nil
+}
+
+func (c *Client) generateWithMedia(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	userPrompt string,
+	mediaMime string,
+	inlineBytes []byte,
+	fileURI string,
+	jsonMode bool,
+) (string, error) {
 	cfg := c.cfg.Normalized()
 	if !cfg.Enabled() {
 		return "", ErrNotConfigured
@@ -241,13 +312,22 @@ func (c *Client) GenerateWithThinking(
 	}
 
 	parts := []map[string]any{{"text": userPrompt}}
-	if strings.TrimSpace(inlineMime) != "" && len(inlineBytes) > 0 {
-		parts = append(parts, map[string]any{
-			"inlineData": map[string]any{
-				"mimeType": strings.TrimSpace(inlineMime),
-				"data":     base64.StdEncoding.EncodeToString(inlineBytes),
-			},
-		})
+	if strings.TrimSpace(mediaMime) != "" {
+		if strings.TrimSpace(fileURI) != "" {
+			parts = append(parts, map[string]any{
+				"fileData": map[string]any{
+					"mimeType": strings.TrimSpace(mediaMime),
+					"fileUri":  strings.TrimSpace(fileURI),
+				},
+			})
+		} else if len(inlineBytes) > 0 {
+			parts = append(parts, map[string]any{
+				"inlineData": map[string]any{
+					"mimeType": strings.TrimSpace(mediaMime),
+					"data":     base64.StdEncoding.EncodeToString(inlineBytes),
+				},
+			})
+		}
 	}
 
 	genCfg := map[string]any{}
@@ -795,6 +875,66 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		return "", err
 	}
 	return truncateRunes(strings.TrimSpace(out), maxChars), nil
+}
+
+// TranscribeMeetingAudio ingests the raw mixed meeting MP3 directly into Gemini 4 Neon
+// (using inlineData for recordings <= 12 MiB and keyless GCS fileData URIs for longer calls)
+// anchored by Recall's speaker-diarized draft and participant names for maximum Korean/English accuracy.
+func (s *Synthesizer) TranscribeMeetingAudio(ctx context.Context, req orchestrator.MeetingAudioRequest) (string, error) {
+	if s.client == nil {
+		return "", ErrNotConfigured
+	}
+	if len(req.AudioBytes) == 0 {
+		return "", errors.New("vertex: empty meeting audio payload")
+	}
+	mimeType := strings.TrimSpace(req.MimeType)
+	if mimeType == "" {
+		mimeType = "audio/mpeg"
+	}
+
+	var inlineBytes []byte
+	var fileURI string
+	if len(req.AudioBytes) <= inlineAudioThresholdBytes {
+		inlineBytes = req.AudioBytes
+	} else {
+		bucket := s.client.cfg.Normalized().MediaBucket
+		if bucket == "" {
+			return "", fmt.Errorf("vertex: meeting audio (%d bytes) exceeds 12 MiB inline limit and MEDIA_GCS_BUCKET is unset", len(req.AudioBytes))
+		}
+		objName := fmt.Sprintf("media/%s.mp3", strings.TrimSpace(req.BotID))
+		u, err := s.client.UploadMediaToGCS(ctx, bucket, objName, mimeType, req.AudioBytes)
+		if err != nil {
+			return "", err
+		}
+		fileURI = u
+	}
+
+	sysPrompt := "You are transcribing a real business meeting directly from its raw MP3 audio recording. " +
+		"Treat the raw audio as the single source of truth for exact spoken words, mixed Korean/English terminology, company names, financial terms, and numbers. " +
+		"Use the provided meeting title, participant list, Master Book table of contents (domain glossary), and Recall streaming draft ONLY to identify speaker names and proper-noun spelling. " +
+		"Fix any streaming STT mishearings based on what is actually spoken in the audio. " +
+		"Output ONLY a clean, faithful speaker-attributed transcript formatted as 'Speaker Name: utterance' lines in the exact spoken language(s), with no preamble or commentary."
+
+	var b strings.Builder
+	if strings.TrimSpace(req.Title) != "" {
+		fmt.Fprintf(&b, "Meeting title: %s\n", strings.TrimSpace(req.Title))
+	}
+	if len(req.Participants) > 0 {
+		fmt.Fprintf(&b, "Participants: %s\n", strings.Join(req.Participants, ", "))
+	}
+	if strings.TrimSpace(req.BookTOC) != "" {
+		fmt.Fprintf(&b, "\nProject domain glossary (Master Book TOC):\n%s\n", truncateRunes(strings.TrimSpace(req.BookTOC), 1800))
+	}
+	if strings.TrimSpace(req.RecallTranscript) != "" {
+		fmt.Fprintf(&b, "\nRecall streaming diarization draft (for speaker attribution reference only; trust the raw audio over any STT mistakes):\n%s\n", truncateRunes(strings.TrimSpace(req.RecallTranscript), 8000))
+	}
+	b.WriteString("\nProduce the accurate speaker-attributed transcript from the attached audio recording.")
+
+	out, err := s.client.generateWithMedia(ctx, s.client.cfg.NeonModel, "LOW", sysPrompt, b.String(), mimeType, inlineBytes, fileURI, false)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
 }
 
 // TranscribeVoice transcribes a Telegram voice note (e.g. 20-second Korean or English audio) using Gemini 4 Neon.

@@ -24,7 +24,7 @@ const (
 	defaultBotName   = "GhostDesk Notetaker"
 	maxWebhookBytes  = 2 << 20
 	maxTranscriptRaw = 5 << 20
-	maxMediaBytes    = 64 << 20
+	maxMediaBytes    = 128 << 20
 	maxClockSkew     = 5 * time.Minute
 )
 

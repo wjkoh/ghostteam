@@ -335,7 +335,7 @@ func runServe(args []string) error {
 	// Graceful drain context: stops new polls immediately on SIGTERM/SIGINT while giving
 	// in-flight HTTP webhooks, Telegram replies, MP3 downloads, and HIGH-thinking compilations
 	// up to 45s to finish cleanly before SQLite closes.
-	const drainTimeout = 45 * time.Second
+	const drainTimeout = 75 * time.Second
 	workCtx, cancelWork := context.WithCancel(context.Background())
 	defer cancelWork()
 

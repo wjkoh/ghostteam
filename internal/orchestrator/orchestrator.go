@@ -63,6 +63,23 @@ type MeetingSummaryRequest struct {
 	GhostbookURL string
 }
 
+type MeetingAudioRequest struct {
+	BotID            string
+	Title            string
+	Participants     []string
+	RecallTranscript string
+	BookTOC          string
+	AudioPath        string
+	AudioBytes       []byte
+	MimeType         string
+}
+
+// MeetingAudioTranscriber is an optional extension of Synthesizer that ingests raw meeting MP3 audio
+// directly into Gemini (inlineData for short calls, GCS fileData for long calls) for maximum accuracy.
+type MeetingAudioTranscriber interface {
+	TranscribeMeetingAudio(ctx context.Context, req MeetingAudioRequest) (string, error)
+}
+
 type OutreachDraftRequest struct {
 	RecipientName    string
 	Honorific        string
@@ -2127,7 +2144,7 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 	audioBytes := existingArt.AudioBytes
 
 	if ev.AudioURL != "" && audioPath == "" && o.mediaDir != "" && o.recall != nil && isSafeMediaToken(ev.BotID) {
-		if mp3, err := o.recall.DownloadMedia(ctx, ev.AudioURL, 64<<20); err == nil && len(mp3) > 0 {
+		if mp3, err := o.recall.DownloadMedia(ctx, ev.AudioURL, 128<<20); err == nil && len(mp3) > 0 {
 			if savedPath, wErr := saveMediaAtomic(o.mediaDir, ev.BotID+".mp3", mp3); wErr == nil {
 				audioPath = savedPath
 				audioBytes = int64(len(mp3))
@@ -2173,6 +2190,47 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 			AfterText:  fmt.Sprintf("audio_url=%v audio_saved=%v audio_bytes=%d transcript_chars=%d chat_msgs=%d participants=%d", art.AudioURL != "", art.AudioPath != "", art.AudioBytes, len(art.Transcript), len(art.ChatMessages), len(art.Participants)),
 			Decision:   "captured",
 		})
+	}
+
+	// Direct multimodal MP3 audio ingestion via Gemini 4 Neon (highest accuracy for Korean/English jargon).
+	// Wait until Recall's speaker draft is present OR recording.done/bot.done arrives so speaker names anchor cleanly.
+	if art.AudioPath != "" && art.AudioTranscribedAt == "" &&
+		(strings.TrimSpace(art.Transcript) != "" || ev.Event == "recording.done" || ev.Event == "bot.done") {
+		if audioLLM, ok := o.synth.(MeetingAudioTranscriber); ok {
+			if mp3Bytes, rErr := os.ReadFile(art.AudioPath); rErr == nil && len(mp3Bytes) > 0 {
+				var toc string
+				if o.book != nil {
+					if t, tErr := o.book.TableOfContents(ctx); tErr == nil {
+						toc = truncateRunes(strings.TrimSpace(t), 2000)
+					}
+				}
+				if refined, aErr := audioLLM.TranscribeMeetingAudio(ctx, MeetingAudioRequest{
+					BotID:            art.BotID,
+					Title:            art.Title,
+					Participants:     art.Participants,
+					RecallTranscript: art.Transcript,
+					BookTOC:          toc,
+					AudioPath:        art.AudioPath,
+					AudioBytes:       mp3Bytes,
+					MimeType:         "audio/mpeg",
+				}); aErr == nil && strings.TrimSpace(refined) != "" {
+					art, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+						BotID:              ev.BotID,
+						Transcript:         strings.TrimSpace(refined),
+						AudioTranscribedAt: time.Now().UTC().Format(time.RFC3339),
+					})
+					_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+						EventType:  "meeting_audio_llm_transcribed",
+						BeforeText: fmt.Sprintf("bot_id=%s audio_bytes=%d", ev.BotID, len(mp3Bytes)),
+						AfterText:  fmt.Sprintf("transcript_chars=%d", len(art.Transcript)),
+						Decision:   "transcribed_from_audio",
+					})
+					o.log.Info("transcribed meeting mp3 directly with multimodal llm", "bot_id", ev.BotID, "audio_bytes", len(mp3Bytes), "transcript_chars", len(art.Transcript))
+				} else if aErr != nil {
+					o.log.Warn("multimodal meeting audio transcription fallback to recall transcript", "bot_id", ev.BotID, "err", aErr)
+				}
+			}
+		}
 	}
 
 	// Run invariant contradiction gate once we have transcript or chat text.

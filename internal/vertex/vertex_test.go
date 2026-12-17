@@ -95,6 +95,10 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 					return
 				}
 			}
+			if strings.Contains(string(rawBytes), `"fileData"`) {
+				_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"Alice Smith: Confirmed direct wire from GCS audio."}]}}]}`))
+				return
+			}
 			if strings.Contains(string(rawBytes), `"inlineData"`) {
 				_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"internal thought","thought":true},{"text":"다음 주 화요일에 송금 절차 확정됩니다."}]}}]}`))
 				return
@@ -237,6 +241,58 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 	}, 200)
 	if err != nil || draft.Message == "" || utf8.RuneCountInString(draft.Message) > 200 || len(draft.Options) != 3 {
 		t.Fatalf("DraftOutreach failed: %+v err=%v", draft, err)
+	}
+
+	// 11. TranscribeMeetingAudio uses inlineData for <= 12 MiB MP3s and GCS fileData for > 12 MiB MP3s.
+	shortAudioTr, err := synth.TranscribeMeetingAudio(ctx, orchestrator.MeetingAudioRequest{
+		BotID:            "bot_short",
+		Title:            "Weekly Sync",
+		Participants:     []string{"Alice Smith"},
+		RecallTranscript: "Alice Smith: rough stt",
+		AudioBytes:       []byte("ID3-short-mp3"),
+		MimeType:         "audio/mpeg",
+	})
+	if err != nil || shortAudioTr == "" {
+		t.Fatalf("TranscribeMeetingAudio short failed: %q err=%v", shortAudioTr, err)
+	}
+
+	var gcsUploaded string
+	gcsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok_adc" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		gcsUploaded = r.URL.Path + "?" + r.URL.RawQuery
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"media/bot_long.mp3"}`))
+	}))
+	defer gcsSrv.Close()
+
+	cliLong := NewClient(Config{
+		VertexProject:  "acme-ai-project",
+		VertexLocation: "global",
+		MediaBucket:    "acme-backups",
+		BaseURL:        apiSrv.URL,
+		GCSBaseURL:     gcsSrv.URL,
+	})
+	cliLong.SetHTTPClient(apiSrv.Client())
+	cliLong.SetTokenSource(&MetadataTokenProvider{client: metaSrv.Client(), metaURL: metaSrv.URL})
+	synthLong := NewSynthesizer(cliLong, "https://book.example.com")
+
+	largeMP3 := make([]byte, inlineAudioThresholdBytes+64)
+	copy(largeMP3, "ID3-long-mp3")
+	longAudioTr, err := synthLong.TranscribeMeetingAudio(ctx, orchestrator.MeetingAudioRequest{
+		BotID:        "bot_long",
+		Title:        "Long Call",
+		Participants: []string{"Alice Smith"},
+		AudioBytes:   largeMP3,
+		MimeType:     "audio/mpeg",
+	})
+	if err != nil || !strings.Contains(longAudioTr, "GCS audio") {
+		t.Fatalf("TranscribeMeetingAudio GCS fileData failed: %q err=%v", longAudioTr, err)
+	}
+	if !strings.Contains(gcsUploaded, "/upload/storage/v1/b/acme-backups/o") || !strings.Contains(gcsUploaded, "media%2Fbot_long.mp3") {
+		t.Fatalf("unexpected GCS upload path: %q", gcsUploaded)
 	}
 }
 
