@@ -316,7 +316,7 @@ func FuzzRenderTelegramPreviewHTML(f *testing.F) {
 			}
 			tag := strings.ToLower(got[i : i+end+1])
 			switch tag {
-			case "<b>", "</b>", "<i>", "</i>", "<code>", "</code>", "<blockquote>", "</blockquote>", "</a>", "<br>":
+			case "<b>", "</b>", "<i>", "</i>", "<u>", "</u>", "<s>", "</s>", "<code>", "</code>", "<pre>", "</pre>", "<blockquote>", "</blockquote>", "</a>", "<br>", `<span class="tg-mention">`, "</span>":
 			default:
 				if !(strings.HasPrefix(tag, `<a href="https://`) || strings.HasPrefix(tag, `<a href="http://`)) || !strings.HasSuffix(tag, `" target="_blank" rel="noopener">`) {
 					t.Fatalf("disallowed HTML tag %q leaked from input %q", tag, input)

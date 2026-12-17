@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
@@ -52,12 +53,113 @@ func NewDashboard(token string, wl *config.Whitelist, st *store.Store, orch *orc
 	}
 }
 
-// Register attaches the dashboard handlers to mux on "/", "/approvals/decide", "/runtime/pause", and "/api/telemetry".
+// Register attaches the dashboard handlers to mux on "/", "/approvals/decide", "/runtime/pause",
+// "/api/telemetry", "/preview/telegram", "/partials/activity", and vendored "/static/*".
 func (d *Dashboard) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/", d.handleIndex)
 	mux.HandleFunc("/approvals/decide", d.handleDecide)
 	mux.HandleFunc("/runtime/pause", d.handlePause)
 	mux.HandleFunc("/api/telemetry", d.handleTelemetry)
+	mux.HandleFunc("/preview/telegram", d.handlePreviewTelegram)
+	mux.HandleFunc("/partials/activity", d.handleActivityPartial)
+	mux.HandleFunc("/static/dashboard.css", d.handleStaticCSS)
+	mux.HandleFunc("/static/htmx.min.js", d.handleStaticHTMX)
+}
+
+func (d *Dashboard) handleStaticCSS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write(dashboardCSS)
+}
+
+func (d *Dashboard) handleStaticHTMX(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(htmxMinJS)
+}
+
+// handlePreviewTelegram serves an HTMX 4 partial rendering live Telegram HTML and inline keyboard buttons as the admin edits.
+func (d *Dashboard) handlePreviewTelegram(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ok, redirected := d.authenticate(w, r)
+	if !ok || redirected {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(d.csrfToken())) != 1 {
+		http.Error(w, "invalid csrf token", http.StatusForbidden)
+		return
+	}
+	body := r.FormValue("body")
+	rendered := renderTelegramPreviewHTML(body)
+	var opts []string
+	for _, line := range strings.Split(r.FormValue("options"), "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			opts = append(opts, t)
+		}
+	}
+	charCount := utf8.RuneCountInString(strings.TrimSpace(body))
+
+	var out strings.Builder
+	out.WriteString(`<div class="tg-stage-head"><span>Live Telegram Preview</span><span>`)
+	fmt.Fprintf(&out, `%d chars</span></div>`, charCount)
+	out.WriteString(`<div class="tg-msg-row"><div class="tg-avatar">GT</div><div class="tg-bubble-col"><div class="tg-bubble tg-preview"><div class="tg-sender">GhostTeam</div>`)
+	if rendered != "" {
+		out.WriteString(string(rendered))
+	} else {
+		out.WriteString(`<i style="color:#94a3b8">Empty message draft</i>`)
+	}
+	out.WriteString(`</div>`)
+	if len(opts) > 0 {
+		out.WriteString(`<div class="tg-kb">`)
+		for _, opt := range opts {
+			fmt.Fprintf(&out, `<div class="tg-kb-btn">%s</div>`, html.EscapeString(opt))
+		}
+		if !d.wl.GroupOnlyOutreach {
+			out.WriteString(`<div class="tg-kb-btn muted">7일 알림 끄기</div>`)
+		}
+		out.WriteString(`</div>`)
+	}
+	out.WriteString(`</div></div>`)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(out.String()))
+}
+
+// handleActivityPartial serves an HTMX 4 fragment of the live Agent Team Activity & Persona Handoffs feed.
+func (d *Dashboard) handleActivityPartial(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ok, redirected := d.authenticate(w, r)
+	if !ok || redirected {
+		return
+	}
+	ctx := r.Context()
+	_, loc := d.primaryAdmin(ctx)
+	trajRaw, _ := d.store.ListRecentTrajectories(ctx, 18)
+	activity := make([]activityView, 0, len(trajRaw))
+	for _, tr := range trajRaw {
+		activity = append(activity, toActivityView(tr, loc, d.wl.GhostbookURL))
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = d.tmpl.ExecuteTemplate(w, "activity_list", activity)
 }
 
 func (d *Dashboard) handleTelemetry(w http.ResponseWriter, r *http.Request) {
@@ -116,39 +218,44 @@ func (d *Dashboard) authenticate(w http.ResponseWriter, r *http.Request) (ok boo
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusUnauthorized)
-	_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GhostTeam Login</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:420px;margin:80px auto;padding:0 20px;color:#111;background:#fafafa}form{background:#fff;padding:24px;border-radius:12px;border:1px solid #e5e7eb}input{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #d1d5db;border-radius:8px;margin:12px 0;font-size:15px}button{width:100%;padding:10px;border:0;border-radius:8px;background:#111827;color:#fff;font-weight:600;cursor:pointer}</style></head><body><form method="GET" action="/"><h2 style="margin:0 0 8px">GhostTeam Admin</h2><p style="margin:0 0 12px;color:#6b7280;font-size:14px">Enter your dashboard token to review pending agent messages.</p><input type="password" name="token" placeholder="Dashboard token" required autofocus><button type="submit">Unlock Inbox</button></form></body></html>`))
+	_, _ = w.Write([]byte(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GhostTeam Login</title><link rel="stylesheet" href="/static/dashboard.css"></head><body style="display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px"><form method="GET" action="/" class="card" style="width:100%;max-width:400px;margin:0;padding:28px"><div style="display:flex;align-items:center;gap:10px;margin-bottom:14px"><span class="brand-mark">GT</span><div><h2 style="margin:0;font-size:18px">GhostTeam</h2><div style="font-size:12px;color:var(--muted)">Admin Control Plane</div></div></div><p style="margin:0 0 14px;color:var(--muted);font-size:13.5px">Enter your admin dashboard token to review agent drafts, PR scorecards, and live activity.</p><input type="password" name="token" placeholder="Dashboard token" required autofocus style="margin-bottom:14px"><button type="submit" class="btn-approve" style="width:100%;background:#0f172a">Unlock Control Plane</button></form></body></html>`))
 	return false, false
 }
 
 type approvalView struct {
-	ID             string
-	KindLabel      string
-	Kind           string
-	Recipient      string
-	TicketID       string
-	Body           string
-	PreviewHTML    template.HTML
-	Rationale      string
-	RelevanceLabel string
-	Options        []string
-	OptionsText    string
-	Status         string
-	DecisionReason string
-	CreatedLabel   string
-	DecidedLabel   string
-	Editable       bool
-	ShowOptions    bool
-	IsGroupPost    bool
-	IsReconcile    bool
-	IsDraftPR      bool
-	PRURL          string
-	TargetChatID   int64
-	ReconcileTopic string
-	ReconcileChap  string
-	PositionA      string
-	SourceA        string
-	PositionB      string
-	SourceB        string
+	ID               string
+	KindLabel        string
+	Kind             string
+	Recipient        string
+	TicketID         string
+	Body             string
+	PreviewHTML      template.HTML
+	BodyMarkdownHTML template.HTML
+	CharCount        int
+	Rationale        string
+	RelevanceLabel   string
+	Options          []string
+	OptionsText      string
+	Status           string
+	DecisionReason   string
+	CreatedLabel     string
+	DecidedLabel     string
+	Editable         bool
+	ShowOptions      bool
+	IsTelegramKind   bool
+	IsGroupPost      bool
+	IsReconcile      bool
+	IsDraftPR        bool
+	PRURL            string
+	TargetChatID     int64
+	ReconcileTopic   string
+	ReconcileChap    string
+	PositionA        string
+	PositionAHTML    template.HTML
+	SourceA          string
+	PositionB        string
+	PositionBHTML    template.HTML
+	SourceB          string
 }
 
 type meetingView struct {
@@ -158,6 +265,7 @@ type meetingView struct {
 	AudioKB      int64
 	ChatCount    int
 	Excerpt      string
+	ExcerptHTML  template.HTML
 	CapturedAt   string
 }
 
@@ -166,15 +274,18 @@ type noteView struct {
 	Sensitivity string
 	ChapterHint string
 	Content     string
+	ContentHTML template.HTML
 	UpdatedAt   string
 }
 
 type goalView struct {
-	ID          string
-	Status      string
-	Title       string
-	Description string
-	Notes       string
+	ID              string
+	Status          string
+	Title           string
+	Description     string
+	DescriptionHTML template.HTML
+	Notes           string
+	NotesHTML       template.HTML
 }
 
 type activityView struct {
@@ -182,7 +293,9 @@ type activityView struct {
 	ToRole     string
 	BadgeClass string
 	Title      string
+	TitleHTML  template.HTML
 	Detail     string
+	DetailHTML template.HTML
 	Decision   string
 	LinkURL    string
 	LinkLabel  string
@@ -266,6 +379,7 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 			AudioKB:      (m.AudioBytes + 1023) / 1024,
 			ChatCount:    len(m.ChatMessages),
 			Excerpt:      excerpt,
+			ExcerptHTML:  renderMarkdownHTML(excerpt, d.wl.GhostbookURL),
 			CapturedAt:   m.UpdatedAt.In(loc).Format("Jan 02, 3:04 PM MST"),
 		})
 	}
@@ -276,6 +390,7 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 			Sensitivity: n.Sensitivity,
 			ChapterHint: n.ChapterHint,
 			Content:     n.Content,
+			ContentHTML: renderMarkdownHTML(n.Content, d.wl.GhostbookURL),
 			UpdatedAt:   n.UpdatedAt.In(loc).Format("Jan 02, 3:04 PM MST"),
 		})
 	}
@@ -286,17 +401,19 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		goals = append(goals, goalView{
-			ID:          g.ID,
-			Status:      g.Status,
-			Title:       g.Title,
-			Description: g.Description,
-			Notes:       g.Notes,
+			ID:              g.ID,
+			Status:          g.Status,
+			Title:           g.Title,
+			Description:     g.Description,
+			DescriptionHTML: renderMarkdownHTML(g.Description, d.wl.GhostbookURL),
+			Notes:           g.Notes,
+			NotesHTML:       renderMarkdownHTML(g.Notes, d.wl.GhostbookURL),
 		})
 	}
 
 	activity := make([]activityView, 0, len(trajRaw))
 	for _, tr := range trajRaw {
-		activity = append(activity, toActivityView(tr, loc))
+		activity = append(activity, toActivityView(tr, loc, d.wl.GhostbookURL))
 	}
 
 	var snapPtr *telemetry.Snapshot
@@ -617,82 +734,45 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 			}
 		}
 	}
+	isTGKind := a.Kind == "proactive_dm" || a.Kind == "group_post"
 	return approvalView{
-		ID:             a.ID,
-		KindLabel:      kindLabel,
-		Kind:           a.Kind,
-		Recipient:      recipient,
-		TicketID:       a.TicketID,
-		Body:           a.Body,
-		PreviewHTML:    renderTelegramPreviewHTML(a.Body),
-		Rationale:      rationale,
-		RelevanceLabel: relLabel,
-		Options:        opts,
-		OptionsText:    strings.Join(opts, "\n"),
-		Status:         a.Status,
-		DecisionReason: a.DecisionReason,
-		CreatedLabel:   a.CreatedAt.In(loc).Format("Jan 02, 3:04 PM MST"),
-		DecidedLabel:   decidedLabel,
-		Editable:       a.Kind == "proactive_dm" || a.Kind == "group_post" || a.Kind == "opinion_reconciliation" || a.Kind == "self_improve_pr",
-		ShowOptions:    a.Kind == "proactive_dm",
-		IsGroupPost:    a.Kind == "group_post",
-		IsReconcile:    a.Kind == "opinion_reconciliation",
-		IsDraftPR:      a.Kind == "draft_pr_review",
-		PRURL:          prURL,
-		TargetChatID:   a.TargetUserID,
-		ReconcileTopic: recTopic,
-		ReconcileChap:  recChap,
-		PositionA:      posA,
-		SourceA:        srcA,
-		PositionB:      posB,
-		SourceB:        srcB,
+		ID:               a.ID,
+		KindLabel:        kindLabel,
+		Kind:             a.Kind,
+		Recipient:        recipient,
+		TicketID:         a.TicketID,
+		Body:             a.Body,
+		PreviewHTML:      renderTelegramPreviewHTML(a.Body),
+		BodyMarkdownHTML: renderMarkdownHTML(a.Body, d.wl.GhostbookURL),
+		CharCount:        utf8.RuneCountInString(strings.TrimSpace(a.Body)),
+		Rationale:        rationale,
+		RelevanceLabel:   relLabel,
+		Options:          opts,
+		OptionsText:      strings.Join(opts, "\n"),
+		Status:           a.Status,
+		DecisionReason:   a.DecisionReason,
+		CreatedLabel:     a.CreatedAt.In(loc).Format("Jan 02, 3:04 PM MST"),
+		DecidedLabel:     decidedLabel,
+		Editable:         a.Kind == "proactive_dm" || a.Kind == "group_post" || a.Kind == "opinion_reconciliation" || a.Kind == "self_improve_pr",
+		ShowOptions:      a.Kind == "proactive_dm",
+		IsTelegramKind:   isTGKind,
+		IsGroupPost:      a.Kind == "group_post",
+		IsReconcile:      a.Kind == "opinion_reconciliation",
+		IsDraftPR:        a.Kind == "draft_pr_review",
+		PRURL:            prURL,
+		TargetChatID:     a.TargetUserID,
+		ReconcileTopic:   recTopic,
+		ReconcileChap:    recChap,
+		PositionA:        posA,
+		PositionAHTML:    renderMarkdownHTML(posA, d.wl.GhostbookURL),
+		SourceA:          srcA,
+		PositionB:        posB,
+		PositionBHTML:    renderMarkdownHTML(posB, d.wl.GhostbookURL),
+		SourceB:          srcB,
 	}
 }
 
-var tgPreviewTagRe = regexp.MustCompile(`(?is)</?(?:b|i|code|blockquote)>|<a\s+href="(https?://[^"]+)">|</a>`)
-
-// renderTelegramPreviewHTML safely renders a Telegram HTML draft into a sanitized dashboard preview bubble,
-// escaping all untrusted markup while preserving only <b>, <i>, <code>, <blockquote>, and http(s) <a href>.
-func renderTelegramPreviewHTML(raw string) template.HTML {
-	normalized := strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
-	if normalized == "" {
-		return ""
-	}
-	matches := tgPreviewTagRe.FindAllStringSubmatchIndex(normalized, -1)
-	var b strings.Builder
-	b.Grow(len(normalized) + 64)
-	last := 0
-	writeText := func(s string) {
-		escaped := html.EscapeString(s)
-		// Restore already-valid &amp; from Telegram HTML so "&amp;" does not double-escape in preview.
-		escaped = strings.ReplaceAll(escaped, "&amp;amp;", "&amp;")
-		escaped = strings.ReplaceAll(escaped, "\n", "<br>")
-		b.WriteString(escaped)
-	}
-	for _, m := range matches {
-		if m[0] > last {
-			writeText(normalized[last:m[0]])
-		}
-		tag := normalized[m[0]:m[1]]
-		if m[2] >= 0 && m[3] >= 0 {
-			href := normalized[m[2]:m[3]]
-			b.WriteString(`<a href="` + html.EscapeString(href) + `" target="_blank" rel="noopener">`)
-		} else {
-			b.WriteString(strings.ToLower(tag))
-		}
-		last = m[1]
-	}
-	if last < len(normalized) {
-		writeText(normalized[last:])
-	}
-	out := b.String()
-	out = strings.ReplaceAll(out, "<br><blockquote>", "<blockquote>")
-	out = strings.ReplaceAll(out, "<blockquote><br>", "<blockquote>")
-	out = strings.ReplaceAll(out, "<br></blockquote>", "</blockquote>")
-	return template.HTML(out)
-}
-
-func toActivityView(tr store.Trajectory, loc *time.Location) activityView {
+func toActivityView(tr store.Trajectory, loc *time.Location, bookBaseURL string) activityView {
 	fromRole, toRole, badge := "Agent Team", tr.EventType, "kind"
 	switch tr.EventType {
 	case "book_guardian_commit", "book_guardian_synced":
@@ -740,12 +820,12 @@ func toActivityView(tr store.Trajectory, loc *time.Location) activityView {
 	}
 
 	title := strings.TrimSpace(tr.BeforeText)
-	if len([]rune(title)) > 120 {
-		title = string([]rune(title)[:117]) + "..."
+	if len([]rune(title)) > 160 {
+		title = string([]rune(title)[:157]) + "..."
 	}
 	detail := strings.TrimSpace(tr.AfterText)
-	if len([]rune(detail)) > 360 {
-		detail = string([]rune(detail)[:357]) + "..."
+	if len([]rune(detail)) > 480 {
+		detail = string([]rune(detail)[:477]) + "..."
 	}
 	timeLabel := ""
 	if !tr.CreatedAt.IsZero() {
@@ -757,7 +837,9 @@ func toActivityView(tr store.Trajectory, loc *time.Location) activityView {
 		ToRole:     toRole,
 		BadgeClass: badge,
 		Title:      title,
+		TitleHTML:  renderMarkdownHTML(title, bookBaseURL),
 		Detail:     detail,
+		DetailHTML: renderMarkdownHTML(detail, bookBaseURL),
 		Decision:   strings.TrimSpace(tr.Decision),
 		LinkURL:    linkURL,
 		LinkLabel:  linkLabel,
@@ -776,3 +858,9 @@ func extractActivityLink(text string) (string, string) {
 
 //go:embed templates/dashboard.html
 var dashboardHTML string
+
+//go:embed static/dashboard.css
+var dashboardCSS []byte
+
+//go:embed static/htmx.min.js
+var htmxMinJS []byte

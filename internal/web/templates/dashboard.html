@@ -3,162 +3,209 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>GhostTeam Approval Inbox · {{.TeamID}}</title>
-<style>
-  :root { --bg:#f8fafc; --card:#ffffff; --ink:#0f172a; --muted:#475569; --line:#e2e8f0; --accent:#0f172a; --ok:#059669; --warn:#b45309; --bad:#dc2626; }
-  * { box-sizing:border-box; }
-  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); line-height:1.5; }
-  .wrap { max-width:940px; margin:0 auto; padding:24px 16px 64px; }
-  header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:20px; }
-  h1 { margin:0; font-size:22px; letter-spacing:-0.02em; }
-  .sub { color:var(--muted); font-size:13px; margin-top:2px; }
-  .pill { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; font-size:12px; font-weight:600; }
-  .pill.live { background:#dcfce7; color:#166534; }
-  .pill.paused { background:#fee2e2; color:#991b1b; }
-  .pill.kind { background:#e0f2fe; color:#075985; }
-  .pill.approved { background:#dcfce7; color:#166534; }
-  .pill.rejected { background:#fee2e2; color:#991b1b; }
-  .bar { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:10px; margin-bottom:22px; }
-  .stat { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
-  .stat .v { font-size:20px; font-weight:700; }
-  .stat .k { font-size:12px; color:var(--muted); }
-  .flash { padding:12px 14px; border-radius:10px; margin-bottom:16px; font-size:14px; font-weight:500; }
-  .flash.ok { background:#ecfdf5; border:1px solid #a7f3d0; color:#065f46; }
-  .flash.err { background:#fef2f2; border:1px solid #fecaca; color:#991b1b; }
-  h2 { font-size:16px; margin:26px 0 12px; color:var(--ink); display:flex; align-items:center; justify-content:space-between; }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin-bottom:14px; box-shadow:0 1px 2px rgba(15,23,42,0.03); }
-  .meta { display:flex; flex-wrap:wrap; align-items:center; gap:8px; font-size:13px; color:var(--muted); margin-bottom:12px; }
-  .meta strong { color:var(--ink); }
-  label { display:block; font-size:12px; font-weight:600; color:var(--muted); margin:10px 0 6px; text-transform:uppercase; letter-spacing:0.03em; }
-  textarea, input[type=text] { width:100%; border:1px solid #cbd5e1; border-radius:8px; padding:10px 12px; font-family:inherit; font-size:15px; color:var(--ink); background:#fff; }
-  textarea { min-height:96px; resize:vertical; line-height:1.55; }
-  .readonly-body { white-space:pre-wrap; background:#f8fafc; border:1px solid var(--line); border-radius:8px; padding:12px; font-size:14px; }
-  .tg-preview { background:#f8fbff; border:1px solid #dbeafe; border-radius:12px; padding:14px 16px; font-size:14.5px; line-height:1.62; color:#0f172a; margin-bottom:10px; word-break:keep-all; overflow-wrap:anywhere; }
-  .tg-preview blockquote { margin:8px 0 2px; padding:8px 12px; background:#eff6ff; border-left:3px solid #2563eb; border-radius:0 8px 8px 0; font-size:13.5px; line-height:1.65; }
-  .tg-preview i { color:#475569; font-size:13px; }
-  .tg-preview code { background:#e2e8f0; padding:1px 5px; border-radius:4px; font-size:13px; }
-  .actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:14px; }
-  button { border:0; border-radius:8px; padding:10px 16px; font-size:14px; font-weight:600; cursor:pointer; }
-  .btn-approve { background:var(--ok); color:#fff; }
-  .btn-reject { background:var(--bad); color:#fff; }
-  .btn-ghost { background:#fff; color:var(--ink); border:1px solid var(--line); padding:7px 12px; font-size:13px; }
-  .empty { background:var(--card); border:1px dashed #cbd5e1; border-radius:12px; padding:24px; text-align:center; color:var(--muted); font-size:14px; }
-  table { width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--line); border-radius:12px; overflow:hidden; font-size:13px; }
-  th, td { text-align:left; padding:10px 12px; border-bottom:1px solid var(--line); vertical-align:top; }
-  th { background:#f8fafc; color:var(--muted); font-weight:600; }
-  tr:last-child td { border-bottom:0; }
-  a { color:#2563eb; text-decoration:none; }
-  a:hover { text-decoration:underline; }
-</style>
+<title>GhostTeam Control Plane · {{.TeamID}}</title>
+<link rel="stylesheet" href="/static/dashboard.css">
+<script src="/static/htmx.min.js" defer></script>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div>
-      <h1>GhostTeam Approval Inbox</h1>
-      <div class="sub">Team <code>{{.TeamID}}</code>{{if .GhostbookURL}} · <a href="{{.GhostbookURL}}" target="_blank" rel="noopener">Open Master Book</a>{{end}} · Times in {{.TimezoneLabel}}</div>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span class="brand-mark">GT</span>
+      <div>
+        <h1>GhostTeam Control Plane</h1>
+        <div class="brand-sub">
+          <code>{{.TeamID}}</code>
+          {{if .GhostbookURL}}<span>·</span><a href="{{.GhostbookURL}}" target="_blank" rel="noopener">Master Book &#8599;</a>{{end}}
+          <span>·</span><span>{{.TimezoneLabel}}</span>
+        </div>
+      </div>
     </div>
-    <div style="display:flex;align-items:center;gap:10px">
-      {{if .Paused}}<span class="pill paused">PAUSED</span>{{else}}<span class="pill live">LIVE</span>{{end}}
+    <nav class="nav-links" aria-label="Dashboard sections">
+      <a class="nav-link" href="#inbox">Inbox<span class="nav-badge">{{len .Pending}}</span></a>
+      {{if .Activity}}<a class="nav-link" href="#activity">Activity</a>{{end}}
+      {{if .Goals}}<a class="nav-link" href="#goals">Goals</a>{{end}}
+      {{if or .Meetings .Notes}}<a class="nav-link" href="#memory">Memory</a>{{end}}
+      {{if .Telemetry}}<a class="nav-link" href="#telemetry">Telemetry</a>{{end}}
+    </nav>
+    <div class="top-controls">
+      {{if .Paused}}
+      <span class="pill paused"><span class="status-dot"></span>PAUSED</span>
+      {{else}}
+      <span class="pill live"><span class="status-dot"></span>LIVE</span>
+      {{end}}
       <form method="POST" action="/runtime/pause" style="margin:0">
         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
         <input type="hidden" name="paused" value="{{if .Paused}}false{{else}}true{{end}}">
-        <button type="submit" class="btn-ghost">{{if .Paused}}Resume Agent{{else}}Pause All Outbound{{end}}</button>
+        <button type="submit" class="btn-dark-ghost">{{if .Paused}}Resume Agent{{else}}Pause Outbound{{end}}</button>
       </form>
     </div>
-  </header>
+  </div>
+</header>
 
+<main class="wrap">
   {{if .Flash}}<div class="flash ok">{{.Flash}}</div>{{end}}
   {{if .FlashError}}<div class="flash err">{{.FlashError}}</div>{{end}}
 
-  <div class="bar">
-    <div class="stat"><div class="v">{{len .Pending}}</div><div class="k">Pending Approvals</div></div>
-    <div class="stat"><div class="v">{{.Metrics.OpenTickets}}</div><div class="k">Open Gaps</div></div>
-    <div class="stat"><div class="v">{{.Metrics.ScheduledMeetings}}</div><div class="k">Scheduled Meetings</div></div>
-    <div class="stat"><div class="v">{{len .Meetings}}</div><div class="k">Archived Meetings</div></div>
+  <section class="kpi-grid" aria-label="Operational summary">
+    <div class="kpi">
+      <div class="kpi-v">{{len .Pending}}</div>
+      <div class="kpi-k">Pending Approvals</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-v">{{.Metrics.OpenTickets}}</div>
+      <div class="kpi-k">Open Alignment Gaps</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-v">{{.Metrics.ScheduledMeetings}}</div>
+      <div class="kpi-k">Scheduled Meetings</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-v">{{len .Meetings}}</div>
+      <div class="kpi-k">Archived Meetings</div>
+    </div>
+    {{if .Telemetry}}
+    <div class="kpi">
+      <div class="kpi-v">{{.Telemetry.AllocMiB}} MiB</div>
+      <div class="kpi-k">Heap · {{.Telemetry.Goroutines}} goroutines</div>
+    </div>
+    {{end}}
+  </section>
+
+  <div class="section-head" id="inbox">
+    <h2>Pending Approvals <span class="pill neutral">{{len .Pending}}</span></h2>
   </div>
 
-  <h2>Pending Approvals ({{len .Pending}})</h2>
   {{if .Pending}}
     {{range .Pending}}
-    <div class="card">
-      <div class="meta">
-        <span class="pill kind">{{.KindLabel}}</span>
-        <strong>{{.Recipient}}</strong>
-        {{if .TicketID}}· Ticket <code>{{.TicketID}}</code>{{end}}
-        · <code>{{.ID}}</code>
-        · {{.CreatedLabel}}
+    <article class="card {{if .IsDraftPR}}card-pr{{else if .IsReconcile}}card-reconcile{{else if .IsTelegramKind}}card-tg{{end}}">
+      <div class="card-header">
+        <div class="meta">
+          <span class="pill {{if .IsDraftPR}}pr{{else if .IsReconcile}}reconcile{{else}}kind{{end}}">{{.KindLabel}}</span>
+          <strong>{{.Recipient}}</strong>
+          {{if .TicketID}}<code>{{.TicketID}}</code>{{end}}
+          <code>{{.ID}}</code>
+        </div>
+        <span class="meta-time">{{.CreatedLabel}}</span>
       </div>
-      <form method="POST" action="/approvals/decide">
+
+      <form method="POST" action="/approvals/decide" id="form-{{.ID}}">
         <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
         <input type="hidden" name="id" value="{{.ID}}">
+
         {{if .Rationale}}
-        <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:10px 12px;margin-bottom:10px;font-size:13px;color:#0c4a6e">
-          <strong>{{if .IsGroupPost}}Target Group Rationale{{else}}Personalized Rationale{{end}}{{if .RelevanceLabel}} ({{.RelevanceLabel}}){{end}}:</strong> {{.Rationale}}
+        <div class="rationale-box">
+          <strong>{{if .IsGroupPost}}Target Group Rationale{{else if .IsDraftPR}}PR Review Summary{{else}}Agent Rationale{{end}}{{if .RelevanceLabel}} · {{.RelevanceLabel}}{{end}}:</strong>
+          {{.Rationale}}
         </div>
         {{end}}
+
         {{if .IsGroupPost}}
         {{$target := .TargetChatID}}
-        <label>Target Telegram Group (switch room before approving if needed)</label>
-        <select name="target_chat_id" style="width:100%;padding:9px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;background:#fff;margin-bottom:8px">
+        <label>Target Telegram Group</label>
+        <select name="target_chat_id">
           {{range $.ApprovalGroups}}
           <option value="{{.ChatID}}" {{if eq .ChatID $target}}selected{{end}}>{{.Name}}{{if .Audience}} — {{.Audience}}{{end}}</option>
           {{end}}
         </select>
         {{end}}
+
         {{if and .ShowOptions $.ApprovalGroups}}
-        <label>{{if $.GroupOnlyOutreach}}Target Group Chat (one-tap buttons + optional @mention){{else}}Delivery Channel (1:1 DM or Group with @mention and one-tap buttons){{end}}</label>
-        <select name="delivery_chat_id" style="width:100%;padding:9px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;background:#fff;margin-bottom:8px">
+        <label>{{if $.GroupOnlyOutreach}}Target Group Chat{{else}}Delivery Channel{{end}}</label>
+        <select name="delivery_chat_id">
           {{if not $.GroupOnlyOutreach}}<option value="0" selected>1:1 Direct Message to {{.Recipient}}</option>{{end}}
           {{range $.ApprovalGroups}}
           <option value="{{.ChatID}}">Group: {{.Name}}</option>
           {{end}}
         </select>
         <input type="hidden" name="mention_control" value="1">
-        <label style="display:flex;align-items:center;gap:8px;text-transform:none;font-size:13px;font-weight:500;color:var(--ink);margin:2px 0 10px">
-          <input type="checkbox" name="include_mention" value="1" checked style="width:auto;margin:0">
+        <label class="check-row">
+          <input type="checkbox" name="include_mention" value="1" checked>
           Mention {{.Recipient}} in group message
         </label>
         {{end}}
+
         {{if .IsReconcile}}
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-bottom:10px">
-          <div style="background:#fefce8;border:1px solid #fde68a;border-radius:8px;padding:10px 12px;font-size:13px">
-            <strong>Position A{{if .SourceA}} ({{.SourceA}}){{end}}</strong>
-            <div style="margin-top:4px;white-space:pre-wrap">{{.PositionA}}</div>
+        <div class="reconcile-grid">
+          <div class="pos-card pos-a">
+            <div class="pos-label">Position A{{if .SourceA}} · {{.SourceA}}{{end}}</div>
+            <div class="md-prose compact">{{.PositionAHTML}}</div>
           </div>
-          <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:10px 12px;font-size:13px">
-            <strong>Position B{{if .SourceB}} ({{.SourceB}}){{end}}</strong>
-            <div style="margin-top:4px;white-space:pre-wrap">{{.PositionB}}</div>
+          <div class="pos-card pos-b">
+            <div class="pos-label">Position B{{if .SourceB}} · {{.SourceB}}{{end}}</div>
+            <div class="md-prose compact">{{.PositionBHTML}}</div>
           </div>
         </div>
-        {{if .ReconcileChap}}<div style="font-size:12px;color:var(--muted);margin-bottom:6px">Target Master Book chapter: <code>{{.ReconcileChap}}</code></div>{{end}}
+        {{if .ReconcileChap}}<div style="font-size:12.5px;color:var(--muted);margin-bottom:10px">Target Master Book chapter: <code>{{.ReconcileChap}}</code></div>{{end}}
         {{end}}
-        {{if .Editable}}
-          {{if .PreviewHTML}}
-          <label>Rendered Telegram Preview</label>
-          <div class="tg-preview">{{.PreviewHTML}}</div>
-          {{end}}
-          <label>{{if .IsReconcile}}Recommended Synthesis (editable before committing){{else}}Draft Source (editable before sending){{end}}</label>
-          <textarea name="body">{{.Body}}</textarea>
-          {{if .ShowOptions}}
-          <label>{{if $.GroupOnlyOutreach}}One-Tap Group Reply Buttons (one option per line){{else}}One-Tap Telegram Reply Buttons (one option per line; "7일 알림 끄기" added automatically){{end}}</label>
-          {{if .Options}}
-          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">
-            {{range .Options}}<span class="pill kind">{{.}}</span>{{end}}
-            {{if not $.GroupOnlyOutreach}}<span class="pill" style="background:#f1f5f9;color:#475569">7일 알림 끄기</span>{{end}}
+
+        {{if .IsTelegramKind}}
+        <div class="tg-stage" id="preview-{{.ID}}">
+          <div class="tg-stage-head">
+            <span>Live Telegram Preview</span>
+            <span>{{.CharCount}} chars</span>
           </div>
+          <div class="tg-msg-row">
+            <div class="tg-avatar">GT</div>
+            <div class="tg-bubble-col">
+              <div class="tg-bubble tg-preview">
+                <div class="tg-sender">GhostTeam</div>
+                {{.PreviewHTML}}
+              </div>
+              {{if .Options}}
+              <div class="tg-kb">
+                {{range .Options}}<div class="tg-kb-btn">{{.}}</div>{{end}}
+                {{if not $.GroupOnlyOutreach}}<div class="tg-kb-btn muted">7일 알림 끄기</div>{{end}}
+              </div>
+              {{end}}
+            </div>
+          </div>
+        </div>
+
+        <details class="editor-disclosure">
+          <summary>
+            <span>Edit Raw Telegram HTML &amp; Reply Buttons</span>
+            <span class="pill neutral">Live HTMX Preview</span>
+          </summary>
+          <label>Draft Source</label>
+          <textarea name="body" class="code-edit"
+            hx-post="/preview/telegram"
+            hx-trigger="input changed delay:250ms"
+            hx-include="#form-{{.ID}}"
+            hx-target="#preview-{{.ID}}"
+            hx-swap="innerHTML">{{.Body}}</textarea>
+          {{if .ShowOptions}}
+          <label>One-Tap Reply Buttons, one per line</label>
+          <textarea name="options" style="min-height:74px"
+            hx-post="/preview/telegram"
+            hx-trigger="input changed delay:250ms"
+            hx-include="#form-{{.ID}}"
+            hx-target="#preview-{{.ID}}"
+            hx-swap="innerHTML"
+            placeholder="Option 1&#10;Option 2&#10;Option 3">{{.OptionsText}}</textarea>
           {{end}}
-          <textarea name="options" style="min-height:76px;font-size:14px" placeholder="Option 1&#10;Option 2&#10;Option 3">{{.OptionsText}}</textarea>
-          {{end}}
+        </details>
+        {{else if .Editable}}
+        <label>{{if .IsReconcile}}Recommended Synthesis Preview{{else}}Rendered Markdown Preview{{end}}</label>
+        <div class="md-prose">{{.BodyMarkdownHTML}}</div>
+        <details class="editor-disclosure">
+          <summary>
+            <span>{{if .IsReconcile}}Edit Synthesis Markdown{{else}}Edit Draft Markdown{{end}}</span>
+            <span class="pill neutral">Optional</span>
+          </summary>
+          <textarea name="body">{{.Body}}</textarea>
+        </details>
         {{else}}
-          <label>Proposed Action</label>
-          <div class="readonly-body">{{.Body}}</div>
+        <label>{{if .IsDraftPR}}Pull Request Review Details{{else}}Proposed Action{{end}}</label>
+        <div class="md-prose">{{.BodyMarkdownHTML}}</div>
         {{end}}
-        <label>Feedback or Rejection Reason (saved to agent memory)</label>
-        <input type="text" name="reason" placeholder="Optional for approve; recommended when rejecting (e.g. soften Korean tone, wait until after meeting)">
+
+        <label>Feedback or Rejection Reason</label>
+        <input type="text" name="reason" placeholder="Optional for approve; recommended when rejecting so GhostTeam learns your preference">
+
         <div class="actions">
           {{if .IsDraftPR}}
-          {{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;padding:9px 14px;border-radius:8px;background:#0f5132;color:#fff;font-size:13px;font-weight:600;text-decoration:none">Open PR on GitHub &rarr;</a>{{end}}
+          {{if .PRURL}}<a href="{{.PRURL}}" target="_blank" rel="noopener" class="btn btn-pr">Open PR on GitHub &#8599;</a>{{end}}
           <button type="submit" name="action" value="approve" class="btn-ghost">Mark Reviewed</button>
           <button type="submit" name="action" value="reject" class="btn-reject">Dismiss</button>
           {{else if .IsReconcile}}
@@ -175,116 +222,140 @@
           {{end}}
         </div>
       </form>
-    </div>
+    </article>
     {{end}}
   {{else}}
-    <div class="empty">No pending approvals. All agent drafts are cleared.</div>
-  {{end}}
-
-  {{if .Goals}}
-  <h2>Team Goals &amp; Promoted Sub-Agent Tasks</h2>
-  <table>
-    <thead><tr><th>ID</th><th>Status</th><th>Goal / Task</th><th>Latest Progress</th></tr></thead>
-    <tbody>
-      {{range .Goals}}
-      <tr>
-        <td><code>{{.ID}}</code></td>
-        <td><span class="pill kind">{{.Status}}</span></td>
-        <td><strong>{{.Title}}</strong>{{if .Description}}<div style="color:var(--muted);font-size:12px;margin-top:2px">{{.Description}}</div>{{end}}</td>
-        <td>{{if .Notes}}{{.Notes}}{{else}}—{{end}}</td>
-      </tr>
-      {{end}}
-    </tbody>
-  </table>
+    <div class="empty">No pending approvals. All agent drafts and PR reviews are clear.</div>
   {{end}}
 
   {{if .Activity}}
-  <h2>Agent Team Activity &amp; Persona Handoffs</h2>
-  <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:20px">
-    {{range .Activity}}
-    <div class="card" style="padding:12px 14px;margin-bottom:0">
-      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px">
-        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px">
-          <span class="pill {{.BadgeClass}}">{{.FromRole}} &rarr; {{.ToRole}}</span>
-          {{if .Title}}<strong style="font-size:13px">{{.Title}}</strong>{{end}}
-        </div>
-        <span style="font-size:12px;color:var(--muted);white-space:nowrap">{{.TimeLabel}}</span>
-      </div>
-      {{if .Detail}}<div style="font-size:13px;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45">{{.Detail}}</div>{{end}}
-      {{if .LinkURL}}<div style="margin-top:6px"><a href="{{.LinkURL}}" target="_blank" rel="noopener" style="display:inline-block;font-size:12px;font-weight:600;color:#0f5132;background:#d1e7dd;padding:4px 10px;border-radius:999px;text-decoration:none">{{.LinkLabel}} &rarr;</a></div>{{end}}
-      {{if .Decision}}<div style="font-size:12px;color:var(--muted);margin-top:4px;overflow-wrap:anywhere">Outcome: <code>{{.Decision}}</code></div>{{end}}
+  <div class="section-head" id="activity">
+    <h2>Agent Team Activity &amp; Persona Handoffs</h2>
+    <div class="section-actions">
+      <span id="activity-spin" class="htmx-indicator">Refreshing…</span>
+      <button type="button" class="btn-ghost btn-sm"
+        hx-get="/partials/activity"
+        hx-target="#activity-feed"
+        hx-swap="innerHTML"
+        hx-indicator="#activity-spin">Refresh</button>
     </div>
-    {{end}}
+  </div>
+  <div id="activity-feed"
+    hx-get="/partials/activity"
+    hx-trigger="every 30s"
+    hx-swap="innerHTML">
+    {{template "activity_list" .Activity}}
+  </div>
+  {{end}}
+
+  {{if .Goals}}
+  <div class="section-head" id="goals">
+    <h2>Team Goals &amp; Promoted Sub-Agent Tasks</h2>
+  </div>
+  <div class="table-card">
+    <table class="data-table">
+      <thead><tr><th>ID</th><th>Status</th><th>Goal / Task</th><th>Latest Progress</th></tr></thead>
+      <tbody>
+        {{range .Goals}}
+        <tr>
+          <td class="nowrap"><code>{{.ID}}</code></td>
+          <td class="nowrap"><span class="pill kind">{{.Status}}</span></td>
+          <td>
+            <strong>{{.Title}}</strong>
+            {{if .DescriptionHTML}}<div class="md-prose compact" style="margin-top:4px;color:var(--muted)">{{.DescriptionHTML}}</div>{{end}}
+          </td>
+          <td>{{if .NotesHTML}}<div class="md-prose compact">{{.NotesHTML}}</div>{{else}}—{{end}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
   </div>
   {{end}}
 
   {{if .Meetings}}
-  <h2>Recently Captured Meetings</h2>
-  {{range .Meetings}}
-  <div class="card">
-    <div class="meta">
-      <strong>{{.Title}}</strong>
-      · {{.CapturedAt}}
-      {{if .Participants}}· {{.Participants}}{{end}}
-      {{if .AudioKB}}· MP3 archived ({{.AudioKB}} KB){{end}}
-      · Chat messages: {{.ChatCount}}
-    </div>
-    {{if .Excerpt}}<div class="readonly-body">{{.Excerpt}}</div>{{end}}
+  <div class="section-head" id="memory">
+    <h2>Recently Captured Meetings</h2>
   </div>
+  {{range .Meetings}}
+  <article class="card">
+    <div class="card-header">
+      <div class="meta">
+        <strong>{{.Title}}</strong>
+        {{if .Participants}}<span>· {{.Participants}}</span>{{end}}
+        {{if .AudioKB}}<span class="pill neutral">MP3 {{.AudioKB}} KB</span>{{end}}
+        <span class="pill neutral">{{.ChatCount}} chat msgs</span>
+      </div>
+      <span class="meta-time">{{.CapturedAt}}</span>
+    </div>
+    {{if .ExcerptHTML}}<div class="md-prose">{{.ExcerptHTML}}</div>{{end}}
+  </article>
   {{end}}
   {{end}}
 
   {{if .Notes}}
-  <h2>Private Working Memory Notes</h2>
-  <table>
-    <thead><tr><th>Status</th><th>Ref</th><th>Note</th><th>Updated</th></tr></thead>
-    <tbody>
-      {{range .Notes}}
-      <tr>
-        <td><code>{{.Sensitivity}}</code></td>
-        <td><code>{{.ChapterHint}}</code></td>
-        <td>{{.Content}}</td>
-        <td style="white-space:nowrap">{{.UpdatedAt}}</td>
-      </tr>
-      {{end}}
-    </tbody>
-  </table>
+  <div class="section-head" {{if not .Meetings}}id="memory"{{end}}>
+    <h2>Private Working Memory Notes</h2>
+  </div>
+  <div class="table-card">
+    <table class="data-table">
+      <thead><tr><th>Status</th><th>Ref</th><th>Rendered Note</th><th>Updated</th></tr></thead>
+      <tbody>
+        {{range .Notes}}
+        <tr>
+          <td class="nowrap"><code>{{.Sensitivity}}</code></td>
+          <td class="nowrap">{{if .ChapterHint}}<code>{{.ChapterHint}}</code>{{else}}—{{end}}</td>
+          <td><div class="md-prose compact">{{.ContentHTML}}</div></td>
+          <td class="nowrap">{{.UpdatedAt}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
   {{end}}
 
   {{if .Recent}}
-  <h2>Recent Decisions</h2>
-  <table>
-    <thead><tr><th>ID</th><th>Kind</th><th>Target</th><th>Status</th><th>Reason / Feedback</th><th>Decided</th></tr></thead>
-    <tbody>
-      {{range .Recent}}
-      <tr>
-        <td><code>{{.ID}}</code></td>
-        <td>{{.KindLabel}}</td>
-        <td>{{.Recipient}}</td>
-        <td><span class="pill {{.Status}}">{{.Status}}</span></td>
-        <td>{{if .DecisionReason}}{{.DecisionReason}}{{else}}—{{end}}</td>
-        <td style="white-space:nowrap">{{.DecidedLabel}}</td>
-      </tr>
-      {{end}}
-    </tbody>
-  </table>
+  <div class="section-head">
+    <h2>Recent Decisions</h2>
+  </div>
+  <div class="table-card">
+    <table class="data-table">
+      <thead><tr><th>ID</th><th>Kind</th><th>Target</th><th>Status</th><th>Reason / Feedback</th><th>Decided</th></tr></thead>
+      <tbody>
+        {{range .Recent}}
+        <tr>
+          <td class="nowrap"><code>{{.ID}}</code></td>
+          <td class="nowrap">{{.KindLabel}}</td>
+          <td>{{.Recipient}}</td>
+          <td class="nowrap"><span class="pill {{.Status}}">{{.Status}}</span></td>
+          <td>{{if .DecisionReason}}{{.DecisionReason}}{{else}}—{{end}}</td>
+          <td class="nowrap">{{.DecidedLabel}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
   {{end}}
+
   {{if .Telemetry}}
-  <h2>
-    <span>System Telemetry &amp; Diagnostics</span>
-    <a href="/api/telemetry" target="_blank" rel="noopener" style="font-size:13px;font-weight:500">Open JSON</a>
-  </h2>
-  <div class="bar">
-    <div class="stat"><div class="v">{{.Telemetry.AllocMiB}} MiB</div><div class="k">Heap ({{.Telemetry.Goroutines}} goroutines)</div></div>
-    <div class="stat"><div class="v">{{.Telemetry.Counters.LLMCalls}}</div><div class="k">LLM Calls ({{.Telemetry.Counters.LLMErrors}} err)</div></div>
-    <div class="stat"><div class="v">{{.Telemetry.Counters.PromptTokens}}</div><div class="k">Prompt Tokens</div></div>
-    <div class="stat"><div class="v">{{.Telemetry.Counters.ToolCalls}}</div><div class="k">Tool Calls ({{.Telemetry.Counters.ToolErrors}} err)</div></div>
+  <div class="section-head" id="telemetry">
+    <h2>System Telemetry &amp; Diagnostics</h2>
+    <div class="section-actions">
+      <a href="/api/telemetry" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Open JSON &#8599;</a>
+    </div>
+  </div>
+  <div class="kpi-grid">
+    <div class="kpi"><div class="kpi-v">{{.Telemetry.AllocMiB}} MiB</div><div class="kpi-k">Heap · {{.Telemetry.Goroutines}} goroutines</div></div>
+    <div class="kpi"><div class="kpi-v">{{.Telemetry.Counters.LLMCalls}}</div><div class="kpi-k">LLM Calls · {{.Telemetry.Counters.LLMErrors}} err</div></div>
+    <div class="kpi"><div class="kpi-v">{{.Telemetry.Counters.PromptTokens}}</div><div class="kpi-k">Prompt Tokens</div></div>
+    <div class="kpi"><div class="kpi-v">{{.Telemetry.Counters.ToolCalls}}</div><div class="kpi-k">Tool Calls · {{.Telemetry.Counters.ToolErrors}} err</div></div>
   </div>
   {{if .RecentErrors}}
   <div class="card">
-    <div class="meta"><strong>Recent Warnings &amp; Errors ({{len .RecentErrors}})</strong></div>
+    <div class="card-header">
+      <div class="meta"><strong>Recent Warnings &amp; Errors</strong> <span class="pill rejected">{{len .RecentErrors}}</span></div>
+    </div>
     {{range .RecentErrors}}
-    <div style="font-size:13px;padding:6px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere">
+    <div style="font-size:13px;padding:7px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere">
       <span class="pill rejected">{{.Level}}</span> <code>{{.Time}}</code> <strong>{{.Msg}}</strong>
     </div>
     {{end}}
@@ -292,18 +363,18 @@
   {{end}}
   {{if .RecentLLMCalls}}
   <details class="card">
-    <summary style="cursor:pointer;font-weight:600;font-size:14px">Recent Vertex LLM Calls ({{len .RecentLLMCalls}})</summary>
-    <div style="overflow-x:auto;margin-top:10px">
-      <table>
-        <thead><tr><th>Time</th><th>Op</th><th>Model</th><th>Latency</th><th>Tokens (in/out/think)</th><th>Status</th></tr></thead>
+    <summary style="cursor:pointer;font-weight:700;font-size:14px">Recent Vertex LLM Calls · {{len .RecentLLMCalls}}</summary>
+    <div class="table-card" style="margin-top:12px;border:0;box-shadow:none">
+      <table class="data-table">
+        <thead><tr><th>Time</th><th>Op</th><th>Model</th><th>Latency</th><th>Tokens in / out / think</th><th>Status</th></tr></thead>
         <tbody>
           {{range .RecentLLMCalls}}
           <tr>
-            <td style="white-space:nowrap"><code>{{.Time}}</code></td>
+            <td class="nowrap"><code>{{.Time}}</code></td>
             <td><code>{{.Op}}</code></td>
             <td><code>{{.Model}}</code></td>
-            <td style="white-space:nowrap">{{.DurationMS}} ms</td>
-            <td style="white-space:nowrap">{{.PromptTokens}} / {{.CandidatesTokens}} / {{.ThoughtsTokens}}</td>
+            <td class="nowrap">{{.DurationMS}} ms</td>
+            <td class="nowrap">{{.PromptTokens}} / {{.CandidatesTokens}} / {{.ThoughtsTokens}}</td>
             <td>{{if .OK}}<span class="pill approved">OK</span>{{else}}<span class="pill rejected">ERR</span>{{end}}</td>
           </tr>
           {{end}}
@@ -313,6 +384,28 @@
   </details>
   {{end}}
   {{end}}
-</div>
+</main>
 </body>
 </html>
+{{define "activity_list"}}
+<div class="activity-list">
+  {{range .}}
+  <article class="activity-item">
+    <div class="activity-top">
+      <div class="activity-roles">
+        <span class="pill {{.BadgeClass}}">{{.FromRole}} &rarr; {{.ToRole}}</span>
+        {{if .TitleHTML}}<div class="activity-title md-prose compact">{{.TitleHTML}}</div>{{end}}
+      </div>
+      <span class="meta-time">{{.TimeLabel}}</span>
+    </div>
+    {{if .DetailHTML}}<div class="md-prose compact" style="margin-top:4px">{{.DetailHTML}}</div>{{end}}
+    {{if or .LinkURL .Decision}}
+    <div class="activity-foot">
+      {{if .LinkURL}}<a href="{{.LinkURL}}" target="_blank" rel="noopener" class="link-chip">{{.LinkLabel}} &#8599;</a>{{end}}
+      {{if .Decision}}<span>Outcome: <code>{{.Decision}}</code></span>{{end}}
+    </div>
+    {{end}}
+  </article>
+  {{end}}
+</div>
+{{end}}
