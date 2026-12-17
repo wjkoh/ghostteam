@@ -507,20 +507,24 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 		} else if err == nil && t.Status == "open" && len(t.Owners) > 0 {
 			targetID := t.Owners[0]
 			if user, ok := o.wl.LookupUser(targetID); ok && user.Tier != config.TierNeverDM && user.Tier != config.TierPilotAdmin {
-				hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "proactive_dm", t.ID)
-				if !hasPending {
-					draft := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
-					metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
-					if aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
-						Kind:         "proactive_dm",
-						TargetUserID: targetID,
-						TicketID:     t.ID,
-						Body:         draft.Message,
-						MetadataJSON: string(metaBytes),
-					}); aErr == nil {
-						o.notifyAdminsApproval(ctx, aprID, "Outreach Draft -> "+user.DisplayName, draft.Message)
-						queuedApprovals++
-						nextStatus = "blocked_human"
+				if o.hasUpcomingMatchingMeeting(ctx, t.Title, now) {
+					notes = strings.TrimSpace(notes + " deferred: matching meeting still upcoming")
+				} else {
+					hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "proactive_dm", t.ID)
+					if !hasPending {
+						draft := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
+						metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
+						if aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
+							Kind:         "proactive_dm",
+							TargetUserID: targetID,
+							TicketID:     t.ID,
+							Body:         draft.Message,
+							MetadataJSON: string(metaBytes),
+						}); aErr == nil {
+							o.notifyAdminsApproval(ctx, aprID, "Outreach Draft -> "+user.DisplayName, draft.Message)
+							queuedApprovals++
+							nextStatus = "blocked_human"
+						}
 					}
 				}
 			}
@@ -620,6 +624,37 @@ func (o *Orchestrator) handleListGoalsCommand(ctx context.Context, admin config.
 		ParseMode: "HTML",
 	}, nil)
 	return err
+}
+
+func (o *Orchestrator) hasUpcomingMatchingMeeting(ctx context.Context, topic string, now time.Time) bool {
+	meetings, err := o.store.ListMeetings(ctx, "scheduled")
+	if err != nil {
+		return false
+	}
+	stopWords := map[string]bool{
+		"project": true, "group": true, "call": true, "meeting": true, "sync": true,
+		"weekly": true, "discovery": true, "review": true, "team": true, "singapore": true,
+		"takeaways": true, "answers": true, "rules": true, "onboarding": true, "steps": true,
+	}
+	var keywords []string
+	for _, f := range strings.Fields(strings.ToLower(topic)) {
+		clean := strings.Trim(f, ".,:;()[]{}<>\"'/-")
+		if len(clean) >= 5 && !stopWords[clean] {
+			keywords = append(keywords, clean)
+		}
+	}
+	if len(keywords) == 0 {
+		return false
+	}
+	for _, m := range resolveVisibleUpcomingMeetings(meetings, now, 7*24*time.Hour) {
+		summary := strings.ToLower(m.Summary)
+		for _, kw := range keywords {
+			if strings.Contains(summary, kw) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func inDaytimeWindow(now time.Time, timezone string, startHour, endHour int) bool {

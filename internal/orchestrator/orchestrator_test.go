@@ -170,7 +170,18 @@ func TestEndToEndPilotWorkflows(t *testing.T) {
 		t.Fatalf("HandleTelegramUpdate conflict: %v", err)
 	}
 
-	// 6. Inbound internal email generates <=300-char 3-line summary reply.
+	// 6. Inbound internal email generates <=300-char 3-line summary reply,
+	// while automated no-reply notifications are archived silently with ZERO replies or drafts.
+	if err := orch.HandleInboundEmail(ctx, email.InboundEmail{
+		From:    "Otter.ai <no-reply@otter.ai>",
+		Subject: "Alice shared meeting notes",
+		Text:    "Automated share notification.",
+	}); err != nil {
+		t.Fatalf("HandleInboundEmail no-reply: %v", err)
+	}
+	if len(mail.sent) != 0 {
+		t.Fatalf("expected 0 replies to no-reply sender, got %d", len(mail.sent))
+	}
 	if err := orch.HandleInboundEmail(ctx, email.InboundEmail{
 		From:        "alice@example.com",
 		Subject:     "Fwd: Regulatory Memo",

@@ -554,14 +554,21 @@ func (s *Synthesizer) DraftOutreach(ctx context.Context, req orchestrator.Outrea
 			"2) Give brief context showing we already reviewed existing project notes, then ask ONE crisp, concrete question. "+
 			"3) Mention they can simply tap one of the buttons below or leave a quick voice/text note. "+
 			"4) NEVER include internal ticket codes like [T1-001], markdown asterisks, bullet lists, quotes, or robotic boilerplate. "+
-			"5) Provide 3 concrete, mutually clear one-tap button labels in `options` (each <= 20 chars, in the same language, e.g. two specific substantive answers plus one '확인 후 회신' / 'Need to check' option). "+
-			"6) Honor any past admin feedback or extra guidance strictly. "+
-			"7) Keep `message` strictly under %d characters. "+
+			"5) Provide 3 concrete, mutually clear one-tap button labels in `options` (each <= 20 chars, in the same language, e.g. two specific substantive answers plus one '확인 후 회신' or '진행 전 / 예정' option). "+
+			"6) EPISTEMIC HUMILITY: NEVER assume a meeting, call, or external milestone has already occurred unless the provided Master Book context or captured meeting transcripts explicitly confirm it happened with a date. If unconfirmed, ask neutrally about current status and include '아직 진행 전 / 예정' (or 'Not happened yet') as an option. "+
+			"7) Honor any past admin feedback or extra guidance strictly. "+
+			"8) Keep `message` strictly under %d characters. "+
 			"Respond ONLY with JSON: {\"message\": \"string\", \"options\": [\"opt1\", \"opt2\", \"opt3\"]}.",
 		maxChars,
 	)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Recipient: %s (Honorific: %s, Role: %s)\n", req.RecipientName, req.Honorific, req.SeniorityNote)
+	if strings.TrimSpace(req.CurrentTime) != "" {
+		fmt.Fprintf(&b, "Current UTC time: %s\n", strings.TrimSpace(req.CurrentTime))
+	}
+	if strings.TrimSpace(req.UpcomingMeetings) != "" {
+		fmt.Fprintf(&b, "Upcoming scheduled meetings (NOT yet finished):\n%s\n", req.UpcomingMeetings)
+	}
 	if strings.TrimSpace(req.TicketTitle) != "" {
 		fmt.Fprintf(&b, "Topic: %s (chapter %s)\n", strings.TrimSpace(req.TicketTitle), strings.TrimSpace(req.Chapter))
 	}

@@ -67,6 +67,8 @@ type OutreachDraftRequest struct {
 	RecipientName    string
 	Honorific        string
 	SeniorityNote    string
+	CurrentTime      string
+	UpcomingMeetings string
 	TicketTitle      string
 	TicketQuestion   string
 	Chapter          string
@@ -662,6 +664,18 @@ func (o *Orchestrator) HandleInboundEmail(ctx context.Context, msg email.Inbound
 		return o.handleInboundCalendarICS(ctx, msg.From, rawICS)
 	}
 
+	// Never reply to or queue email drafts for automated/no-reply senders (e.g. no-reply@otter.ai, calendar notifications).
+	if isAutomatedSender(msg.From) {
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			EventType:  "automated_email_ignored",
+			BeforeText: msg.From,
+			AfterText:  truncateRunes(msg.Subject, 200),
+			Decision:   "ignored_no_reply",
+		})
+		o.log.Info("archived automated/no-reply email without replying", "from", msg.From, "subject", msg.Subject)
+		return nil
+	}
+
 	check, err := o.gate.CheckContradiction(ctx, "", msg.Subject+" "+msg.Text)
 	if err != nil {
 		return err
@@ -965,6 +979,14 @@ func (o *Orchestrator) draftGapOutreach(ctx context.Context, user config.User, t
 		}
 	}
 
+	var upcomingCtx strings.Builder
+	if mtgs, err := o.store.ListMeetings(ctx, "scheduled"); err == nil {
+		now := time.Now().UTC()
+		for _, m := range resolveVisibleUpcomingMeetings(mtgs, now, 7*24*time.Hour) {
+			fmt.Fprintf(&upcomingCtx, "- %s at %s UTC\n", m.Summary, m.StartUTC.UTC().Format("2006-01-02 15:04"))
+		}
+	}
+
 	seniority := "working-level colleague"
 	if user.RequireAdminApproval {
 		seniority = "senior executive (extra respectful, brief, high-level tone)"
@@ -973,6 +995,8 @@ func (o *Orchestrator) draftGapOutreach(ctx context.Context, user config.User, t
 		RecipientName:    user.DisplayName,
 		Honorific:        user.Honorific,
 		SeniorityNote:    seniority,
+		CurrentTime:      time.Now().UTC().Format(time.RFC3339),
+		UpcomingMeetings: upcomingCtx.String(),
 		TicketTitle:      t.Title,
 		TicketQuestion:   t.Question,
 		Chapter:          t.Chapter,
@@ -1081,6 +1105,32 @@ func buildOutreachMarkup(refID string, options []string) *telegram.InlineKeyboar
 		{Text: "7일 알림 끄기", CallbackData: "mute7d"},
 	})
 	return &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func isAutomatedSender(from string) bool {
+	addr := strings.ToLower(strings.TrimSpace(from))
+	if idx := strings.IndexByte(addr, '<'); idx >= 0 {
+		if end := strings.IndexByte(addr[idx:], '>'); end > 0 {
+			addr = strings.TrimSpace(addr[idx+1 : idx+end])
+		}
+	}
+	at := strings.IndexByte(addr, '@')
+	if at <= 0 {
+		return false
+	}
+	local := addr[:at]
+	automatedTokens := []string{
+		"no-reply", "noreply", "donotreply", "do-not-reply", "do_not_reply",
+		"mailer-daemon", "postmaster", "bounce", "bounces", "automated",
+		"notifications", "notification", "calendar-notification", "drive-shares-noreply",
+		"updates-noreply", "auto-confirm", "alert", "alerts",
+	}
+	for _, tok := range automatedTokens {
+		if local == tok || strings.Contains(local, tok) {
+			return true
+		}
+	}
+	return false
 }
 
 func isPendingChoice(choice string) bool {
