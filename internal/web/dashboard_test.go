@@ -17,17 +17,19 @@ import (
 )
 
 type fakeSender struct {
-	pol  *policy.Engine
-	sent []policy.TelegramRequest
+	pol     *policy.Engine
+	sent    []policy.TelegramRequest
+	markups []*telegram.InlineKeyboardMarkup
 }
 
-func (f *fakeSender) SendMessage(ctx context.Context, req policy.TelegramRequest, _ *telegram.InlineKeyboardMarkup) (policy.Decision, error) {
+func (f *fakeSender) SendMessage(ctx context.Context, req policy.TelegramRequest, markup *telegram.InlineKeyboardMarkup) (policy.Decision, error) {
 	dec, err := f.pol.CheckTelegramSend(ctx, req)
 	if err != nil {
 		return dec, err
 	}
 	if dec.Allow {
 		f.sent = append(f.sent, req)
+		f.markups = append(f.markups, markup)
 	}
 	return dec, nil
 }
@@ -148,13 +150,14 @@ func TestDashboardAuthRenderApproveEditAndRejectWithReason(t *testing.T) {
 		t.Fatalf("expected 303 after redraft, got %d", recRedraft.Code)
 	}
 
-	// 6. Approve with edited body sends the polished text to recipient 10002.
+	// 6. Approve with edited body and custom options sends the polished text plus inline buttons to recipient 10002.
 	okForm := url.Values{
-		"csrf":   {dash.csrfToken()},
-		"id":     {aprApproveID},
-		"action": {"approve"},
-		"body":   {"Polished polite message for Bob."},
-		"reason": {"Polished tone before sending"},
+		"csrf":    {dash.csrfToken()},
+		"id":      {aprApproveID},
+		"action":  {"approve"},
+		"body":    {"Polished polite message for Bob."},
+		"options": {"Direct wire OK\nNeed to check"},
+		"reason":  {"Polished tone before sending"},
 	}
 	reqApprove := httptest.NewRequest(http.MethodPost, "/approvals/decide", strings.NewReader(okForm.Encode()))
 	reqApprove.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -166,6 +169,9 @@ func TestDashboardAuthRenderApproveEditAndRejectWithReason(t *testing.T) {
 	}
 	if len(tg.sent) != 1 || tg.sent[0].Text != "Polished polite message for Bob." {
 		t.Fatalf("expected edited message sent to Telegram, got %+v", tg.sent)
+	}
+	if len(tg.markups) != 1 || tg.markups[0] == nil || len(tg.markups[0].InlineKeyboard) != 3 || tg.markups[0].InlineKeyboard[0][0].Text != "Direct wire OK" {
+		t.Fatalf("expected custom one-tap inline buttons attached, got %+v", tg.markups)
 	}
 
 	// 6. Reject with reason persists decision_reason and stores a private working-memory feedback note.

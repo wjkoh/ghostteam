@@ -93,6 +93,10 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 					_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"book_patches\":[{\"chapter\":\"04-rails\",\"risk\":\"low\",\"citation\":\"Meeting dec16\",\"new_text\":\"Direct wire confirmed.\",\"summary\":\"Record direct wire\"}],\"private_notes\":[{\"sensitivity\":\"working_draft\",\"chapter_hint\":\"04-rails\",\"content\":\"Early fee rumor\"}],\"new_goals\":[\"Confirm custody fee schedule\"]}"}]}}]}`))
 					return
 				}
+				if gc["responseMimeType"] == "application/json" {
+					_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"message\":\"Hi Bob, quick check on direct wire rules. Tap a choice below!\",\"options\":[\"Direct wire OK\",\"Pre-reg required\",\"Need to check\"]}"}]}}]}`))
+					return
+				}
 			}
 			if strings.Contains(string(rawBytes), `"inlineData"`) {
 				_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"internal thought","thought":true},{"text":"다음 주 화요일에 송금 절차 확정됩니다."}]}}]}`))
@@ -227,15 +231,15 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 		t.Fatalf("CompileKnowledge failed: res=%+v err=%v", cRes, err)
 	}
 
-	// 10. DraftOutreach generates natural bounded message without ticket tags.
+	// 10. DraftOutreach generates natural bounded message and 3 one-tap options without ticket tags.
 	draft, err := synth.DraftOutreach(ctx, orchestrator.OutreachDraftRequest{
 		RecipientName:  "Bob Jones",
 		Honorific:      "Bob",
 		TicketTitle:    "Wire Rules",
 		TicketQuestion: "Can the bank wire directly?",
 	}, 200)
-	if err != nil || draft == "" || utf8.RuneCountInString(draft) > 200 {
-		t.Fatalf("DraftOutreach failed: %q err=%v", draft, err)
+	if err != nil || draft.Message == "" || utf8.RuneCountInString(draft.Message) > 200 || len(draft.Options) != 3 {
+		t.Fatalf("DraftOutreach failed: %+v err=%v", draft, err)
 	}
 }
 

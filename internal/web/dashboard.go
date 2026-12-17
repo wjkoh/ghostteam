@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -100,6 +101,8 @@ type approvalView struct {
 	Recipient      string
 	TicketID       string
 	Body           string
+	Options        []string
+	OptionsText    string
 	Status         string
 	DecisionReason string
 	CreatedLabel   string
@@ -264,7 +267,15 @@ func (d *Dashboard) handleDecide(w http.ResponseWriter, r *http.Request) {
 	}
 
 	adminID, _ := d.primaryAdmin(r.Context())
-	decided, err := d.orch.ReviewApproval(r.Context(), aprID, action, editedBody, reason, adminID)
+	var editedOpts []string
+	if rawOpts := strings.TrimSpace(r.FormValue("options")); rawOpts != "" {
+		for _, line := range strings.Split(rawOpts, "\n") {
+			if t := strings.TrimSpace(line); t != "" {
+				editedOpts = append(editedOpts, t)
+			}
+		}
+	}
+	decided, err := d.orch.ReviewApprovalWithOptions(r.Context(), aprID, action, editedBody, editedOpts, reason, adminID)
 	if err != nil {
 		http.Redirect(w, r, "/?err="+url.QueryEscape(fmt.Sprintf("%s failed: %v", aprID, err)), http.StatusSeeOther)
 		return
@@ -360,6 +371,13 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 	if a.DecidedAt != nil {
 		decidedLabel = a.DecidedAt.In(loc).Format("Jan 02, 3:04 PM MST")
 	}
+	var opts []string
+	if a.Kind == "proactive_dm" {
+		var meta orchestrator.ProactiveDMMeta
+		if json.Unmarshal([]byte(a.MetadataJSON), &meta) == nil && len(meta.Options) > 0 {
+			opts = meta.Options
+		}
+	}
 	return approvalView{
 		ID:             a.ID,
 		KindLabel:      kindLabel,
@@ -367,6 +385,8 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		Recipient:      recipient,
 		TicketID:       a.TicketID,
 		Body:           a.Body,
+		Options:        opts,
+		OptionsText:    strings.Join(opts, "\n"),
 		Status:         a.Status,
 		DecisionReason: a.DecisionReason,
 		CreatedLabel:   a.CreatedAt.In(loc).Format("Jan 02, 3:04 PM MST"),
@@ -468,6 +488,14 @@ const dashboardHTML = `<!doctype html>
         <label>{{if .Editable}}Draft Message (editable before sending){{else}}Proposed Action{{end}}</label>
         {{if .Editable}}
           <textarea name="body">{{.Body}}</textarea>
+          <label>One-Tap Telegram Reply Buttons (one option per line; "7일 알림 끄기" added automatically)</label>
+          {{if .Options}}
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">
+            {{range .Options}}<span class="pill kind">{{.}}</span>{{end}}
+            <span class="pill" style="background:#f1f5f9;color:#475569">7일 알림 끄기</span>
+          </div>
+          {{end}}
+          <textarea name="options" style="min-height:76px;font-size:14px" placeholder="Option 1&#10;Option 2&#10;Option 3">{{.OptionsText}}</textarea>
         {{else}}
           <div class="readonly-body">{{.Body}}</div>
         {{end}}

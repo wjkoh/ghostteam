@@ -631,10 +631,18 @@ func (s *Store) DecideApproval(ctx context.Context, id, status string, decidedBy
 	return s.DecideApprovalWithReason(ctx, id, status, decidedBy, "", "")
 }
 
-func (s *Store) UpdateApprovalBody(ctx context.Context, id, body string) error {
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE approvals SET body=? WHERE id=? AND status='pending'
-	`, body, id)
+func (s *Store) UpdateApprovalDraft(ctx context.Context, id, body, metadataJSON string) error {
+	var res sql.Result
+	var err error
+	if metadataJSON != "" {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE approvals SET body=?, metadata_json=? WHERE id=? AND status='pending'
+		`, body, metadataJSON, id)
+	} else {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE approvals SET body=? WHERE id=? AND status='pending'
+		`, body, id)
+	}
 	if err != nil {
 		return err
 	}
@@ -646,18 +654,21 @@ func (s *Store) UpdateApprovalBody(ctx context.Context, id, body string) error {
 }
 
 func (s *Store) DecideApprovalWithReason(ctx context.Context, id, status string, decidedBy int64, editedBody, reason string) error {
+	return s.DecideApprovalFull(ctx, id, status, decidedBy, editedBody, "", reason)
+}
+
+func (s *Store) DecideApprovalFull(ctx context.Context, id, status string, decidedBy int64, editedBody, metadataJSON, reason string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	var res sql.Result
-	var err error
-	if editedBody != "" {
-		res, err = s.db.ExecContext(ctx, `
-			UPDATE approvals SET status=?, decided_by=?, decision_reason=?, body=?, decided_at=? WHERE id=? AND status='pending'
-		`, status, decidedBy, reason, editedBody, now, id)
-	} else {
-		res, err = s.db.ExecContext(ctx, `
-			UPDATE approvals SET status=?, decided_by=?, decision_reason=?, decided_at=? WHERE id=? AND status='pending'
-		`, status, decidedBy, reason, now, id)
-	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE approvals SET
+			status=?,
+			decided_by=?,
+			decision_reason=?,
+			body=CASE WHEN ? != '' THEN ? ELSE body END,
+			metadata_json=CASE WHEN ? != '' THEN ? ELSE metadata_json END,
+			decided_at=?
+		WHERE id=? AND status='pending'
+	`, status, decidedBy, reason, editedBody, editedBody, metadataJSON, metadataJSON, now, id)
 	if err != nil {
 		return err
 	}

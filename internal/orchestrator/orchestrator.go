@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -76,10 +77,20 @@ type OutreachDraftRequest struct {
 	ExtraGuidance    string
 }
 
+type OutreachDraftResult struct {
+	Message string   `json:"message"`
+	Options []string `json:"options"`
+}
+
+// ProactiveDMMeta stores the fixed one-tap Telegram inline button options for a proactive_dm approval.
+type ProactiveDMMeta struct {
+	Options []string `json:"options,omitempty"`
+}
+
 type Synthesizer interface {
 	SummarizeEmail(ctx context.Context, msg email.InboundEmail, maxChars int) (string, error)
 	SummarizeMeeting(ctx context.Context, req MeetingSummaryRequest, maxChars int) (string, error)
-	DraftOutreach(ctx context.Context, req OutreachDraftRequest, maxChars int) (string, error)
+	DraftOutreach(ctx context.Context, req OutreachDraftRequest, maxChars int) (OutreachDraftResult, error)
 	TranscribeVoice(ctx context.Context, audio []byte, mimeType string) (string, error)
 	ReplyDM(ctx context.Context, req DMReplyRequest, maxChars int) (string, error)
 }
@@ -134,13 +145,16 @@ func (s TemplateSynthesizer) ReplyDM(_ context.Context, req DMReplyRequest, maxC
 	return truncateRunes(fmt.Sprintf("Recorded. Full context log: %s", url), maxChars), nil
 }
 
-func (s TemplateSynthesizer) DraftOutreach(_ context.Context, req OutreachDraftRequest, maxChars int) (string, error) {
+func (s TemplateSynthesizer) DraftOutreach(_ context.Context, req OutreachDraftRequest, maxChars int) (OutreachDraftResult, error) {
 	prefix := strings.TrimSpace(req.Honorific)
 	if prefix == "" {
 		prefix = strings.TrimSpace(req.RecipientName)
 	}
 	msg := fmt.Sprintf("%s, %s", prefix, strings.TrimSpace(req.TicketQuestion))
-	return truncateRunes(strings.TrimSpace(msg), maxChars), nil
+	return OutreachDraftResult{
+		Message: truncateRunes(strings.TrimSpace(msg), maxChars),
+		Options: []string{"확인 완료", "추가 확인 필요"},
+	}, nil
 }
 
 func (s TemplateSynthesizer) SummarizeMeeting(_ context.Context, req MeetingSummaryRequest, maxChars int) (string, error) {
@@ -603,38 +617,30 @@ func (o *Orchestrator) DispatchGapQuestion(ctx context.Context, ticketID string,
 		_, _ = o.book.Search(ctx, t.Title)
 	}
 
-	prompt := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
-	markup := &telegram.InlineKeyboardMarkup{
-		InlineKeyboard: [][]telegram.InlineKeyboardButton{
-			{
-				{Text: "확인 완료", CallbackData: "ans:" + t.ID + ":confirmed"},
-				{Text: "추가 확인 필요", CallbackData: "ans:" + t.ID + ":needs_check"},
-			},
-			{
-				{Text: "7일 알림 끄기", CallbackData: "mute7d"},
-			},
-		},
-	}
+	draft := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
+	markup := buildOutreachMarkup("t:"+t.ID, draft.Options)
 
 	dec, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 		ChatID: targetUserID,
 		Kind:   policy.KindProactiveQuestion,
-		Text:   prompt,
+		Text:   draft.Message,
 	}, markup)
 	if err != nil {
 		return "", err
 	}
 	if dec.RequireApproval {
+		metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
 		aprID, err := o.store.CreateApproval(ctx, store.Approval{
 			Kind:         "proactive_dm",
 			TargetUserID: targetUserID,
 			TicketID:     t.ID,
-			Body:         prompt,
+			Body:         draft.Message,
+			MetadataJSON: string(metaBytes),
 		})
 		if err != nil {
 			return "", err
 		}
-		o.notifyAdminsApproval(ctx, aprID, user.DisplayName, prompt)
+		o.notifyAdminsApproval(ctx, aprID, user.DisplayName, draft.Message)
 		return "queued_approval:" + aprID, nil
 	}
 
@@ -712,6 +718,54 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 		return nil
 	}
 
+	if strings.HasPrefix(data, "opt:") {
+		parts := strings.SplitN(data, ":", 3)
+		if len(parts) == 3 {
+			refID, idxStr := parts[1], parts[2]
+			idx, idxErr := strconv.Atoi(idxStr)
+			if idxErr == nil && idx >= 0 {
+				var ticketID, promptBody, chosen string
+				if apr, aErr := o.store.GetApproval(ctx, refID); aErr == nil {
+					ticketID = apr.TicketID
+					promptBody = apr.Body
+					opts := parseProactiveDMOptions(apr.MetadataJSON)
+					if idx < len(opts) {
+						chosen = opts[idx]
+					}
+				} else if strings.HasPrefix(refID, "t:") {
+					ticketID = strings.TrimPrefix(refID, "t:")
+					defaults := []string{"확인 완료", "추가 확인 필요"}
+					if idx < len(defaults) {
+						chosen = defaults[idx]
+					}
+				}
+				if chosen != "" {
+					_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+						TicketID:   ticketID,
+						ActorID:    user.TelegramID,
+						EventType:  "inline_option_answer",
+						BeforeText: promptBody,
+						AfterText:  chosen,
+						Decision:   chosen,
+					})
+					if check, cErr := o.gate.CheckContradiction(ctx, "", chosen); cErr == nil && check.Conflict {
+						_ = o.escalateConflict(ctx, user, ticketID, fmt.Sprintf("%s selected: %s", user.DisplayName, chosen), check.Reason)
+						_ = o.tg.AnswerCallback(ctx, cb.ID, "응답을 기록하고 관리자에게 확인을 요청했습니다.")
+						return nil
+					}
+					if ticketID != "" && !isPendingChoice(chosen) {
+						_ = o.store.UpdateTicketStatus(ctx, ticketID, "resolved", fmt.Sprintf("%s selected: %s", user.DisplayName, chosen))
+					}
+					_, _ = o.CompileAndApply(ctx, "telegram_option_reply", refID, user.TelegramID, ticketID, fmt.Sprintf("%s answered %q to question: %s", user.DisplayName, chosen, promptBody))
+					_ = o.tg.AnswerCallback(ctx, cb.ID, "기록되었습니다: "+chosen)
+					return nil
+				}
+			}
+		}
+		_ = o.tg.AnswerCallback(ctx, cb.ID, "응답이 기록되었습니다.")
+		return nil
+	}
+
 	if strings.HasPrefix(data, "ans:") {
 		parts := strings.SplitN(data, ":", 3)
 		if len(parts) == 3 {
@@ -758,6 +812,12 @@ func (o *Orchestrator) escalateConflict(ctx context.Context, user config.User, t
 // ReviewApproval approves or rejects a pending approval with optional edited message body and feedback reason.
 // Shared by both Telegram inline callbacks and the web approval dashboard so every action stays policy-gated.
 func (o *Orchestrator) ReviewApproval(ctx context.Context, aprID, action, editedBody, reason string, actorID int64) (store.Approval, error) {
+	return o.ReviewApprovalWithOptions(ctx, aprID, action, editedBody, nil, reason, actorID)
+}
+
+// ReviewApprovalWithOptions approves or rejects a pending approval, updating both edited message body
+// and custom one-tap button options before dispatching approved proactive DMs.
+func (o *Orchestrator) ReviewApprovalWithOptions(ctx context.Context, aprID, action, editedBody string, editedOptions []string, reason string, actorID int64) (store.Approval, error) {
 	apr, err := o.store.GetApproval(ctx, aprID)
 	if err != nil {
 		return store.Approval{}, err
@@ -768,7 +828,19 @@ func (o *Orchestrator) ReviewApproval(ctx context.Context, aprID, action, edited
 	}
 	editedBody = strings.TrimSpace(editedBody)
 	reason = strings.TrimSpace(reason)
-	if err := o.store.DecideApprovalWithReason(ctx, aprID, status, actorID, editedBody, reason); err != nil {
+
+	metaOverride := ""
+	if apr.Kind == "proactive_dm" && len(editedOptions) > 0 {
+		cleanOpts := sanitizeOptions(editedOptions)
+		if len(cleanOpts) > 0 {
+			if b, mErr := json.Marshal(ProactiveDMMeta{Options: cleanOpts}); mErr == nil {
+				metaOverride = string(b)
+				apr.MetadataJSON = metaOverride
+			}
+		}
+	}
+
+	if err := o.store.DecideApprovalFull(ctx, aprID, status, actorID, editedBody, metaOverride, reason); err != nil {
 		return store.Approval{}, err
 	}
 	if editedBody != "" {
@@ -804,12 +876,14 @@ func (o *Orchestrator) ReviewApproval(ctx context.Context, aprID, action, edited
 
 	switch {
 	case status == "approved" && apr.Kind == "proactive_dm":
+		opts := parseProactiveDMOptions(apr.MetadataJSON)
+		markup := buildOutreachMarkup(apr.ID, opts)
 		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 			ChatID:          apr.TargetUserID,
 			Kind:            policy.KindProactiveQuestion,
 			Text:            apr.Body,
 			AdminPreApprove: true,
-		}, nil)
+		}, markup)
 		if err != nil {
 			return apr, err
 		}
@@ -862,7 +936,7 @@ func (o *Orchestrator) notifyAdminsApproval(ctx context.Context, aprID, subject,
 	}
 }
 
-func (o *Orchestrator) draftGapOutreach(ctx context.Context, user config.User, t store.Ticket, scoutFindings, extraGuidance string) string {
+func (o *Orchestrator) draftGapOutreach(ctx context.Context, user config.User, t store.Ticket, scoutFindings, extraGuidance string) OutreachDraftResult {
 	var gb string
 	if o.book != nil {
 		if res, err := o.book.Search(ctx, t.Title); err == nil && strings.TrimSpace(res) != "" {
@@ -908,15 +982,25 @@ func (o *Orchestrator) draftGapOutreach(ctx context.Context, user config.User, t
 		AdminFeedback:    fbCtx.String(),
 		ExtraGuidance:    strings.TrimSpace(extraGuidance),
 	}, o.wl.MaxTelegramChars)
-	if err != nil || strings.TrimSpace(draft) == "" {
+	if err != nil || strings.TrimSpace(draft.Message) == "" {
 		o.log.Warn("outreach draft synthesis fallback", "ticket", t.ID, "err", err)
-		return formatQuestion(user, t, o.wl.MaxTelegramChars)
+		return OutreachDraftResult{
+			Message: formatQuestion(user, t, o.wl.MaxTelegramChars),
+			Options: []string{"확인 완료", "추가 확인 필요"},
+		}
 	}
-	return truncateRunes(strings.TrimSpace(draft), o.wl.MaxTelegramChars)
+	opts := sanitizeOptions(draft.Options)
+	if len(opts) == 0 {
+		opts = []string{"확인 완료", "추가 확인 필요"}
+	}
+	return OutreachDraftResult{
+		Message: truncateRunes(strings.TrimSpace(draft.Message), o.wl.MaxTelegramChars),
+		Options: opts,
+	}
 }
 
-// RedraftApproval regenerates a pending proactive_dm approval draft using gemini-4-neon,
-// grounded in live Ghostbook context, recent meetings, and optional admin guidance.
+// RedraftApproval regenerates a pending proactive_dm approval draft and one-tap button options
+// using gemini-4-neon, grounded in live Ghostbook context, recent meetings, and optional admin guidance.
 func (o *Orchestrator) RedraftApproval(ctx context.Context, aprID, extraGuidance string) (store.Approval, error) {
 	apr, err := o.store.GetApproval(ctx, aprID)
 	if err != nil {
@@ -943,11 +1027,70 @@ func (o *Orchestrator) RedraftApproval(ctx context.Context, aprID, extraGuidance
 		ticket.Title = apr.TicketID
 	}
 	draft := o.draftGapOutreach(ctx, user, ticket, "", extraGuidance)
-	if err := o.store.UpdateApprovalBody(ctx, apr.ID, draft); err != nil {
+	metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
+	if err := o.store.UpdateApprovalDraft(ctx, apr.ID, draft.Message, string(metaBytes)); err != nil {
 		return apr, err
 	}
-	apr.Body = draft
+	apr.Body = draft.Message
+	apr.MetadataJSON = string(metaBytes)
 	return apr, nil
+}
+
+func sanitizeOptions(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{})
+	for _, raw := range in {
+		t := truncateRunes(strings.TrimSpace(raw), 32)
+		if t == "" {
+			continue
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
+}
+
+func parseProactiveDMOptions(metaJSON string) []string {
+	var meta ProactiveDMMeta
+	if err := json.Unmarshal([]byte(metaJSON), &meta); err == nil {
+		if opts := sanitizeOptions(meta.Options); len(opts) > 0 {
+			return opts
+		}
+	}
+	return []string{"확인 완료", "추가 확인 필요"}
+}
+
+func buildOutreachMarkup(refID string, options []string) *telegram.InlineKeyboardMarkup {
+	opts := sanitizeOptions(options)
+	if len(opts) == 0 {
+		opts = []string{"확인 완료", "추가 확인 필요"}
+	}
+	rows := make([][]telegram.InlineKeyboardButton, 0, len(opts)+1)
+	for i, label := range opts {
+		rows = append(rows, []telegram.InlineKeyboardButton{
+			{Text: label, CallbackData: fmt.Sprintf("opt:%s:%d", refID, i)},
+		})
+	}
+	rows = append(rows, []telegram.InlineKeyboardButton{
+		{Text: "7일 알림 끄기", CallbackData: "mute7d"},
+	})
+	return &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func isPendingChoice(choice string) bool {
+	lower := strings.ToLower(strings.TrimSpace(choice))
+	for _, kw := range []string{"확인 중", "추가 확인", "추후", "later", "need to check", "pending"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func formatQuestion(user config.User, t store.Ticket, maxChars int) string {

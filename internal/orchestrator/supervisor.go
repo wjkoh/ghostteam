@@ -509,14 +509,16 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 			if user, ok := o.wl.LookupUser(targetID); ok && user.Tier != config.TierNeverDM && user.Tier != config.TierPilotAdmin {
 				hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "proactive_dm", t.ID)
 				if !hasPending {
-					prompt := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
+					draft := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
+					metaBytes, _ := json.Marshal(ProactiveDMMeta{Options: draft.Options})
 					if aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
 						Kind:         "proactive_dm",
 						TargetUserID: targetID,
 						TicketID:     t.ID,
-						Body:         prompt,
+						Body:         draft.Message,
+						MetadataJSON: string(metaBytes),
 					}); aErr == nil {
-						o.notifyAdminsApproval(ctx, aprID, "Outreach Draft -> "+user.DisplayName, prompt)
+						o.notifyAdminsApproval(ctx, aprID, "Outreach Draft -> "+user.DisplayName, draft.Message)
 						queuedApprovals++
 						nextStatus = "blocked_human"
 					}

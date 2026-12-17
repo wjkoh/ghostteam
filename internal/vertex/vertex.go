@@ -537,25 +537,27 @@ func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyReque
 	return truncateRunes(strings.TrimSpace(out), maxChars), nil
 }
 
-// DraftOutreach writes a natural, polite, context-aware Telegram DM draft for a teammate
-// grounded in Master Book context, Scout findings, recent meetings, and prior admin feedback.
-func (s *Synthesizer) DraftOutreach(ctx context.Context, req orchestrator.OutreachDraftRequest, maxChars int) (string, error) {
+// DraftOutreach writes a natural, polite, context-aware Telegram DM draft plus 3 tailored one-tap
+// multiple-choice button options grounded in Master Book context, Scout findings, recent meetings, and admin feedback.
+func (s *Synthesizer) DraftOutreach(ctx context.Context, req orchestrator.OutreachDraftRequest, maxChars int) (orchestrator.OutreachDraftResult, error) {
 	if s.client == nil {
-		return "", ErrNotConfigured
+		return orchestrator.OutreachDraftResult{}, ErrNotConfigured
 	}
 	if maxChars <= 0 {
 		maxChars = 200
 	}
 	sysPrompt := fmt.Sprintf(
-		"You are drafting a short, natural, polite Telegram DM from an internal AI project assistant to a teammate. "+
+		"You are drafting a short, natural, polite Telegram DM plus 3 fixed one-tap multiple-choice reply buttons from an internal AI project assistant to a teammate. "+
 			"Match the exact language of the question (natural Korean business etiquette with proper honorifics when Korean; crisp executive English when English). "+
 			"Rules: "+
 			"1) Open warmly with the recipient's honorific (e.g. '안녕하세요, OO 과장님/소장님.'). "+
 			"2) Give brief context showing we already reviewed existing project notes, then ask ONE crisp, concrete question. "+
-			"3) End with a light, low-friction invitation to reply briefly by text or voice note. "+
+			"3) Mention they can simply tap one of the buttons below or leave a quick voice/text note. "+
 			"4) NEVER include internal ticket codes like [T1-001], markdown asterisks, bullet lists, quotes, or robotic boilerplate. "+
-			"5) Honor any past admin feedback or extra guidance strictly. "+
-			"6) Keep the entire message strictly under %d characters (plain text, 2 to 3 natural sentences).",
+			"5) Provide 3 concrete, mutually clear one-tap button labels in `options` (each <= 20 chars, in the same language, e.g. two specific substantive answers plus one '확인 후 회신' / 'Need to check' option). "+
+			"6) Honor any past admin feedback or extra guidance strictly. "+
+			"7) Keep `message` strictly under %d characters. "+
+			"Respond ONLY with JSON: {\"message\": \"string\", \"options\": [\"opt1\", \"opt2\", \"opt3\"]}.",
 		maxChars,
 	)
 	var b strings.Builder
@@ -580,11 +582,29 @@ func (s *Synthesizer) DraftOutreach(ctx context.Context, req orchestrator.Outrea
 		fmt.Fprintf(&b, "\nSpecific guidance for this draft:\n%s\n", strings.TrimSpace(req.ExtraGuidance))
 	}
 
-	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	raw, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, true)
 	if err != nil {
-		return "", err
+		return orchestrator.OutreachDraftResult{}, err
 	}
-	return truncateRunes(strings.TrimSpace(out), maxChars), nil
+	var parsed orchestrator.OutreachDraftResult
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		// Graceful fallback if model returned plain text instead of JSON.
+		return orchestrator.OutreachDraftResult{
+			Message: truncateRunes(strings.TrimSpace(raw), maxChars),
+		}, nil
+	}
+	parsed.Message = truncateRunes(strings.TrimSpace(parsed.Message), maxChars)
+	cleanOpts := make([]string, 0, len(parsed.Options))
+	for _, opt := range parsed.Options {
+		if t := truncateRunes(strings.TrimSpace(opt), 32); t != "" {
+			cleanOpts = append(cleanOpts, t)
+		}
+		if len(cleanOpts) >= 4 {
+			break
+		}
+	}
+	parsed.Options = cleanOpts
+	return parsed, nil
 }
 
 // SummarizeMeeting generates a concise Telegram HTML recap of a completed meeting grounded in its
