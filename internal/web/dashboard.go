@@ -182,6 +182,8 @@ type activityView struct {
 	Title      string
 	Detail     string
 	Decision   string
+	LinkURL    string
+	LinkLabel  string
 	TimeLabel  string
 }
 
@@ -709,6 +711,7 @@ func toActivityView(tr store.Trajectory, loc *time.Location) activityView {
 	if !tr.CreatedAt.IsZero() {
 		timeLabel = tr.CreatedAt.In(loc).Format("Jan 02, 3:04 PM MST")
 	}
+	linkURL, linkLabel := extractActivityLink(tr.AfterText)
 	return activityView{
 		FromRole:   fromRole,
 		ToRole:     toRole,
@@ -716,8 +719,19 @@ func toActivityView(tr store.Trajectory, loc *time.Location) activityView {
 		Title:      title,
 		Detail:     detail,
 		Decision:   strings.TrimSpace(tr.Decision),
+		LinkURL:    linkURL,
+		LinkLabel:  linkLabel,
 		TimeLabel:  timeLabel,
 	}
+}
+
+var activityGHPRRe = regexp.MustCompile(`https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+`)
+
+func extractActivityLink(text string) (string, string) {
+	if u := activityGHPRRe.FindString(text); u != "" {
+		return u, "Open Pull Request on GitHub"
+	}
+	return "", ""
 }
 
 //go:embed templates/dashboard.html

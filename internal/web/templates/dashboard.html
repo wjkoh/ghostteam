@@ -207,6 +207,7 @@
         <span style="font-size:12px;color:var(--muted);white-space:nowrap">{{.TimeLabel}}</span>
       </div>
       {{if .Detail}}<div style="font-size:13px;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.45">{{.Detail}}</div>{{end}}
+      {{if .LinkURL}}<div style="margin-top:6px"><a href="{{.LinkURL}}" target="_blank" rel="noopener" style="display:inline-block;font-size:12px;font-weight:600;color:#0f5132;background:#d1e7dd;padding:4px 10px;border-radius:999px;text-decoration:none">{{.LinkLabel}} &rarr;</a></div>{{end}}
       {{if .Decision}}<div style="font-size:12px;color:var(--muted);margin-top:4px;overflow-wrap:anywhere">Outcome: <code>{{.Decision}}</code></div>{{end}}
     </div>
     {{end}}

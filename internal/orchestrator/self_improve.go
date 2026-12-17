@@ -118,9 +118,6 @@ func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now tim
 	if len(proposals) == 0 {
 		return res, nil
 	}
-	if len(proposals) > 3 {
-		proposals = proposals[:3]
-	}
 
 	minScore := o.wl.SelfImproveMinScore
 	if minScore <= 0 || minScore > 1 {
@@ -142,6 +139,9 @@ func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now tim
 	}
 
 	for _, prop := range proposals {
+		if res.ProposalsEvaluated >= 3 {
+			break
+		}
 		repo := strings.TrimSpace(prop.Repo)
 		title := strings.TrimSpace(prop.Title)
 		if repo == "" || title == "" || !o.isAllowedSelfImproveRepo(repo) {
@@ -149,6 +149,13 @@ func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now tim
 		}
 		propHash := selfImproveProposalKey(repo, title)
 		if seen, ok, _ := o.store.GetRuntimeValue(ctx, propHash); ok && seen != "" {
+			continue
+		}
+		// Per-repo deduplication before LLM scoring: skip duplicate proposals when an approval card or
+		// Cloud Run Draft PR job for the same repository is already pending or in flight ($0 LLM cost).
+		if o.hasActiveSelfImproveForRepo(ctx, repo) {
+			o.log.Info("self-improve proposal skipped; repo already has active proposal or in-flight draft PR",
+				"repo", repo, "title", title)
 			continue
 		}
 
@@ -161,9 +168,13 @@ func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now tim
 		res.ProposalsEvaluated++
 		scorecard := formatPersonaScorecard(eval)
 
-		// 1. Vetoed or low-value proposal -> drop silently into private working memory so it is never repeated.
+		// 1. Vetoed or below-bar proposal -> drop silently into private working memory so it is never repeated.
 		productScore := personaScore(eval.Reviews, "product_value", eval.AvgScore)
-		if eval.Vetoed || (eval.MinScore < 0.80 && !(productScore >= minScore && eval.NeedsHumanDecision)) {
+		minFloor := minScore - 0.07
+		if minFloor < 0.75 {
+			minFloor = 0.75
+		}
+		if eval.Vetoed || (eval.MinScore < minFloor && !(productScore >= minScore && eval.NeedsHumanDecision)) || (!eval.NeedsHumanDecision && eval.AvgScore < minScore) {
 			_ = o.store.SetRuntimeValue(ctx, propHash, "dropped:"+now.UTC().Format(time.RFC3339))
 			if _, nErr := o.store.CreatePrivateNote(ctx, store.PrivateNote{
 				OwnerUserID: primaryAdminID,
@@ -185,19 +196,19 @@ func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now tim
 			continue
 		}
 
-		// 2. High product value with strategic ambiguity or persona split -> ask team decision via Approval Inbox.
-		if eval.NeedsHumanDecision || eval.MinScore < minScore {
+		// 2. Genuine human product/UX direction call (needs_human_decision=true) -> ask team BEFORE coding.
+		if eval.NeedsHumanDecision {
 			question := strings.TrimSpace(eval.DecisionQuestion)
 			if question == "" {
 				question = fmt.Sprintf("[%s] %s 제안을 진행할지 방향 확인이 필요합니다.\n\n배경: %s\n\n검토 요약: %s", repo, title, truncateRunes(prop.ProblemEvidence, 160), truncateRunes(eval.Summary, 160))
 			}
 			opts := sanitizeOptions(eval.DecisionOptions)
 			if len(opts) < 2 {
-				opts = []string{"PR 진행 승인", "보류 후 추후 논의", "진행하지 않음"}
+				opts = []string{"Draft PR 진행", "보류 후 추후 논의", "진행하지 않음"}
 			}
 			metaBytes, _ := json.Marshal(ProactiveDMMeta{
 				Options:        opts,
-				Rationale:      fmt.Sprintf("Multi-persona panel split or strategic call on %s (min=%.2f avg=%.2f). %s", repo, eval.MinScore, eval.AvgScore, truncateRunes(eval.Summary, 180)),
+				Rationale:      fmt.Sprintf("Strategic product direction call on %s (min=%.2f avg=%.2f). %s", repo, eval.MinScore, eval.AvgScore, truncateRunes(eval.Summary, 180)),
 				RelevanceScore: eval.AvgScore,
 				SourceKind:     "self_improve_decision",
 				ShareTitle:     fmt.Sprintf("[%s] %s", repo, title),
@@ -224,9 +235,9 @@ func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now tim
 			continue
 		}
 
-		// 3. Unanimous high-confidence consensus (>= minScore across all 4 personas, zero vetoes, no ambiguity):
-		// In early approval-gated mode (self_improve_require_approval: true), queue a reviewable PR proposal card
-		// on the Approval Inbox first; otherwise dispatch Cloud Run worker autonomously (bounded by daily PR cap).
+		// 3. Technical fix with zero vetoes and strong panel consensus (avg >= minScore, min >= minFloor):
+		// In Draft-PR-First mode (self_improve_require_approval: false), dispatch Cloud Run to open a GitHub Draft PR
+		// on a feature branch (never pushing to main) and link the PR back once ready.
 		if prsToday >= maxPRsPerDay || o.cloudrun == nil {
 			o.log.Info("self-improve PR deferred by daily cap or worker availability",
 				"repo", repo, "title", title, "prs_today", prsToday, "cap", maxPRsPerDay)
@@ -278,14 +289,15 @@ func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now tim
 			ActorID:    primaryAdminID,
 			EventType:  "self_improve_pr_dispatched",
 			BeforeText: fmt.Sprintf("%s: %s", repo, title),
-			AfterText:  fmt.Sprintf("task=%s exec=%s\n%s", exec.TaskID, exec.Name, scorecard),
-			Decision:   fmt.Sprintf("dispatched:min=%.2f,avg=%.2f", eval.MinScore, eval.AvgScore),
+			AfterText:  fmt.Sprintf("task=%s branch=%s exec=%s\n%s", exec.TaskID, branchName, exec.Name, scorecard),
+			Decision:   fmt.Sprintf("draft_pr_dispatched:min=%.2f,avg=%.2f", eval.MinScore, eval.AvgScore),
 		})
 		o.notifyAdminsHTML(ctx, fmt.Sprintf(
-			"<b>Autonomous PR Dispatched</b>\n<i>Trigger: %s</i>\n\n<code>%s</code>\n• <b>%s</b>\n• Panel consensus: min %.2f, avg %.2f\n• Worker execution: <code>%s</code>",
+			"<b>Draft PR Worker Dispatched</b>\n<i>Trigger: %s</i>\n\n<code>%s</code>\n• <b>%s</b>\n• Branch: <code>%s</code>\n• Panel consensus: min %.2f, avg %.2f\n• Worker execution: <code>%s</code>",
 			html.EscapeString(prop.TriggerSource),
 			html.EscapeString(repo),
 			html.EscapeString(title),
+			html.EscapeString(branchName),
 			eval.MinScore,
 			eval.AvgScore,
 			html.EscapeString(exec.TaskID),
@@ -555,10 +567,31 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 	return nil
 }
 
+func (o *Orchestrator) hasActiveSelfImproveForRepo(ctx context.Context, repo string) bool {
+	ticketRef := "improve:" + strings.TrimSpace(repo)
+	if ok, _ := o.store.HasPendingApprovalForTicket(ctx, "self_improve_pr", ticketRef); ok {
+		return true
+	}
+	if ok, _ := o.store.HasPendingApprovalForTicket(ctx, "proactive_dm", ticketRef); ok {
+		return true
+	}
+	if raw, exists, _ := o.store.GetRuntimeValue(ctx, selfImprovePendingJobsKey); exists && strings.TrimSpace(raw) != "" {
+		var jobs []trackedWorkerJob
+		if json.Unmarshal([]byte(raw), &jobs) == nil {
+			for _, j := range jobs {
+				if strings.EqualFold(strings.TrimSpace(j.Repo), strings.TrimSpace(repo)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo string, prop ImprovementProposal, eval PersonaPanelEvaluation, scorecard string) (cloudrun.Execution, string, error) {
-	branchName := fmt.Sprintf("agent/auto-%d", time.Now().UTC().Unix())
+	branchName := fmt.Sprintf("agent/draft-%d", time.Now().UTC().Unix())
 	taskPrompt := fmt.Sprintf(
-		"Autonomous multi-persona self-improvement PR for repository https://github.com/%s.git.\n"+
+		"Autonomous multi-persona self-improvement DRAFT PR for repository https://github.com/%s.git.\n"+
 			"Title: %s\n"+
 			"Trigger source: %s\n"+
 			"Evidence: %s\n"+
@@ -569,9 +602,10 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 			"2) Create feature branch %s (NEVER commit or push to main).\n"+
 			"3) Implement the change cleanly with full unit tests and zero real PII, emails, tokens, or organization names.\n"+
 			"4) Run full repository verification (go vet, go test -race, static build or repo verify scripts) and verify green.\n"+
-			"5) Push branch %s and open a GitHub Pull Request including the multi-persona scorecard and test output in the PR body.",
+			"5) Push branch %s and open a GitHub DRAFT Pull Request (\"draft\": true via GitHub REST API POST https://api.github.com/repos/%s/pulls using Bearer ${GITHUB_TOKEN}) including the multi-persona scorecard and test output in the PR body.\n"+
+			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.",
 		repo, prop.Title, prop.TriggerSource, prop.ProblemEvidence, prop.ProposedChange,
-		eval.MinScore, eval.AvgScore, scorecard, repo, branchName, branchName,
+		eval.MinScore, eval.AvgScore, scorecard, repo, branchName, branchName, repo, repo,
 	)
 	payload, _ := json.Marshal(map[string]any{
 		"repo":      repo,

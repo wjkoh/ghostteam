@@ -81,7 +81,7 @@ func TestAutonomousSelfImprovementIdleGateApprovalGateAndAutonomousModes(t *test
 	if err != nil {
 		t.Fatalf("LoadWhitelist: %v", err)
 	}
-	wl.SelfImproveRepos = []string{"acme/ghostteam", "acme/demo-v0"}
+	wl.SelfImproveRepos = []string{"acme/ghostteam", "acme/ghostbook", "acme/demo-v0"}
 	wl.SelfImproveIntervalHours = 4
 	wl.SelfImproveMaxPRsPerDay = 2
 	wl.SelfImproveMinScore = 0.85
@@ -111,6 +111,14 @@ func TestAutonomousSelfImprovementIdleGateApprovalGateAndAutonomousModes(t *test
 				Risk:            "low",
 			},
 			{
+				Repo:            "acme/demo-v0",
+				Title:           "Duplicate reworded wire banner for same repo",
+				ProblemEvidence: "Same commit sha_v1",
+				ProposedChange:  "Should be deduplicated because acme/demo-v0 already has pending card.",
+				TriggerSource:   "Master Book commit sha_v1",
+				Risk:            "low",
+			},
+			{
 				Repo:            "acme/ghostteam",
 				Title:           "Risky unauthenticated endpoint",
 				ProblemEvidence: "Speculative shortcut",
@@ -119,7 +127,7 @@ func TestAutonomousSelfImprovementIdleGateApprovalGateAndAutonomousModes(t *test
 				Risk:            "high",
 			},
 			{
-				Repo:               "acme/demo-v0",
+				Repo:               "acme/ghostbook",
 				Title:              "Switch onboarding flow to multi-step wizard",
 				ProblemEvidence:    "Mixed team feedback on onboarding UX",
 				ProposedChange:     "Split onboarding into 4 pages",
@@ -181,7 +189,7 @@ func TestAutonomousSelfImprovementIdleGateApprovalGateAndAutonomousModes(t *test
 		t.Fatalf("RunAutonomousSelfImprovement t0: %v", err)
 	}
 	if r1.SkippedIdle || r1.ProposalsEvaluated != 3 || r1.DispatchedPRs != 0 || r1.DecisionCards != 2 || r1.DroppedSilent != 1 {
-		t.Fatalf("unexpected approval-gated result: %+v", r1)
+		t.Fatalf("unexpected approval-gated result (expected 3 evaluated, 1 deduped before eval, 2 queued, 1 dropped): %+v", r1)
 	}
 	if len(cr.dispatched) != 0 {
 		t.Fatalf("approval-gated mode must NOT auto-dispatch Cloud Run before admin approval, got %d", len(cr.dispatched))
@@ -242,7 +250,7 @@ func TestAutonomousSelfImprovementIdleGateApprovalGateAndAutonomousModes(t *test
 			Risk:            "low",
 		},
 		{
-			Repo:            "acme/demo-v0",
+			Repo:            "acme/ghostbook",
 			Title:           "Third proposal exceeding 2/day cap",
 			ProblemEvidence: "Master Book commit sha_v2",
 			ProposedChange:  "Should wait until next day.",

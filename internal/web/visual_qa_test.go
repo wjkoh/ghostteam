@@ -129,6 +129,12 @@ func TestDashboardVisualQAHeadlessChrome(t *testing.T) {
 	})
 
 	_, _ = st.RecordTrajectory(ctx, store.Trajectory{
+		EventType:  "self_improve_pr_completed",
+		BeforeText: "acme/demo-v0: Add direct wire validation banner",
+		AfterText:  "https://github.com/acme/demo-v0/pull/42 All unit tests green.",
+		Decision:   "ok",
+	})
+	_, _ = st.RecordTrajectory(ctx, store.Trajectory{
 		EventType:  "self_improve_pr_queued",
 		BeforeText: "acme/demo-v0: Add direct wire validation banner",
 		AfterText:  "- product_value: 0.92 — Direct UX gain\n- architect_security: 0.90 — Zero auth surface\n- simplicity_roi: 0.89 — Focused diff\n- strategic_alignment: 0.91 — Matches zero-custody",
