@@ -560,7 +560,7 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 		"repo":      repo,
 		"objective": taskPrompt,
 		"mode":      "self_improve_pr",
-		"max_turns": 24,
+		"max_turns": 36,
 	})
 	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 		Kind:        "agent_task",
@@ -646,7 +646,7 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 		"repo":      repo,
 		"objective": taskPrompt,
 		"mode":      "self_improve_pr",
-		"max_turns": 24,
+		"max_turns": 36,
 	})
 	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 		Kind:        "agent_task",

@@ -564,7 +564,7 @@ func (o *Orchestrator) dispatchPRFixRound(ctx context.Context, item trackedPRRev
 		"repo":      item.Repo,
 		"objective": taskPrompt,
 		"mode":      "self_improve_pr_fix",
-		"max_turns": 20,
+		"max_turns": 30,
 	})
 	_, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 		Kind:        "agent_task",
