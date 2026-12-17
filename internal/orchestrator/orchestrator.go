@@ -13,6 +13,7 @@ import (
 	"html"
 	"log/slog"
 	"math/big"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -402,15 +403,16 @@ func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.Use
 		fmt.Fprintf(&tb, "- [%s] (%s, chapter %s): %s\n", t.ID, t.Status, t.Chapter, t.Title)
 	}
 
-	meetings, _ := o.store.ListMeetings(ctx, "scheduled")
+	meetings, _ := o.store.ListMeetings(ctx, "")
 	loc := time.UTC
 	if user.Timezone != "" {
 		if loaded, err := time.LoadLocation(user.Timezone); err == nil {
 			loc = loaded
 		}
 	}
+	now := time.Now().UTC()
 	var mb strings.Builder
-	for _, m := range meetings {
+	for _, m := range resolveVisibleUpcomingMeetings(meetings, now, 14*24*time.Hour) {
 		fmt.Fprintf(&mb, "- %s at %s (%s)\n", m.Summary, m.StartUTC.In(loc).Format("2006-01-02 3:04 PM MST"), m.MeetingURL)
 	}
 
@@ -1695,4 +1697,73 @@ func extractSixDigitOTP(text string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// resolveVisibleUpcomingMeetings expands recurring series while suppressing any occurrence
+// overridden or cancelled by a RECURRENCE-ID exception, returning chronologically sorted upcoming meetings.
+func resolveVisibleUpcomingMeetings(all []store.Meeting, now time.Time, horizon time.Duration) []store.Meeting {
+	overridden := make(map[string]bool)
+	for _, m := range all {
+		if strings.Contains(m.UID, "#") {
+			overridden[m.UID] = true
+		}
+	}
+	endWindow := now.Add(horizon)
+	seen := make(map[string]bool)
+	var out []store.Meeting
+
+	for _, m := range all {
+		if m.Status != "scheduled" || m.RRule != "" {
+			continue
+		}
+		if !m.EndUTC.IsZero() && m.EndUTC.Before(now) {
+			continue
+		}
+		if m.StartUTC.After(endWindow) {
+			continue
+		}
+		if !strings.Contains(m.UID, "#") && !m.StartUTC.IsZero() {
+			if overridden[m.UID+"#"+m.StartUTC.UTC().Format("20060102T150405Z")] {
+				continue
+			}
+		}
+		key := m.UID + "|" + m.StartUTC.UTC().Format(time.RFC3339)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, m)
+		}
+	}
+
+	for _, m := range all {
+		if m.Status != "scheduled" || m.RRule == "" || strings.TrimSpace(m.RawICS) == "" {
+			continue
+		}
+		ev, err := calendar.ParseICS(m.RawICS)
+		if err != nil {
+			continue
+		}
+		for _, occ := range ev.ExpandOccurrences(now, endWindow) {
+			occKey := occ.InstanceKey()
+			if overridden[occKey] {
+				continue
+			}
+			key := occKey + "|" + occ.StartUTC.UTC().Format(time.RFC3339)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, store.Meeting{
+				UID:        occKey,
+				Summary:    m.Summary,
+				MeetingURL: m.MeetingURL,
+				StartUTC:   occ.StartUTC,
+				EndUTC:     occ.EndUTC,
+				Status:     "scheduled",
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].StartUTC.Before(out[j].StartUTC)
+	})
+	return out
 }
