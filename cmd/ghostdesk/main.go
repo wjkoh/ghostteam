@@ -316,6 +316,10 @@ func runServe(args []string) error {
 		logger.Info("resend receiving poller enabled (10s interval; set RESEND_WEBHOOK_SECRET to switch to push webhooks)", "address", wl.EmailAddress)
 	}
 
+	if recallClient != nil {
+		go scheduleRecurringMeetings(ctx, orch, logger)
+	}
+
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -367,6 +371,26 @@ func pollResend(ctx context.Context, cli *email.ResendClient, orch *orchestrator
 			log.Warn("resend receiving poll error", "err", err)
 		} else if n > 0 {
 			log.Info("resend receiving poll processed emails", "count", n)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func scheduleRecurringMeetings(ctx context.Context, orch *orchestrator.Orchestrator, log *slog.Logger) {
+	ticker := time.NewTicker(30 * time.Minute)
+	defer ticker.Stop()
+	for {
+		if n, err := orch.ScheduleUpcomingRecurringBots(ctx, time.Now().UTC(), 48*time.Hour); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Warn("recurring meeting scheduler error", "err", err)
+		} else if n > 0 {
+			log.Info("scheduled upcoming recurring meeting bots", "count", n)
 		}
 		select {
 		case <-ctx.Done():

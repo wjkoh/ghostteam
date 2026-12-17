@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wjkoh/ghostdesk/internal/builder"
 	"github.com/wjkoh/ghostdesk/internal/config"
@@ -811,5 +812,99 @@ func TestRecallJoinCommandCalendarAutoScheduleAndTranscriptWebhook(t *testing.T)
 	m, _ := st.Metrics(ctx)
 	if m.PendingApprovals != 1 {
 		t.Fatalf("expected 1 pending conflict escalation approval from meeting transcript, got %d", m.PendingApprovals)
+	}
+}
+
+func TestRecurringSeriesRespectsCancelledExceptionAndDeduplicates(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "rrule_orch.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	mail := &fakeMail{pol: pol}
+	rc := &fakeRecallClient{}
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		Email:     mail,
+		Recall:    rc,
+	})
+	ctx := context.Background()
+
+	// Cancel Dec 17 occurrence first (mirrors Google Calendar "Synced invitation" cancel).
+	cancelDec17 := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"VERSION:2.0",
+		"METHOD:CANCEL",
+		"BEGIN:VEVENT",
+		"UID:weekly-sync@example.com",
+		"RECURRENCE-ID;TZID=America/Los_Angeles:20261217T103000",
+		"DTSTART;TZID=America/Los_Angeles:20261217T103000",
+		"DTEND;TZID=America/Los_Angeles:20261217T120000",
+		"SUMMARY:Team Weekly",
+		"ORGANIZER:mailto:alice@example.com",
+		"END:VEVENT",
+		"END:VCALENDAR",
+	}, "\r\n")
+	if err := orch.HandleInboundEmail(ctx, email.InboundEmail{From: "alice@example.com", Text: cancelDec17}); err != nil {
+		t.Fatalf("cancelDec17: %v", err)
+	}
+
+	// Store recurring master whose initial DTSTART was in the past (Dec 1), running Mon/Wed/Thu.
+	masterICS := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"VERSION:2.0",
+		"METHOD:REQUEST",
+		"BEGIN:VEVENT",
+		"UID:weekly-sync@example.com",
+		"DTSTART;TZID=America/Los_Angeles:20261201T103000",
+		"DTEND;TZID=America/Los_Angeles:20261201T120000",
+		"RRULE:FREQ=WEEKLY;BYDAY=MO,WE,TH",
+		"SUMMARY:Team Weekly",
+		"DESCRIPTION:Join https://meet.google.com/aaa-bbbb-ccc",
+		"ORGANIZER:mailto:alice@example.com",
+		"ATTENDEE:mailto:desk@example.com",
+		"END:VEVENT",
+		"END:VCALENDAR",
+	}, "\r\n")
+	if err := st.UpsertMeeting(ctx, store.Meeting{
+		UID:            "weekly-sync@example.com",
+		Method:         "REQUEST",
+		RRule:          "FREQ=WEEKLY;BYDAY=MO,WE,TH",
+		Summary:        "Team Weekly",
+		OrganizerEmail: "alice@example.com",
+		MeetingURL:     "https://meet.google.com/aaa-bbbb-ccc",
+		StartUTC:       time.Date(2026, 12, 1, 18, 30, 0, 0, time.UTC),
+		EndUTC:         time.Date(2026, 12, 1, 20, 0, 0, 0, time.UTC),
+		Status:         "scheduled",
+		RSVPStatus:     "ACCEPTED",
+		RawICS:         masterICS,
+	}); err != nil {
+		t.Fatalf("UpsertMeeting master: %v", err)
+	}
+
+	// Run scheduler on Dec 17 00:00Z with 5-day horizon (Dec 17 cancelled, Dec 21 should be scheduled).
+	now := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	n1, err := orch.ScheduleUpcomingRecurringBots(ctx, now, 5*24*time.Hour)
+	if err != nil || n1 != 1 {
+		t.Fatalf("expected 1 upcoming bot (Dec 21, skipping cancelled Dec 17), got n1=%d err=%v bots=%+v", n1, err, rc.created)
+	}
+	if rc.created[0].JoinAt == nil || rc.created[0].JoinAt.Format("2006-01-02T15:04Z") != "2026-12-21T18:30Z" {
+		t.Fatalf("expected Dec 21 18:30Z join_at, got %+v", rc.created[0].JoinAt)
+	}
+
+	// Re-running scheduler is 100% idempotent (0 duplicate bots).
+	n2, err := orch.ScheduleUpcomingRecurringBots(ctx, now, 5*24*time.Hour)
+	if err != nil || n2 != 0 || len(rc.created) != 1 {
+		t.Fatalf("expected 0 duplicate bots on second run, got n2=%d total=%d err=%v", n2, len(rc.created), err)
 	}
 }

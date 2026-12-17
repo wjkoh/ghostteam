@@ -27,19 +27,22 @@ var (
 
 // Event represents a normalized VEVENT parsed from an iMIP .ics calendar payload.
 type Event struct {
-	UID            string    `json:"uid"`
-	RecurrenceID   string    `json:"recurrence_id,omitempty"`
-	Sequence       int       `json:"sequence"`
-	Method         string    `json:"method"`
-	Summary        string    `json:"summary"`
-	Description    string    `json:"description,omitempty"`
-	Location       string    `json:"location,omitempty"`
-	MeetingURL     string    `json:"meeting_url,omitempty"`
-	OrganizerEmail string    `json:"organizer_email"`
-	Attendees      []string  `json:"attendees,omitempty"`
-	StartUTC       time.Time `json:"start_utc"`
-	EndUTC         time.Time `json:"end_utc"`
-	RawICS         string    `json:"raw_ics,omitempty"`
+	UID            string      `json:"uid"`
+	RecurrenceID   string      `json:"recurrence_id,omitempty"`
+	RRule          string      `json:"rrule,omitempty"`
+	TZID           string      `json:"tzid,omitempty"`
+	ExDates        []time.Time `json:"exdates,omitempty"`
+	Sequence       int         `json:"sequence"`
+	Method         string      `json:"method"`
+	Summary        string      `json:"summary"`
+	Description    string      `json:"description,omitempty"`
+	Location       string      `json:"location,omitempty"`
+	MeetingURL     string      `json:"meeting_url,omitempty"`
+	OrganizerEmail string      `json:"organizer_email"`
+	Attendees      []string    `json:"attendees,omitempty"`
+	StartUTC       time.Time   `json:"start_utc"`
+	EndUTC         time.Time   `json:"end_utc"`
+	RawICS         string      `json:"raw_ics,omitempty"`
 }
 
 // InstanceKey uniquely identifies a single event or a specific recurring-series exception.
@@ -101,6 +104,14 @@ func ParseICS(raw string) (Event, error) {
 			} else {
 				ev.RecurrenceID = strings.TrimSpace(val)
 			}
+		case "RRULE":
+			ev.RRule = strings.TrimSpace(val)
+		case "EXDATE":
+			for _, part := range strings.Split(val, ",") {
+				if t, err := parseICSTime(part, params["TZID"]); err == nil {
+					ev.ExDates = append(ev.ExDates, t.UTC())
+				}
+			}
 		case "SEQUENCE":
 			if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 {
 				ev.Sequence = n
@@ -121,6 +132,9 @@ func ParseICS(raw string) (Event, error) {
 				}
 			}
 		case "DTSTART":
+			if params["TZID"] != "" {
+				ev.TZID = params["TZID"]
+			}
 			if t, err := parseICSTime(val, params["TZID"]); err == nil {
 				ev.StartUTC = t
 			}

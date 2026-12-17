@@ -1240,14 +1240,17 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 
 	// Past occurrence backfill (e.g., Google Calendar "Synced invitation" for historical series dates):
 	// archive in SQLite without sending retroactive RSVPs or launching a meeting bot.
+	// Recurring master series with future occurrences remain active even if their initial DTSTART was in the past.
 	now := time.Now().UTC()
-	isPast := (!ev.EndUTC.IsZero() && ev.EndUTC.Before(now)) ||
-		(ev.EndUTC.IsZero() && !ev.StartUTC.IsZero() && ev.StartUTC.Before(now.Add(-2*time.Hour)))
+	hasFutureRecurrence := ev.RRule != "" && len(ev.ExpandOccurrences(now, now.Add(30*24*time.Hour))) > 0
+	isPast := !hasFutureRecurrence && ((!ev.EndUTC.IsZero() && ev.EndUTC.Before(now)) ||
+		(ev.EndUTC.IsZero() && !ev.StartUTC.IsZero() && ev.StartUTC.Before(now.Add(-2*time.Hour))))
 	if isPast {
 		return o.store.UpsertMeeting(ctx, store.Meeting{
 			UID:            meetingKey,
 			Sequence:       ev.Sequence,
 			Method:         ev.Method,
+			RRule:          ev.RRule,
 			Summary:        ev.Summary,
 			OrganizerEmail: organizer,
 			Attendees:      ev.Attendees,
@@ -1309,6 +1312,7 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 		UID:            meetingKey,
 		Sequence:       ev.Sequence,
 		Method:         ev.Method,
+		RRule:          ev.RRule,
 		Summary:        ev.Summary,
 		OrganizerEmail: organizer,
 		Attendees:      ev.Attendees,
@@ -1346,6 +1350,13 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 		Decision:  "accepted",
 	})
 
+	// Recurring series expand upcoming non-cancelled occurrences over the scheduling horizon
+	// instead of launching directly on the historical master DTSTART.
+	if ev.RRule != "" {
+		_, _ = o.ScheduleUpcomingRecurringBots(ctx, now, 48*time.Hour)
+		return nil
+	}
+
 	// Schedule a silent Recall.ai notetaker bot strictly for upcoming or currently active meetings
 	// (never for historical synced backfill, and never duplicating an already-scheduled instance).
 	if o.recall != nil && ev.MeetingURL != "" && !alreadyScheduled && !ev.StartUTC.IsZero() {
@@ -1378,6 +1389,89 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 		}
 	}
 	return nil
+}
+
+// ScheduleUpcomingRecurringBots expands active recurring series within [now+2m, now+horizon],
+// skips any cancelled or already-scheduled RECURRENCE-ID occurrence, and schedules Recall bots with join_at.
+func (o *Orchestrator) ScheduleUpcomingRecurringBots(ctx context.Context, now time.Time, horizon time.Duration) (int, error) {
+	if o.recall == nil {
+		return 0, nil
+	}
+	if paused, err := o.store.IsPaused(ctx); err != nil {
+		return 0, err
+	} else if paused {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if horizon <= 0 {
+		horizon = 48 * time.Hour
+	}
+
+	series, err := o.store.ListRecurringMeetings(ctx)
+	if err != nil {
+		return 0, err
+	}
+	scheduled := 0
+	from := now.Add(2 * time.Minute)
+	to := now.Add(horizon)
+
+	for _, master := range series {
+		if strings.TrimSpace(master.RawICS) == "" || strings.TrimSpace(master.MeetingURL) == "" {
+			continue
+		}
+		ev, err := calendar.ParseICS(master.RawICS)
+		if err != nil {
+			continue
+		}
+		if ev.MeetingURL == "" {
+			ev.MeetingURL = master.MeetingURL
+		}
+		for _, occ := range ev.ExpandOccurrences(from, to) {
+			occKey := occ.InstanceKey()
+			if existing, err := o.store.GetMeeting(ctx, occKey); err == nil {
+				if existing.Status == "cancelled" || existing.Status == "scheduled" || existing.Status == "pending_approval" {
+					continue
+				}
+			}
+			joinAt := occ.StartUTC.UTC()
+			bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
+				MeetingURL: ev.MeetingURL,
+				JoinAt:     &joinAt,
+				Metadata: map[string]string{
+					"team_id":     o.wl.TeamID,
+					"meeting_uid": occKey,
+					"organizer":   master.OrganizerEmail,
+				},
+			})
+			if err != nil {
+				o.log.Warn("recurring recall schedule failed", "uid", occKey, "err", err)
+				continue
+			}
+			_ = o.store.UpsertMeeting(ctx, store.Meeting{
+				UID:            occKey,
+				Sequence:       occ.Sequence,
+				Method:         calendar.MethodRequest,
+				Summary:        occ.Summary,
+				OrganizerEmail: master.OrganizerEmail,
+				Attendees:      occ.Attendees,
+				Location:       occ.Location,
+				MeetingURL:     ev.MeetingURL,
+				StartUTC:       occ.StartUTC,
+				EndUTC:         occ.EndUTC,
+				Status:         "scheduled",
+				RSVPStatus:     calendar.PartStatAccepted,
+			})
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				EventType: "meeting_bot_scheduled",
+				AfterText: fmt.Sprintf("bot_id=%s uid=%s url=%s join_at=%s", bot.ID, occKey, ev.MeetingURL, joinAt.Format(time.RFC3339)),
+				Decision:  "scheduled",
+			})
+			scheduled++
+		}
+	}
+	return scheduled, nil
 }
 
 type meetingJoinMeta struct {

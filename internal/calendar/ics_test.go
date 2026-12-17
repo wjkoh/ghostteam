@@ -73,3 +73,50 @@ func TestParseICSBuildReplyAndFeed(t *testing.T) {
 		t.Fatal("expected error for invalid ICS")
 	}
 }
+
+func TestExpandWeeklyRRuleWithTZIDAndExDate(t *testing.T) {
+	t.Parallel()
+
+	recurring := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"VERSION:2.0",
+		"METHOD:REQUEST",
+		"BEGIN:VEVENT",
+		"UID:series-weekly-001@example.com",
+		"DTSTART;TZID=America/Los_Angeles:20261201T103000",
+		"DTEND;TZID=America/Los_Angeles:20261201T120000",
+		"RRULE:FREQ=WEEKLY;BYDAY=MO,WE,TH",
+		"EXDATE;TZID=America/Los_Angeles:20261221T103000",
+		"SUMMARY:Team Sync",
+		"DESCRIPTION:Meet https://meet.google.com/aaa-bbbb-ccc",
+		"ORGANIZER:mailto:alice@example.com",
+		"END:VEVENT",
+		"END:VCALENDAR",
+	}, "\r\n")
+
+	ev, err := ParseICS(recurring)
+	if err != nil {
+		t.Fatalf("ParseICS recurring: %v", err)
+	}
+	if ev.RRule != "FREQ=WEEKLY;BYDAY=MO,WE,TH" || ev.TZID != "America/Los_Angeles" {
+		t.Fatalf("unexpected rrule/tzid: %+v", ev)
+	}
+
+	// Window from Wed Dec 16 17:00 UTC to Thu Dec 24 23:59 UTC:
+	// Expect Thu Dec 17 18:30Z, Wed Dec 23 18:30Z, Thu Dec 24 18:30Z (Mon Dec 21 excluded by EXDATE).
+	from := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 12, 24, 23, 59, 0, 0, time.UTC)
+	occs := ev.ExpandOccurrences(from, to)
+	if len(occs) != 3 {
+		t.Fatalf("expected 3 occurrences (skipping Dec 21 EXDATE), got %d: %+v", len(occs), occs)
+	}
+	wantDates := []string{"2026-12-17T18:30Z", "2026-12-23T18:30Z", "2026-12-24T18:30Z"}
+	for i, want := range wantDates {
+		if got := occs[i].StartUTC.Format("2006-01-02T15:04Z"); got != want {
+			t.Fatalf("occ[%d] got %s want %s", i, got, want)
+		}
+		if occs[i].InstanceKey() != "series-weekly-001@example.com#"+occs[i].RecurrenceID {
+			t.Fatalf("unexpected InstanceKey: %q", occs[i].InstanceKey())
+		}
+	}
+}

@@ -82,6 +82,7 @@ type Meeting struct {
 	UID            string
 	Sequence       int
 	Method         string
+	RRule          string
 	Summary        string
 	OrganizerEmail string
 	Attendees      []string
@@ -240,6 +241,7 @@ CREATE TABLE IF NOT EXISTS meetings (
 	uid TEXT PRIMARY KEY,
 	sequence INTEGER NOT NULL DEFAULT 0,
 	method TEXT NOT NULL DEFAULT 'REQUEST',
+	rrule TEXT NOT NULL DEFAULT '',
 	summary TEXT NOT NULL DEFAULT '',
 	organizer_email TEXT NOT NULL DEFAULT '',
 	attendees_json TEXT NOT NULL DEFAULT '[]',
@@ -271,6 +273,8 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
+	// Idempotent migration for databases created before meetings.rrule existed.
+	_, _ = db.Exec(`ALTER TABLE meetings ADD COLUMN rrule TEXT NOT NULL DEFAULT ''`)
 	return &Store{db: db}, nil
 }
 
@@ -772,11 +776,12 @@ func (s *Store) UpsertMeeting(ctx context.Context, m Meeting) error {
 		endStr = m.EndUTC.UTC().Format(time.RFC3339)
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO meetings(uid, sequence, method, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO meetings(uid, sequence, method, rrule, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(uid) DO UPDATE SET
 			sequence=excluded.sequence,
 			method=excluded.method,
+			rrule=excluded.rrule,
 			summary=excluded.summary,
 			organizer_email=excluded.organizer_email,
 			attendees_json=excluded.attendees_json,
@@ -788,7 +793,7 @@ func (s *Store) UpsertMeeting(ctx context.Context, m Meeting) error {
 			rsvp_status=excluded.rsvp_status,
 			raw_ics=excluded.raw_ics,
 			updated_at=excluded.updated_at
-	`, m.UID, m.Sequence, m.Method, m.Summary, m.OrganizerEmail, string(attJSON), m.Location, m.MeetingURL, startStr, endStr, m.Status, m.RSVPStatus, m.RawICS, now, now)
+	`, m.UID, m.Sequence, m.Method, m.RRule, m.Summary, m.OrganizerEmail, string(attJSON), m.Location, m.MeetingURL, startStr, endStr, m.Status, m.RSVPStatus, m.RawICS, now, now)
 	return err
 }
 
@@ -796,9 +801,9 @@ func (s *Store) GetMeeting(ctx context.Context, uid string) (Meeting, error) {
 	var m Meeting
 	var attRaw, startRaw, endRaw, createdRaw, updatedRaw string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT uid, sequence, method, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at
+		SELECT uid, sequence, method, rrule, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at
 		FROM meetings WHERE uid=?
-	`, uid).Scan(&m.UID, &m.Sequence, &m.Method, &m.Summary, &m.OrganizerEmail, &attRaw, &m.Location, &m.MeetingURL, &startRaw, &endRaw, &m.Status, &m.RSVPStatus, &m.RawICS, &createdRaw, &updatedRaw)
+	`, uid).Scan(&m.UID, &m.Sequence, &m.Method, &m.RRule, &m.Summary, &m.OrganizerEmail, &attRaw, &m.Location, &m.MeetingURL, &startRaw, &endRaw, &m.Status, &m.RSVPStatus, &m.RawICS, &createdRaw, &updatedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Meeting{}, ErrNotFound
 	}
@@ -822,12 +827,12 @@ func (s *Store) ListMeetings(ctx context.Context, statusFilter string) ([]Meetin
 	var err error
 	if statusFilter == "" {
 		rows, err = s.db.QueryContext(ctx, `
-			SELECT uid, sequence, method, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at
+			SELECT uid, sequence, method, rrule, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at
 			FROM meetings ORDER BY start_utc ASC
 		`)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
-			SELECT uid, sequence, method, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at
+			SELECT uid, sequence, method, rrule, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at
 			FROM meetings WHERE status=? ORDER BY start_utc ASC
 		`, statusFilter)
 	}
@@ -839,7 +844,37 @@ func (s *Store) ListMeetings(ctx context.Context, statusFilter string) ([]Meetin
 	for rows.Next() {
 		var m Meeting
 		var attRaw, startRaw, endRaw, createdRaw, updatedRaw string
-		if err := rows.Scan(&m.UID, &m.Sequence, &m.Method, &m.Summary, &m.OrganizerEmail, &attRaw, &m.Location, &m.MeetingURL, &startRaw, &endRaw, &m.Status, &m.RSVPStatus, &m.RawICS, &createdRaw, &updatedRaw); err != nil {
+		if err := rows.Scan(&m.UID, &m.Sequence, &m.Method, &m.RRule, &m.Summary, &m.OrganizerEmail, &attRaw, &m.Location, &m.MeetingURL, &startRaw, &endRaw, &m.Status, &m.RSVPStatus, &m.RawICS, &createdRaw, &updatedRaw); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(attRaw), &m.Attendees)
+		if startRaw != "" {
+			m.StartUTC, _ = time.Parse(time.RFC3339, startRaw)
+		}
+		if endRaw != "" {
+			m.EndUTC, _ = time.Parse(time.RFC3339, endRaw)
+		}
+		m.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+		m.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListRecurringMeetings(ctx context.Context) ([]Meeting, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT uid, sequence, method, rrule, summary, organizer_email, attendees_json, location, meeting_url, start_utc, end_utc, status, rsvp_status, raw_ics, created_at, updated_at
+		FROM meetings WHERE rrule != '' AND status='scheduled' ORDER BY uid ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []Meeting
+	for rows.Next() {
+		var m Meeting
+		var attRaw, startRaw, endRaw, createdRaw, updatedRaw string
+		if err := rows.Scan(&m.UID, &m.Sequence, &m.Method, &m.RRule, &m.Summary, &m.OrganizerEmail, &attRaw, &m.Location, &m.MeetingURL, &startRaw, &endRaw, &m.Status, &m.RSVPStatus, &m.RawICS, &createdRaw, &updatedRaw); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(attRaw), &m.Attendees)
