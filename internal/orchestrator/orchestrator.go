@@ -1210,10 +1210,11 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 		organizer = strings.ToLower(strings.TrimSpace(senderEmail))
 		ev.OrganizerEmail = organizer
 	}
+	meetingKey := ev.InstanceKey()
 
 	if ev.Method == calendar.MethodCancel {
 		if err := o.store.UpsertMeeting(ctx, store.Meeting{
-			UID:            ev.UID,
+			UID:            meetingKey,
 			Sequence:       ev.Sequence,
 			Method:         ev.Method,
 			Summary:        ev.Summary,
@@ -1231,10 +1232,33 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 		}
 		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 			EventType: "meeting_cancelled",
-			AfterText: fmt.Sprintf("%s (%s)", ev.Summary, ev.UID),
+			AfterText: fmt.Sprintf("%s (%s)", ev.Summary, meetingKey),
 			Decision:  "cancelled",
 		})
 		return nil
+	}
+
+	// Past occurrence backfill (e.g., Google Calendar "Synced invitation" for historical series dates):
+	// archive in SQLite without sending retroactive RSVPs or launching a meeting bot.
+	now := time.Now().UTC()
+	isPast := (!ev.EndUTC.IsZero() && ev.EndUTC.Before(now)) ||
+		(ev.EndUTC.IsZero() && !ev.StartUTC.IsZero() && ev.StartUTC.Before(now.Add(-2*time.Hour)))
+	if isPast {
+		return o.store.UpsertMeeting(ctx, store.Meeting{
+			UID:            meetingKey,
+			Sequence:       ev.Sequence,
+			Method:         ev.Method,
+			Summary:        ev.Summary,
+			OrganizerEmail: organizer,
+			Attendees:      ev.Attendees,
+			Location:       ev.Location,
+			MeetingURL:     ev.MeetingURL,
+			StartUTC:       ev.StartUTC,
+			EndUTC:         ev.EndUTC,
+			Status:         "past",
+			RSVPStatus:     "PAST",
+			RawICS:         rawICS,
+		})
 	}
 
 	// Governance guardrail: external organizers or meetings containing never_dm_observer_only attendees
@@ -1250,7 +1274,7 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 	}
 	if needsAdmin {
 		if err := o.store.UpsertMeeting(ctx, store.Meeting{
-			UID:            ev.UID,
+			UID:            meetingKey,
 			Sequence:       ev.Sequence,
 			Method:         ev.Method,
 			Summary:        ev.Summary,
@@ -1278,8 +1302,11 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 		return nil
 	}
 
+	existingMtg, existingErr := o.store.GetMeeting(ctx, meetingKey)
+	alreadyScheduled := existingErr == nil && existingMtg.Status == "scheduled"
+
 	if err := o.store.UpsertMeeting(ctx, store.Meeting{
-		UID:            ev.UID,
+		UID:            meetingKey,
 		Sequence:       ev.Sequence,
 		Method:         ev.Method,
 		Summary:        ev.Summary,
@@ -1296,7 +1323,7 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 		return err
 	}
 
-	replyICS := calendar.BuildReplyICS(ev, o.wl.EmailAddress, calendar.PartStatAccepted, time.Now().UTC())
+	replyICS := calendar.BuildReplyICS(ev, o.wl.EmailAddress, calendar.PartStatAccepted, now)
 	_, err = o.mail.SendReply(ctx, policy.EmailRequest{
 		To:           organizer,
 		Subject:      "Accepted: " + ev.Summary,
@@ -1315,35 +1342,38 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 	}
 	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 		EventType: "meeting_rsvp_accepted",
-		AfterText: fmt.Sprintf("%s (%s) url=%s", ev.Summary, ev.UID, ev.MeetingURL),
+		AfterText: fmt.Sprintf("%s (%s) url=%s", ev.Summary, meetingKey, ev.MeetingURL),
 		Decision:  "accepted",
 	})
 
-	// Schedule a silent Recall.ai notetaker bot automatically using join_at when configured and not paused.
-	if o.recall != nil && ev.MeetingURL != "" {
+	// Schedule a silent Recall.ai notetaker bot strictly for upcoming or currently active meetings
+	// (never for historical synced backfill, and never duplicating an already-scheduled instance).
+	if o.recall != nil && ev.MeetingURL != "" && !alreadyScheduled && !ev.StartUTC.IsZero() {
 		if paused, pErr := o.store.IsPaused(ctx); pErr == nil && !paused {
 			var joinAt *time.Time
-			if !ev.StartUTC.IsZero() && ev.StartUTC.After(time.Now().UTC().Add(time.Minute)) {
+			if ev.StartUTC.After(now.Add(time.Minute)) {
 				tCopy := ev.StartUTC.UTC()
 				joinAt = &tCopy
+			} else if ev.EndUTC.Before(now.Add(2 * time.Minute)) {
+				return nil
 			}
 			bot, bErr := o.recall.CreateBot(ctx, recall.BotRequest{
 				MeetingURL: ev.MeetingURL,
 				JoinAt:     joinAt,
 				Metadata: map[string]string{
 					"team_id":     o.wl.TeamID,
-					"meeting_uid": ev.UID,
+					"meeting_uid": meetingKey,
 					"organizer":   organizer,
 				},
 			})
 			if bErr == nil {
 				_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 					EventType: "meeting_bot_scheduled",
-					AfterText: fmt.Sprintf("bot_id=%s uid=%s url=%s", bot.ID, ev.UID, ev.MeetingURL),
+					AfterText: fmt.Sprintf("bot_id=%s uid=%s url=%s", bot.ID, meetingKey, ev.MeetingURL),
 					Decision:  "scheduled",
 				})
 			} else {
-				o.log.Warn("failed to schedule recall bot from calendar invite", "uid", ev.UID, "err", bErr)
+				o.log.Warn("failed to schedule recall bot from calendar invite", "uid", meetingKey, "err", bErr)
 			}
 		}
 	}

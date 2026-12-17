@@ -566,8 +566,8 @@ func TestIMIPCalendarInviteAutoRSVPExternalHoldAndCancel(t *testing.T) {
 		"BEGIN:VEVENT",
 		"UID:mtg-internal-001@example.com",
 		"SEQUENCE:0",
-		"DTSTART:20261218T180000Z",
-		"DTEND:20261218T183000Z",
+		"DTSTART:20991218T180000Z",
+		"DTEND:20991218T183000Z",
 		"SUMMARY:Weekly Sync",
 		"DESCRIPTION:Google Meet https://meet.google.com/xyz-abcd-efg",
 		"ORGANIZER:mailto:alice@example.com",
@@ -750,6 +750,53 @@ func TestRecallJoinCommandCalendarAutoScheduleAndTranscriptWebhook(t *testing.T)
 	}
 	if len(rc.created) != 2 || rc.created[1].JoinAt == nil {
 		t.Fatalf("expected Recall bot scheduled with join_at from ICS invite, got %+v", rc.created)
+	}
+
+	// 2b. Duplicate future invite does NOT spawn a second Recall bot.
+	if err := orch.HandleInboundEmail(ctx, email.InboundEmail{
+		From:    "alice@example.com",
+		Subject: "Scheduled Sync",
+		Text:    futureICS,
+	}); err != nil {
+		t.Fatalf("duplicate ICS: %v", err)
+	}
+	if len(rc.created) != 2 {
+		t.Fatalf("duplicate future invite must not spawn duplicate Recall bot, got %d", len(rc.created))
+	}
+
+	// 2c. Past synced occurrence archives as status=past with ZERO Recall bots and ZERO RSVPs.
+	pastICS := strings.Join([]string{
+		"BEGIN:VCALENDAR",
+		"VERSION:2.0",
+		"METHOD:REQUEST",
+		"BEGIN:VEVENT",
+		"UID:mtg-recall-sched@example.com",
+		"RECURRENCE-ID:20200101T180000Z",
+		"SEQUENCE:0",
+		"DTSTART:20200101T180000Z",
+		"DTEND:20200101T183000Z",
+		"SUMMARY:Historical Backfill",
+		"DESCRIPTION:Join https://meet.google.com/aaa-bbbb-ccc",
+		"ORGANIZER:mailto:alice@example.com",
+		"ATTENDEE:mailto:desk@example.com",
+		"END:VEVENT",
+		"END:VCALENDAR",
+	}, "\r\n")
+	sentBefore := len(mail.sent)
+	if err := orch.HandleInboundEmail(ctx, email.InboundEmail{
+		From:    "alice@example.com",
+		Subject: "Synced invitation: Historical Backfill",
+		Text:    pastICS,
+	}); err != nil {
+		t.Fatalf("past ICS: %v", err)
+	}
+	if len(rc.created) != 2 || len(mail.sent) != sentBefore {
+		t.Fatalf("past invite must not launch bot or send RSVP: bots=%d mail_delta=%d", len(rc.created), len(mail.sent)-sentBefore)
+	}
+	// Original future instance must remain scheduled (isolated by RECURRENCE-ID).
+	origMtg, err := st.GetMeeting(ctx, "mtg-recall-sched@example.com")
+	if err != nil || origMtg.Status != "scheduled" {
+		t.Fatalf("expected future master event untouched, got %+v err=%v", origMtg, err)
 	}
 
 	// 3. Transcript webhook with contradiction halts and escalates to admin approval queue.

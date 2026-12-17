@@ -28,6 +28,7 @@ var (
 // Event represents a normalized VEVENT parsed from an iMIP .ics calendar payload.
 type Event struct {
 	UID            string    `json:"uid"`
+	RecurrenceID   string    `json:"recurrence_id,omitempty"`
 	Sequence       int       `json:"sequence"`
 	Method         string    `json:"method"`
 	Summary        string    `json:"summary"`
@@ -39,6 +40,14 @@ type Event struct {
 	StartUTC       time.Time `json:"start_utc"`
 	EndUTC         time.Time `json:"end_utc"`
 	RawICS         string    `json:"raw_ics,omitempty"`
+}
+
+// InstanceKey uniquely identifies a single event or a specific recurring-series exception.
+func (e Event) InstanceKey() string {
+	if strings.TrimSpace(e.RecurrenceID) != "" {
+		return strings.TrimSpace(e.UID) + "#" + strings.TrimSpace(e.RecurrenceID)
+	}
+	return strings.TrimSpace(e.UID)
 }
 
 // ParseICS extracts the primary VEVENT and calendar METHOD from an RFC 5545 / RFC 6047 .ics string.
@@ -86,6 +95,12 @@ func ParseICS(raw string) (Event, error) {
 		switch name {
 		case "UID":
 			ev.UID = strings.TrimSpace(val)
+		case "RECURRENCE-ID":
+			if t, err := parseICSTime(val, params["TZID"]); err == nil {
+				ev.RecurrenceID = t.UTC().Format("20060102T150405Z")
+			} else {
+				ev.RecurrenceID = strings.TrimSpace(val)
+			}
 		case "SEQUENCE":
 			if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 0 {
 				ev.Sequence = n
@@ -159,6 +174,9 @@ func BuildReplyICS(ev Event, attendeeEmail, partstat string, now time.Time) stri
 	writeLine("METHOD:REPLY")
 	writeLine("BEGIN:VEVENT")
 	writeLine("UID:" + ev.UID)
+	if strings.TrimSpace(ev.RecurrenceID) != "" {
+		writeLine("RECURRENCE-ID:" + strings.TrimSpace(ev.RecurrenceID))
+	}
 	writeLine(fmt.Sprintf("SEQUENCE:%d", ev.Sequence))
 	writeLine("DTSTAMP:" + now.UTC().Format("20060102T150405Z"))
 	if !ev.StartUTC.IsZero() {
