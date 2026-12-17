@@ -526,8 +526,8 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 	)
 	payload, _ := json.Marshal(map[string]any{
 		"repo":      repo,
-		"branch":    branchName,
-		"task":      taskPrompt,
+		"objective": taskPrompt,
+		"mode":      "self_improve_pr",
 		"max_turns": 24,
 	})
 	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
@@ -609,8 +609,8 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 	)
 	payload, _ := json.Marshal(map[string]any{
 		"repo":      repo,
-		"branch":    branchName,
-		"task":      taskPrompt,
+		"objective": taskPrompt,
+		"mode":      "self_improve_pr",
 		"max_turns": 24,
 	})
 	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{

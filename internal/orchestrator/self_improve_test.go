@@ -266,4 +266,10 @@ func TestAutonomousSelfImprovementIdleGateApprovalGateAndAutonomousModes(t *test
 	if rAuto.DispatchedPRs != 2 || len(cr.dispatched) != 3 {
 		t.Fatalf("expected exactly 2 autonomous PRs capped per day (3 total dispatched), got rAuto=%+v total=%d", rAuto, len(cr.dispatched))
 	}
+	// Regression: Cloud Run worker agent_runner.py strictly requires payload.objective (never payload.task).
+	for i, job := range cr.dispatched {
+		if !strings.Contains(job.PayloadJSON, `"objective":`) || strings.Contains(job.PayloadJSON, `"task":`) {
+			t.Fatalf("dispatched job %d missing required payload.objective contract: %s", i, job.PayloadJSON)
+		}
+	}
 }
