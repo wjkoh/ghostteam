@@ -20,6 +20,7 @@ var (
 	ErrUserSnoozed             = errors.New("policy: user has an active snooze window")
 	ErrDailyRateLimitExceeded  = errors.New("policy: daily proactive DM cap reached for user")
 	ErrMessageTooLong          = errors.New("policy: outbound message exceeds character limit")
+	ErrGroupApprovalRequired   = errors.New("policy: outbound group message requires explicit pilot_admin approval")
 )
 
 type OutboundKind string
@@ -29,6 +30,7 @@ const (
 	KindDirectReply       OutboundKind = "direct_reply"
 	KindAdminControl      OutboundKind = "admin_control"
 	KindOnboardingOTP     OutboundKind = "onboarding_otp"
+	KindGroupRecap        OutboundKind = "group_recap"
 )
 
 type TelegramRequest struct {
@@ -74,8 +76,32 @@ func New(wl *config.Whitelist, st *store.Store) *Engine {
 }
 
 func (e *Engine) CheckTelegramSend(ctx context.Context, req TelegramRequest) (Decision, error) {
-	if req.ChatID < 0 || e.wl.IsSilentGroup(req.ChatID) {
+	if e.wl.IsSilentGroup(req.ChatID) {
 		return Decision{Reason: "silent_group_locked"}, ErrSilentGroupWriteBlocked
+	}
+	if req.ChatID < 0 {
+		grp, ok := e.wl.LookupApprovalGroup(req.ChatID)
+		if !ok || grp.Mode != config.ModeApprovalGatedPost {
+			return Decision{Reason: "silent_group_locked"}, ErrSilentGroupWriteBlocked
+		}
+		paused, err := e.store.IsPaused(ctx)
+		if err != nil {
+			return Decision{}, fmt.Errorf("check paused: %w", err)
+		}
+		if paused {
+			return Decision{Reason: "paused"}, ErrSystemPaused
+		}
+		if req.Kind != KindGroupRecap || !req.AdminPreApprove {
+			return Decision{Reason: "group_approval_required"}, ErrGroupApprovalRequired
+		}
+		limit := e.wl.MaxDirectReplyChars
+		if limit <= 0 {
+			limit = 1200
+		}
+		if utf8.RuneCountInString(req.Text) > limit {
+			return Decision{Reason: "telegram_char_limit"}, ErrMessageTooLong
+		}
+		return Decision{Allow: true, Reason: "admin_approved_group_recap"}, nil
 	}
 
 	user, ok := e.wl.LookupUser(req.ChatID)

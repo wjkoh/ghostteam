@@ -123,6 +123,39 @@ type ProactiveDMMeta struct {
 	ShareLink      string   `json:"share_link,omitempty"`
 }
 
+// GroupPostMeta stores the target group metadata and routing rationale for an approval-gated group_post approval.
+type GroupPostMeta struct {
+	GroupName  string `json:"group_name,omitempty"`
+	Rationale  string `json:"rationale,omitempty"`
+	SourceKind string `json:"source_kind,omitempty"`
+	ShareTitle string `json:"share_title,omitempty"`
+	ShareLink  string `json:"share_link,omitempty"`
+}
+
+// GroupRouteRequest asks the synthesizer to pick the single best approval-gated Telegram group (or 0 for none)
+// and draft a clean group update with routing rationale.
+type GroupRouteRequest struct {
+	SourceKind    string
+	Title         string
+	Participants  []string
+	Summary       string
+	LinkURL       string
+	Groups        []config.GroupChat
+	ExtraGuidance string
+}
+
+// GroupRouteResult carries the recommended Telegram group chat ID, routing rationale, and group-ready message.
+type GroupRouteResult struct {
+	ChatID    int64  `json:"chat_id"`
+	Rationale string `json:"rationale"`
+	Message   string `json:"message"`
+}
+
+// GroupRecapRouter is an optional synthesizer capability that selects the right group chat per meeting or release.
+type GroupRecapRouter interface {
+	RouteGroupRecap(ctx context.Context, req GroupRouteRequest, maxChars int) (GroupRouteResult, error)
+}
+
 type Synthesizer interface {
 	SummarizeEmail(ctx context.Context, msg email.InboundEmail, maxChars int) (string, error)
 	SummarizeMeeting(ctx context.Context, req MeetingSummaryRequest, maxChars int) (string, error)
@@ -952,6 +985,20 @@ func (o *Orchestrator) ReviewApprovalWithOptions(ctx context.Context, aprID, act
 		if apr.TicketID != "" {
 			_ = o.store.UpdateTicketStatus(ctx, apr.TicketID, "awaiting_reply", "")
 		}
+	case status == "approved" && apr.Kind == "group_post":
+		if _, ok := o.wl.LookupApprovalGroup(apr.TargetUserID); !ok {
+			return apr, policy.ErrSilentGroupWriteBlocked
+		}
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID:          apr.TargetUserID,
+			Kind:            policy.KindGroupRecap,
+			Text:            apr.Body,
+			ParseMode:       "HTML",
+			AdminPreApprove: true,
+		}, nil)
+		if err != nil {
+			return apr, err
+		}
 	case apr.Kind == "onboarding":
 		if err := o.completeOnboardingApproval(ctx, apr, status, actorID); err != nil {
 			return apr, err
@@ -1071,7 +1118,30 @@ func (o *Orchestrator) draftGapOutreach(ctx context.Context, user config.User, t
 	}
 }
 
-// RedraftApproval regenerates a pending proactive_dm approval draft and one-tap button options
+// ReviewGroupPostApproval updates the target approval-gated group chat if changed by pilot_admin,
+// then executes the standard approval decision flow.
+func (o *Orchestrator) ReviewGroupPostApproval(ctx context.Context, aprID, action, editedBody string, targetChatID int64, reason string, actorID int64) (store.Approval, error) {
+	if targetChatID < 0 {
+		grp, ok := o.wl.LookupApprovalGroup(targetChatID)
+		if !ok {
+			return store.Approval{}, policy.ErrSilentGroupWriteBlocked
+		}
+		apr, err := o.store.GetApproval(ctx, aprID)
+		if err != nil {
+			return store.Approval{}, err
+		}
+		var meta GroupPostMeta
+		_ = json.Unmarshal([]byte(apr.MetadataJSON), &meta)
+		meta.GroupName = grp.Name
+		metaBytes, _ := json.Marshal(meta)
+		if err := o.store.UpdateApprovalTarget(ctx, aprID, targetChatID, string(metaBytes)); err != nil {
+			return store.Approval{}, err
+		}
+	}
+	return o.ReviewApprovalWithOptions(ctx, aprID, action, editedBody, nil, reason, actorID)
+}
+
+// RedraftApproval regenerates a pending proactive_dm or group_post approval draft
 // using gemini-4-neon, grounded in live Ghostbook context, recent meetings, and optional admin guidance.
 func (o *Orchestrator) RedraftApproval(ctx context.Context, aprID, extraGuidance string) (store.Approval, error) {
 	apr, err := o.store.GetApproval(ctx, aprID)
@@ -1081,8 +1151,34 @@ func (o *Orchestrator) RedraftApproval(ctx context.Context, aprID, extraGuidance
 	if apr.Status != "pending" {
 		return apr, errors.New("approval is no longer pending")
 	}
+	if apr.Kind == "group_post" {
+		var meta GroupPostMeta
+		_ = json.Unmarshal([]byte(apr.MetadataJSON), &meta)
+		routed := o.draftGroupRecap(ctx, meta.SourceKind, meta.ShareTitle, nil, apr.Body, meta.ShareLink, extraGuidance)
+		targetID := apr.TargetUserID
+		if routed.ChatID < 0 {
+			if grp, ok := o.wl.LookupApprovalGroup(routed.ChatID); ok {
+				targetID = grp.ChatID
+				meta.GroupName = grp.Name
+			}
+		}
+		if strings.TrimSpace(routed.Rationale) != "" {
+			meta.Rationale = routed.Rationale
+		}
+		metaBytes, _ := json.Marshal(meta)
+		if err := o.store.UpdateApprovalTarget(ctx, apr.ID, targetID, string(metaBytes)); err != nil {
+			return apr, err
+		}
+		if err := o.store.UpdateApprovalDraft(ctx, apr.ID, routed.Message, string(metaBytes)); err != nil {
+			return apr, err
+		}
+		apr.TargetUserID = targetID
+		apr.Body = routed.Message
+		apr.MetadataJSON = string(metaBytes)
+		return apr, nil
+	}
 	if apr.Kind != "proactive_dm" {
-		return apr, errors.New("only proactive_dm approvals can be redrafted")
+		return apr, errors.New("only proactive_dm and group_post approvals can be redrafted")
 	}
 	user, ok := o.lookupUser(ctx, apr.TargetUserID)
 	if !ok {
@@ -1632,6 +1728,11 @@ func (o *Orchestrator) executeStagingPromotion(ctx context.Context, apr store.Ap
 	})
 	o.NotifyInterestedTeammates(ctx, "staging_release", "rel:"+meta.BranchName,
 		fmt.Sprintf("New staging release on %s (%s)", meta.TargetHost, meta.BranchName),
+		fmt.Sprintf("Approved staging release %s passed live and soak verification on %s.", meta.BranchName, meta.TargetHost),
+		"https://"+strings.TrimPrefix(strings.TrimPrefix(meta.TargetHost, "https://"), "http://"))
+	o.QueueGroupRecapApproval(ctx, "staging_release", "grp:rel:"+meta.BranchName,
+		fmt.Sprintf("Staging release live: %s", meta.BranchName),
+		nil,
 		fmt.Sprintf("Approved staging release %s passed live and soak verification on %s.", meta.BranchName, meta.TargetHost),
 		"https://"+strings.TrimPrefix(strings.TrimPrefix(meta.TargetHost, "https://"), "http://"))
 	return nil
@@ -2418,7 +2519,9 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 			o.log.Warn("post-meeting knowledge compilation failed", "bot_id", ev.BotID, "err", cErr)
 		}
 		o.NotifyInterestedTeammates(ctx, "meeting_recap", "mtg:"+ev.BotID,
-			art.Title, truncateRunes(art.Summary+"\n"+art.Transcript, 1600), o.wl.GhostbookURL)
+			art.Title, truncateRunes(recap+"\n"+art.Transcript, 1600), o.wl.GhostbookURL)
+		o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+ev.BotID,
+			art.Title, art.Participants, truncateRunes(recap+"\n"+art.Transcript, 3000), o.wl.GhostbookURL)
 	}
 	return nil
 }

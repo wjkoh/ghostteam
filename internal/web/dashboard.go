@@ -11,6 +11,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -110,6 +111,9 @@ type approvalView struct {
 	CreatedLabel   string
 	DecidedLabel   string
 	Editable       bool
+	ShowOptions    bool
+	IsGroupPost    bool
+	TargetChatID   int64
 }
 
 type meetingView struct {
@@ -139,19 +143,20 @@ type goalView struct {
 }
 
 type dashboardData struct {
-	TeamID        string
-	GhostbookURL  string
-	Paused        bool
-	Metrics       store.Metrics
-	Pending       []approvalView
-	Goals         []goalView
-	Recent        []approvalView
-	Meetings      []meetingView
-	Notes         []noteView
-	CSRFToken     string
-	Flash         string
-	FlashError    string
-	TimezoneLabel string
+	TeamID         string
+	GhostbookURL   string
+	Paused         bool
+	Metrics        store.Metrics
+	Pending        []approvalView
+	ApprovalGroups []config.GroupChat
+	Goals          []goalView
+	Recent         []approvalView
+	Meetings       []meetingView
+	Notes          []noteView
+	CSRFToken      string
+	Flash          string
+	FlashError     string
+	TimezoneLabel  string
 }
 
 func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -237,19 +242,20 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := dashboardData{
-		TeamID:        d.wl.TeamID,
-		GhostbookURL:  d.wl.GhostbookURL,
-		Paused:        metrics.Paused,
-		Metrics:       metrics,
-		Pending:       pending,
-		Goals:         goals,
-		Recent:        recent,
-		Meetings:      meetings,
-		Notes:         notes,
-		CSRFToken:     d.csrfToken(),
-		Flash:         strings.TrimSpace(r.URL.Query().Get("msg")),
-		FlashError:    strings.TrimSpace(r.URL.Query().Get("err")),
-		TimezoneLabel: loc.String(),
+		TeamID:         d.wl.TeamID,
+		GhostbookURL:   d.wl.GhostbookURL,
+		Paused:         metrics.Paused,
+		Metrics:        metrics,
+		Pending:        pending,
+		ApprovalGroups: d.wl.ApprovalGroups(),
+		Goals:          goals,
+		Recent:         recent,
+		Meetings:       meetings,
+		Notes:          notes,
+		CSRFToken:      d.csrfToken(),
+		Flash:          strings.TrimSpace(r.URL.Query().Get("msg")),
+		FlashError:     strings.TrimSpace(r.URL.Query().Get("err")),
+		TimezoneLabel:  loc.String(),
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -302,7 +308,18 @@ func (d *Dashboard) handleDecide(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	decided, err := d.orch.ReviewApprovalWithOptions(r.Context(), aprID, action, editedBody, editedOpts, reason, adminID)
+	var decided store.Approval
+	var err error
+	if rawTarget := strings.TrimSpace(r.FormValue("target_chat_id")); rawTarget != "" {
+		targetChatID, pErr := strconv.ParseInt(rawTarget, 10, 64)
+		if pErr != nil {
+			http.Redirect(w, r, "/?err="+url.QueryEscape("Invalid target group ID"), http.StatusSeeOther)
+			return
+		}
+		decided, err = d.orch.ReviewGroupPostApproval(r.Context(), aprID, action, editedBody, targetChatID, reason, adminID)
+	} else {
+		decided, err = d.orch.ReviewApprovalWithOptions(r.Context(), aprID, action, editedBody, editedOpts, reason, adminID)
+	}
 	if err != nil {
 		http.Redirect(w, r, "/?err="+url.QueryEscape(fmt.Sprintf("%s failed: %v", aprID, err)), http.StatusSeeOther)
 		return
@@ -363,7 +380,13 @@ func (d *Dashboard) primaryAdmin(_ context.Context) (int64, *time.Location) {
 
 func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approvalView {
 	recipient := a.TargetEmail
-	if a.TargetUserID != 0 {
+	if a.TargetUserID < 0 {
+		if grp, ok := d.wl.LookupApprovalGroup(a.TargetUserID); ok {
+			recipient = fmt.Sprintf("Group: %s", grp.Name)
+		} else {
+			recipient = fmt.Sprintf("Telegram Group %d", a.TargetUserID)
+		}
+	} else if a.TargetUserID != 0 {
 		if u, ok := d.wl.LookupUser(a.TargetUserID); ok {
 			if u.Honorific != "" && u.Honorific != u.DisplayName {
 				recipient = fmt.Sprintf("%s (%s)", u.DisplayName, u.Honorific)
@@ -381,6 +404,8 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 	switch a.Kind {
 	case "proactive_dm":
 		kindLabel = "Proactive DM"
+	case "group_post":
+		kindLabel = "Group Recap"
 	case "book_patch":
 		kindLabel = "Master Book Patch"
 	case "conflict_escalation":
@@ -415,6 +440,12 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 			}
 		}
 	}
+	if a.Kind == "group_post" {
+		var meta orchestrator.GroupPostMeta
+		if json.Unmarshal([]byte(a.MetadataJSON), &meta) == nil {
+			rationale = strings.TrimSpace(meta.Rationale)
+		}
+	}
 	return approvalView{
 		ID:             a.ID,
 		KindLabel:      kindLabel,
@@ -430,7 +461,10 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		DecisionReason: a.DecisionReason,
 		CreatedLabel:   a.CreatedAt.In(loc).Format("Jan 02, 3:04 PM MST"),
 		DecidedLabel:   decidedLabel,
-		Editable:       a.Kind == "proactive_dm",
+		Editable:       a.Kind == "proactive_dm" || a.Kind == "group_post",
+		ShowOptions:    a.Kind == "proactive_dm",
+		IsGroupPost:    a.Kind == "group_post",
+		TargetChatID:   a.TargetUserID,
 	}
 }
 
@@ -526,12 +560,22 @@ const dashboardHTML = `<!doctype html>
         <input type="hidden" name="id" value="{{.ID}}">
         {{if .Rationale}}
         <div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;padding:10px 12px;margin-bottom:10px;font-size:13px;color:#0c4a6e">
-          <strong>Personalized Rationale{{if .RelevanceLabel}} ({{.RelevanceLabel}}){{end}}:</strong> {{.Rationale}}
+          <strong>{{if .IsGroupPost}}Target Group Rationale{{else}}Personalized Rationale{{end}}{{if .RelevanceLabel}} ({{.RelevanceLabel}}){{end}}:</strong> {{.Rationale}}
         </div>
+        {{end}}
+        {{if .IsGroupPost}}
+        {{$target := .TargetChatID}}
+        <label>Target Telegram Group (switch room before approving if needed)</label>
+        <select name="target_chat_id" style="width:100%;padding:9px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;background:#fff;margin-bottom:8px">
+          {{range $.ApprovalGroups}}
+          <option value="{{.ChatID}}" {{if eq .ChatID $target}}selected{{end}}>{{.Name}}{{if .Audience}} — {{.Audience}}{{end}}</option>
+          {{end}}
+        </select>
         {{end}}
         <label>{{if .Editable}}Draft Message (editable before sending){{else}}Proposed Action{{end}}</label>
         {{if .Editable}}
           <textarea name="body">{{.Body}}</textarea>
+          {{if .ShowOptions}}
           <label>One-Tap Telegram Reply Buttons (one option per line; "7일 알림 끄기" added automatically)</label>
           {{if .Options}}
           <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">
@@ -540,6 +584,7 @@ const dashboardHTML = `<!doctype html>
           </div>
           {{end}}
           <textarea name="options" style="min-height:76px;font-size:14px" placeholder="Option 1&#10;Option 2&#10;Option 3">{{.OptionsText}}</textarea>
+          {{end}}
         {{else}}
           <div class="readonly-body">{{.Body}}</div>
         {{end}}

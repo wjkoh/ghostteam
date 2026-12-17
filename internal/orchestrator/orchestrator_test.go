@@ -1428,3 +1428,67 @@ func TestAutoPatchMasterBookWritesHighRiskDirectlyWhileHaltingConflicts(t *testi
 		t.Fatal("contradictory patch must never be written even when AutoPatchMasterBook is true")
 	}
 }
+
+func TestPerMeetingGroupRoutingAndAdminOverrideApproval(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -999002, Name: "Working Group", Mode: config.ModeApprovalGatedPost, Audience: "Core working team"},
+		{ChatID: -999003, Name: "Extended Team", Mode: config.ModeApprovalGatedPost, Audience: "Full project team and leads"},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "grp_orch.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+	})
+	ctx := context.Background()
+
+	// 1. Solo test call is skipped cleanly (no group spam).
+	if id := orch.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:test", "ai agent test", []string{"Alice Smith"}, "Testing audio.", "https://book.example.com"); id != "" {
+		t.Fatalf("expected solo test call skipped, got approval %q", id)
+	}
+
+	// 2. Real project discovery meeting queues a group_post approval without auto-posting.
+	aprID := orch.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg_1", "Acme Discovery Call", []string{"Alice Smith", "Bob Jones"}, "Confirmed working group onboarding milestones.", "https://book.example.com")
+	if aprID == "" {
+		t.Fatal("expected group_post approval queued")
+	}
+	for _, m := range tg.sent {
+		if m.ChatID < 0 {
+			t.Fatalf("must not post to group before admin approval, sent=%+v", m)
+		}
+	}
+
+	// 3. Admin cannot override target to a silent_observer_only group (-999001).
+	if _, err := orch.ReviewGroupPostApproval(ctx, aprID, "approve", "Edited recap", -999001, "", 10001); !errors.Is(err, policy.ErrSilentGroupWriteBlocked) {
+		t.Fatalf("expected ErrSilentGroupWriteBlocked when targeting silent group, got %v", err)
+	}
+
+	// 4. Admin switches room to Extended Team (-999003) and approves -> posts cleanly to -999003.
+	if _, err := orch.ReviewGroupPostApproval(ctx, aprID, "approve", "<b>Acme Discovery Call</b>\n• Key milestone confirmed.", -999003, "", 10001); err != nil {
+		t.Fatalf("ReviewGroupPostApproval: %v", err)
+	}
+	posted := false
+	for _, m := range tg.sent {
+		if m.ChatID == -999003 && strings.Contains(m.Text, "Acme Discovery Call") {
+			posted = true
+		}
+	}
+	if !posted {
+		t.Fatalf("expected approved recap posted to -999003, sent=%+v", tg.sent)
+	}
+}

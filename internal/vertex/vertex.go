@@ -928,6 +928,62 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 	return truncateRunes(strings.TrimSpace(out), maxChars), nil
 }
 
+var _ orchestrator.GroupRecapRouter = (*Synthesizer)(nil)
+
+// RouteGroupRecap chooses the single best approval-gated Telegram group (or chat_id=0 if private/test/unrelated)
+// for a meeting recap or staging release, and drafts a clean group-ready Telegram HTML update plus routing rationale.
+func (s *Synthesizer) RouteGroupRecap(ctx context.Context, req orchestrator.GroupRouteRequest, maxChars int) (orchestrator.GroupRouteResult, error) {
+	if s.client == nil {
+		return orchestrator.GroupRouteResult{}, ErrNotConfigured
+	}
+	if len(req.Groups) == 0 {
+		return orchestrator.GroupRouteResult{}, nil
+	}
+	if maxChars <= 0 {
+		maxChars = 1100
+	}
+	sysPrompt := fmt.Sprintf(
+		"You are routing a meeting note or staging release update to the single most appropriate internal Telegram group chat. "+
+			"Inspect the meeting title, participants, summary, and the candidate group chats (with their exact numeric chat_id and audience). "+
+			"Rules: "+
+			"1) Pick the single best candidate `chat_id` matching the scope and audience of this update. If this is a solo test call, private 1:1, or unrelated external demo that does NOT belong in any listed project group, return `chat_id: 0`. "+
+			"2) Write `rationale`: 1 crisp sentence explaining WHY this specific room fits (or why none fits). "+
+			"3) Write `message`: a clean, scannable Telegram HTML recap for the whole group (use ONLY <b>, <code>, <a href=\"URL\"> tags and '• ' bullet lines; match the meeting language — natural Korean or English; escape literal & as &amp;; never use Markdown asterisks or backticks; include the share URL at the bottom; keep strictly under %d characters). "+
+			"4) Honor any extra admin guidance strictly. "+
+			"Respond ONLY with JSON: {\"chat_id\": -123456, \"rationale\": \"string\", \"message\": \"string\"}.",
+		maxChars,
+	)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Source: %s\nTitle: %s\n", strings.TrimSpace(req.SourceKind), strings.TrimSpace(req.Title))
+	if len(req.Participants) > 0 {
+		fmt.Fprintf(&b, "Participants: %s\n", strings.Join(req.Participants, ", "))
+	}
+	if strings.TrimSpace(req.LinkURL) != "" {
+		fmt.Fprintf(&b, "Share link URL: %s\n", strings.TrimSpace(req.LinkURL))
+	}
+	b.WriteString("\nCandidate Telegram groups (choose EXACT chat_id or 0 for none):\n")
+	for _, g := range req.Groups {
+		fmt.Fprintf(&b, "- chat_id=%d | name=%s | audience=%s\n", g.ChatID, g.Name, g.Audience)
+	}
+	fmt.Fprintf(&b, "\nContent summary:\n%s\n", truncateRunes(strings.TrimSpace(req.Summary), 3200))
+	if strings.TrimSpace(req.ExtraGuidance) != "" {
+		fmt.Fprintf(&b, "\nAdmin guidance: %s\n", strings.TrimSpace(req.ExtraGuidance))
+	}
+
+	raw, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, true)
+	if err != nil {
+		return orchestrator.GroupRouteResult{}, err
+	}
+	var parsed orchestrator.GroupRouteResult
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return orchestrator.GroupRouteResult{}, fmt.Errorf("vertex route group parse: %w", err)
+	}
+	parsed.Rationale = strings.TrimSpace(parsed.Rationale)
+	parsed.Message = truncateRunes(strings.TrimSpace(parsed.Message), maxChars)
+	return parsed, nil
+}
+
 // TranscribeMeetingAudio ingests the raw mixed meeting MP3 directly into Gemini 4 Neon
 // (using inlineData for recordings <= 12 MiB and keyless GCS fileData URIs for longer calls)
 // anchored by Recall's speaker-diarized draft and participant names for maximum Korean/English accuracy.

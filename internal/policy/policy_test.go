@@ -260,3 +260,64 @@ func TestDynamicUserRespectsVerifiedInboundTierAndNeverDMInvariant(t *testing.T)
 		t.Fatalf("expected static ErrUserNeverDM to win over dynamic_users, got %v", err)
 	}
 }
+
+func TestApprovalGatedGroupPostEnforcesAdminPreApproveAndSilentLock(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -999002, Name: "Project Working Group", Mode: config.ModeApprovalGatedPost, Audience: "Core working team"},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate with approval group: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "group_pol.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	eng := New(wl, st)
+	ctx := context.Background()
+
+	// 1. Silent group remains permanently blocked even with AdminPreApprove=true.
+	if _, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:          -999001,
+		Kind:            KindGroupRecap,
+		Text:            "Must never post to silent group",
+		AdminPreApprove: true,
+	}); !errors.Is(err, ErrSilentGroupWriteBlocked) {
+		t.Fatalf("expected ErrSilentGroupWriteBlocked for silent group, got %v", err)
+	}
+
+	// 2. Approval-gated group without AdminPreApprove=true is blocked.
+	if _, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID: -999002,
+		Kind:   KindGroupRecap,
+		Text:   "Unapproved recap",
+	}); !errors.Is(err, ErrGroupApprovalRequired) {
+		t.Fatalf("expected ErrGroupApprovalRequired without AdminPreApprove, got %v", err)
+	}
+
+	// 3. Approval-gated group with KindGroupRecap + AdminPreApprove=true is allowed.
+	dec, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:          -999002,
+		Kind:            KindGroupRecap,
+		Text:            "Approved meeting recap.",
+		AdminPreApprove: true,
+	})
+	if err != nil || !dec.Allow {
+		t.Fatalf("expected admin-approved group recap allowed, got dec=%+v err=%v", dec, err)
+	}
+
+	// 4. Global /pause blocks even admin-approved group recaps.
+	_ = st.SetPaused(ctx, true, "test_pause")
+	if _, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:          -999002,
+		Kind:            KindGroupRecap,
+		Text:            "Should block while paused",
+		AdminPreApprove: true,
+	}); !errors.Is(err, ErrSystemPaused) {
+		t.Fatalf("expected ErrSystemPaused while paused, got %v", err)
+	}
+}

@@ -656,6 +656,30 @@ func (s *Store) UpdateApprovalDraft(ctx context.Context, id, body, metadataJSON 
 	return nil
 }
 
+// UpdateApprovalTarget updates the target chat/user ID and optional metadata of a pending approval
+// (for example when pilot_admin selects a different target Telegram group before approving).
+func (s *Store) UpdateApprovalTarget(ctx context.Context, id string, targetUserID int64, metadataJSON string) error {
+	var res sql.Result
+	var err error
+	if metadataJSON != "" {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE approvals SET target_user_id=?, metadata_json=? WHERE id=? AND status='pending'
+		`, targetUserID, metadataJSON, id)
+	} else {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE approvals SET target_user_id=? WHERE id=? AND status='pending'
+		`, targetUserID, id)
+	}
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) DecideApprovalWithReason(ctx context.Context, id, status string, decidedBy int64, editedBody, reason string) error {
 	return s.DecideApprovalFull(ctx, id, status, decidedBy, editedBody, "", reason)
 }

@@ -19,7 +19,10 @@ const (
 	TierNeverDM        Tier = "never_dm_observer_only"
 )
 
-const ModeSilentObserverOnly = "silent_observer_only"
+const (
+	ModeSilentObserverOnly = "silent_observer_only"
+	ModeApprovalGatedPost  = "approval_gated_post"
+)
 
 type Whitelist struct {
 	TeamID                string            `json:"team_id"`
@@ -34,11 +37,13 @@ type Whitelist struct {
 	DailyEnrichmentBudget float64           `json:"daily_enrichment_budget_usd"`
 	AutoPatchMasterBook   bool              `json:"auto_patch_master_book,omitempty"`
 	SilentGroupChats      []SilentGroupChat `json:"silent_group_chats"`
+	ApprovalGatedGroups   []GroupChat       `json:"approval_gated_groups,omitempty"`
 	Users                 []User            `json:"users"`
 	InitialGaps           []GapSeed         `json:"initial_gaps"`
 	usersByTelegramID     map[int64]User
 	usersByEmail          map[string]User
 	silentChatsByID       map[int64]SilentGroupChat
+	approvalGroupsByID    map[int64]GroupChat
 	allowedDomainsIndex   map[string]struct{}
 }
 
@@ -46,6 +51,14 @@ type SilentGroupChat struct {
 	ChatID int64  `json:"chat_id"`
 	Name   string `json:"name"`
 	Mode   string `json:"mode"`
+}
+
+// GroupChat configures a Telegram group where GhostDesk may post ONLY after explicit pilot_admin approval.
+type GroupChat struct {
+	ChatID   int64  `json:"chat_id"`
+	Name     string `json:"name"`
+	Mode     string `json:"mode"`
+	Audience string `json:"audience,omitempty"`
 }
 
 type User struct {
@@ -139,6 +152,23 @@ func (w *Whitelist) Validate() error {
 		w.silentChatsByID[g.ChatID] = g
 	}
 
+	w.approvalGroupsByID = make(map[int64]GroupChat, len(w.ApprovalGatedGroups))
+	for _, g := range w.ApprovalGatedGroups {
+		if g.ChatID >= 0 {
+			return fmt.Errorf("whitelist: approval_gated group chat %q must have negative chat_id, got %d", g.Name, g.ChatID)
+		}
+		if g.Mode != ModeApprovalGatedPost {
+			return fmt.Errorf("whitelist: approval_gated group chat %d must have mode %q, got %q", g.ChatID, ModeApprovalGatedPost, g.Mode)
+		}
+		if _, inSilent := w.silentChatsByID[g.ChatID]; inSilent {
+			return fmt.Errorf("whitelist: group chat %d cannot be in both silent_group_chats and approval_gated_groups", g.ChatID)
+		}
+		if _, dup := w.approvalGroupsByID[g.ChatID]; dup {
+			return fmt.Errorf("whitelist: duplicate approval_gated group chat_id %d", g.ChatID)
+		}
+		w.approvalGroupsByID[g.ChatID] = g
+	}
+
 	w.usersByTelegramID = make(map[int64]User, len(w.Users))
 	w.usersByEmail = make(map[string]User)
 	adminCount := 0
@@ -202,6 +232,17 @@ func (w *Whitelist) LookupEmail(email string) (User, bool) {
 func (w *Whitelist) IsSilentGroup(chatID int64) bool {
 	_, ok := w.silentChatsByID[chatID]
 	return ok
+}
+
+func (w *Whitelist) LookupApprovalGroup(chatID int64) (GroupChat, bool) {
+	g, ok := w.approvalGroupsByID[chatID]
+	return g, ok
+}
+
+func (w *Whitelist) ApprovalGroups() []GroupChat {
+	out := make([]GroupChat, len(w.ApprovalGatedGroups))
+	copy(out, w.ApprovalGatedGroups)
+	return out
 }
 
 func (w *Whitelist) IsAllowedEmailDomain(email string) bool {

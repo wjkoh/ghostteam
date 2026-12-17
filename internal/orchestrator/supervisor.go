@@ -1152,6 +1152,109 @@ func containsHangul(s string) bool {
 	return false
 }
 
+// QueueGroupRecapApproval routes a completed meeting recap or staging release to the single most appropriate
+// approval_gated_post Telegram group (per meeting/release context) and queues a 1-tap approval card on the
+// web dashboard so pilot_admin can confirm or switch the target group before anything posts.
+func (o *Orchestrator) QueueGroupRecapApproval(ctx context.Context, sourceKind, sourceRef, title string, participants []string, summary, linkURL string) string {
+	groups := o.wl.ApprovalGroups()
+	if len(groups) == 0 || strings.TrimSpace(summary) == "" {
+		return ""
+	}
+	if paused, err := o.store.IsPaused(ctx); err != nil || paused {
+		return ""
+	}
+	if hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "group_post", sourceRef); hasPending {
+		return ""
+	}
+
+	routed := o.draftGroupRecap(ctx, sourceKind, title, participants, summary, linkURL, "")
+	if routed.ChatID == 0 || strings.TrimSpace(routed.Message) == "" {
+		return ""
+	}
+	grp, ok := o.wl.LookupApprovalGroup(routed.ChatID)
+	if !ok {
+		return ""
+	}
+	metaBytes, _ := json.Marshal(GroupPostMeta{
+		GroupName:  grp.Name,
+		Rationale:  routed.Rationale,
+		SourceKind: sourceKind,
+		ShareTitle: title,
+		ShareLink:  linkURL,
+	})
+	aprID, err := o.store.CreateApproval(ctx, store.Approval{
+		Kind:         "group_post",
+		TargetUserID: grp.ChatID,
+		TicketID:     sourceRef,
+		Body:         truncateRunes(strings.TrimSpace(routed.Message), o.directReplyLimit()),
+		MetadataJSON: string(metaBytes),
+	})
+	if err != nil {
+		return ""
+	}
+	preview := routed.Message
+	if strings.TrimSpace(routed.Rationale) != "" {
+		preview = fmt.Sprintf("Target Group: %s\nWhy this room: %s\n\n%s", grp.Name, routed.Rationale, routed.Message)
+	}
+	o.notifyAdminsApproval(ctx, aprID, "Group Post -> "+grp.Name, truncateRunes(preview, 600))
+	return aprID
+}
+
+func (o *Orchestrator) draftGroupRecap(ctx context.Context, sourceKind, title string, participants []string, summary, linkURL, extraGuidance string) GroupRouteResult {
+	groups := o.wl.ApprovalGroups()
+	if len(groups) == 0 {
+		return GroupRouteResult{}
+	}
+	if router, ok := o.synth.(GroupRecapRouter); ok {
+		res, err := router.RouteGroupRecap(ctx, GroupRouteRequest{
+			SourceKind:    sourceKind,
+			Title:         title,
+			Participants:  participants,
+			Summary:       summary,
+			LinkURL:       linkURL,
+			Groups:        groups,
+			ExtraGuidance: extraGuidance,
+		}, o.directReplyLimit())
+		if err == nil {
+			if res.ChatID == 0 {
+				return GroupRouteResult{}
+			}
+			if _, valid := o.wl.LookupApprovalGroup(res.ChatID); valid && strings.TrimSpace(res.Message) != "" {
+				return GroupRouteResult{
+					ChatID:    res.ChatID,
+					Rationale: truncateRunes(strings.TrimSpace(res.Rationale), 240),
+					Message:   truncateRunes(strings.TrimSpace(res.Message), o.directReplyLimit()),
+				}
+			}
+		}
+	}
+
+	// Deterministic offline fallback: skip trivial solo test calls; otherwise match room name/audience or pick first group.
+	lowerTitle := strings.ToLower(title)
+	if strings.Contains(lowerTitle, "test") && len(participants) <= 1 {
+		return GroupRouteResult{}
+	}
+	chosen := groups[0]
+	combined := strings.ToLower(title + " " + summary + " " + strings.Join(participants, " "))
+	for _, g := range groups {
+		for _, tok := range strings.Fields(strings.ToLower(g.Name + " " + g.Audience)) {
+			if len(tok) >= 4 && strings.Contains(combined, tok) {
+				chosen = g
+				break
+			}
+		}
+	}
+	msg := fmt.Sprintf("<b>%s</b>\n%s", html.EscapeString(title), html.EscapeString(truncateRunes(strings.TrimSpace(summary), 600)))
+	if linkURL != "" {
+		msg += fmt.Sprintf("\n\n<a href=\"%s\">Open Master Book</a>", html.EscapeString(linkURL))
+	}
+	return GroupRouteResult{
+		ChatID:    chosen.ChatID,
+		Rationale: fmt.Sprintf("Matched %s (%s) based on %s context.", chosen.Name, chosen.Audience, sourceKind),
+		Message:   truncateRunes(msg, o.directReplyLimit()),
+	}
+}
+
 func inDaytimeWindow(now time.Time, timezone string, startHour, endHour int) bool {
 	loc := time.UTC
 	if strings.TrimSpace(timezone) != "" {
