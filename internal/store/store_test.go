@@ -138,3 +138,45 @@ func TestStoreLifecycle(t *testing.T) {
 		t.Fatalf("GetDynamicUser: du=%+v found=%v err=%v", du, found, err)
 	}
 }
+
+func TestUpsertMeetingArtifactPreservesAudioLLMTranscript(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Initial Recall STT arrives.
+	art, err := st.UpsertMeetingArtifact(ctx, MeetingArtifact{
+		BotID:      "bot-audio-1",
+		Title:      "Acme Discovery Call",
+		Transcript: "Recall streaming draft with typo",
+	})
+	if err != nil || art.Transcript != "Recall streaming draft with typo" {
+		t.Fatalf("initial upsert failed: art=%+v err=%v", art, err)
+	}
+
+	// Direct multimodal LLM audio transcript supersedes Recall draft.
+	art, err = st.UpsertMeetingArtifact(ctx, MeetingArtifact{
+		BotID:              "bot-audio-1",
+		Transcript:         "High-accuracy LLM audio transcript",
+		AudioTranscribedAt: "2026-12-17T01:52:52Z",
+	})
+	if err != nil || art.Transcript != "High-accuracy LLM audio transcript" {
+		t.Fatalf("audio transcript upsert failed: art=%+v err=%v", art, err)
+	}
+
+	// Subsequent Recall reconciler tick sends streaming STT again: MUST NOT overwrite LLM transcript.
+	art, err = st.UpsertMeetingArtifact(ctx, MeetingArtifact{
+		BotID:      "bot-audio-1",
+		Transcript: "Recall streaming draft with typo",
+		LastEvent:  "reconcile",
+	})
+	if err != nil {
+		t.Fatalf("reconcile upsert failed: %v", err)
+	}
+	if art.Transcript != "High-accuracy LLM audio transcript" {
+		t.Fatalf("LLM audio transcript was overwritten by Recall STT: %q", art.Transcript)
+	}
+}

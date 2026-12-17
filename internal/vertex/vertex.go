@@ -1038,7 +1038,7 @@ func (s *Synthesizer) TranscribeMeetingAudio(ctx context.Context, req orchestrat
 		fmt.Fprintf(&b, "\nProject domain glossary (Master Book TOC):\n%s\n", truncateRunes(strings.TrimSpace(req.BookTOC), 1800))
 	}
 	if strings.TrimSpace(req.RecallTranscript) != "" {
-		fmt.Fprintf(&b, "\nRecall streaming diarization draft (for speaker attribution reference only; trust the raw audio over any STT mistakes):\n%s\n", truncateRunes(strings.TrimSpace(req.RecallTranscript), 8000))
+		fmt.Fprintf(&b, "\nRecall streaming diarization draft (for speaker attribution reference only; trust the raw audio over any STT mistakes):\n%s\n", truncateRunes(strings.TrimSpace(req.RecallTranscript), 32000))
 	}
 	b.WriteString("\nProduce the accurate speaker-attributed transcript from the attached audio recording.")
 
@@ -1116,6 +1116,12 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 	if strings.TrimSpace(req.Title) != "" {
 		fmt.Fprintf(&b, "Title: %s\n", strings.TrimSpace(req.Title))
 	}
+	if strings.TrimSpace(req.EventDate) != "" {
+		fmt.Fprintf(&b, "Exact event date (MUST use this exact date in briefing slug and prose; never guess a different date): %s\n", strings.TrimSpace(req.EventDate))
+	}
+	if len(req.Participants) > 0 {
+		fmt.Fprintf(&b, "Meeting participants: %s\n", strings.Join(req.Participants, ", "))
+	}
 	if strings.TrimSpace(req.StyleGuide) != "" {
 		fmt.Fprintf(&b, "\nMaster Book STYLE_GUIDE (obey strictly):\n%s\n", truncateRunes(strings.TrimSpace(req.StyleGuide), 5000))
 	}
@@ -1155,6 +1161,7 @@ func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.Ed
 			"Markdown tables for multi-attribute comparisons, numbers, portfolio splits, criteria, and action items, " +
 			"bold lead-ins for bullets and first-column table labels only, " +
 			"ZERO inline parentheses (...), ZERO em dashes (—), ZERO scare quotes, ZERO inline backticks around prose, numbers, percentages, currencies, dates, or names, and ZERO body horizontal rules (---). " +
+			"Escape literal dollar signs in prose and tables as \\$ (for example \\$2M, \\$0.01) so KaTeX math rendering never triggers. " +
 			"Structure cleanly with: # Title, a single metadata line (Date, Source, Participants), ## 1. Executive Summary, structured analytical sections with Markdown tables, and a closing section on Strategic Implications and Action Items. " +
 			"Ground EVERY number, name, and claim strictly in the provided source transcript. Output ONLY the finished Markdown with no code fence wrapper."
 	} else {
@@ -1164,11 +1171,18 @@ func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.Ed
 			"active voice, crisp 12-20 word sentences, Markdown tables over nested bullet walls, " +
 			"bold lead-ins for bullets and first-column table labels only, " +
 			"ZERO inline parentheses (...), ZERO em dashes (—), ZERO scare quotes, ZERO inline backticks around prose/numbers/names, and ZERO body horizontal rules (---). " +
+			"Escape literal dollar signs in prose and tables as \\$ (for example \\$2M, \\$0.01) so KaTeX math rendering never triggers. " +
 			"Start with a clear descriptive ## or ### section heading (used as the deep-link anchor), include any provided related briefing link cleanly, cite the source once in plain prose (no duplicate Source: footer), and output ONLY the Markdown section with no code fence wrapper."
 	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Target chapter slug: %s\nTitle: %s\n", strings.TrimSpace(req.Slug), strings.TrimSpace(req.Title))
+	if strings.TrimSpace(req.EventDate) != "" {
+		fmt.Fprintf(&b, "Exact event date (MUST match this date): %s\n", strings.TrimSpace(req.EventDate))
+	}
+	if len(req.Participants) > 0 {
+		fmt.Fprintf(&b, "Meeting participants: %s\n", strings.Join(req.Participants, ", "))
+	}
 	if strings.TrimSpace(req.Summary) != "" {
 		fmt.Fprintf(&b, "Editorial intent: %s\n", strings.TrimSpace(req.Summary))
 	}

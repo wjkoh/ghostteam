@@ -1124,7 +1124,10 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 		merged.Title = in.Title
 	}
 	if in.Transcript != "" {
-		merged.Transcript = in.Transcript
+		// Never overwrite a direct multimodal LLM audio transcript with a lower-accuracy Recall STT fallback.
+		if existing.AudioTranscribedAt == "" || in.AudioTranscribedAt != "" {
+			merged.Transcript = in.Transcript
+		}
 	}
 	if len(in.ChatMessages) > 0 {
 		merged.ChatMessages = mergeChatMessages(existing.ChatMessages, in.ChatMessages)

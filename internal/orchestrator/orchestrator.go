@@ -2393,11 +2393,15 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 		})
 	}
 
+	inboundTranscript := strings.TrimSpace(ev.Transcript)
+	if existingArt.AudioTranscribedAt != "" {
+		inboundTranscript = ""
+	}
 	art, err := o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
 		BotID:        ev.BotID,
 		MeetingUID:   meetingUID,
 		Title:        title,
-		Transcript:   strings.TrimSpace(ev.Transcript),
+		Transcript:   inboundTranscript,
 		ChatMessages: storeChats,
 		Participants: ev.Participants,
 		AudioURL:     ev.AudioURL,
@@ -2524,7 +2528,19 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 	if art.CompiledAt == "" && combinedText != "" && o.compiler != nil {
 		var updatedChapters []string
 		var updatedLinks []string
-		if cRes, cErr := o.CompileAndApply(ctx, "meeting", ev.BotID, 0, art.Title, combinedText); cErr == nil {
+		eventTime := art.CreatedAt
+		if eventTime.IsZero() {
+			eventTime = time.Now().UTC()
+		}
+		if cRes, cErr := o.CompileAndApplyWithMeta(ctx, CompileMeta{
+			SourceKind:   "meeting",
+			SourceRef:    ev.BotID,
+			OwnerUserID:  0,
+			Title:        art.Title,
+			EventTime:    eventTime,
+			Participants: art.Participants,
+			RawContent:   combinedText,
+		}); cErr == nil {
 			updatedChapters = cRes.UpdatedChapters
 			updatedLinks = cRes.UpdatedLinks
 			_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{

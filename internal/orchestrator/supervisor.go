@@ -23,6 +23,8 @@ type CompileKnowledgeRequest struct {
 	SourceKind     string
 	SourceRef      string
 	Title          string
+	EventDate      string
+	Participants   []string
 	RawContent     string
 	BookTOC        string
 	StyleGuide     string
@@ -87,6 +89,8 @@ type EditorialDraftRequest struct {
 	Mode            string // "new_chapter" | "chapter_patch"
 	Slug            string
 	Title           string
+	EventDate       string
+	Participants    []string
 	Summary         string
 	Citation        string
 	StyleGuide      string
@@ -135,6 +139,30 @@ type CompileSummary struct {
 	UpdatedLinks    []string
 }
 
+// CompileMeta bundles source metadata (including real event date and participant roster) for CompileAndApplyWithMeta.
+type CompileMeta struct {
+	SourceKind   string
+	SourceRef    string
+	OwnerUserID  int64
+	Title        string
+	EventTime    time.Time
+	Participants []string
+	RawContent   string
+}
+
+func formatEventDatePT(t time.Time) string {
+	if t.IsZero() {
+		t = time.Now().UTC()
+	}
+	if loc, err := time.LoadLocation("America/Los_Angeles"); err == nil {
+		local := t.In(loc)
+		return fmt.Sprintf("%s · slug date %s", local.Format("January 2, 2006 3:04 PM MST"), local.Format("2006-01-02"))
+	}
+	// Fallback when tzdata is absent in minimal images: fixed PST offset (-08:00).
+	local := t.In(time.FixedZone("PST", -8*3600))
+	return fmt.Sprintf("%s · slug date %s", local.Format("January 2, 2006 3:04 PM MST"), local.Format("2006-01-02"))
+}
+
 // CompileAndApply runs the HIGH-thinking Knowledge Compiler on raw content, stores private or immature notes
 // strictly in GhostTeam SQLite, auto-patches low-risk cited facts to Ghostbook, and queues 1-tap pilot_admin
 // Telegram approval for high-risk or architectural Master Book edits.
@@ -144,6 +172,24 @@ func (o *Orchestrator) CompileAndApply(
 	ownerUserID int64,
 	title, rawContent string,
 ) (CompileSummary, error) {
+	return o.CompileAndApplyWithMeta(ctx, CompileMeta{
+		SourceKind:  sourceKind,
+		SourceRef:   sourceRef,
+		OwnerUserID: ownerUserID,
+		Title:       title,
+		EventTime:   time.Now().UTC(),
+		RawContent:  rawContent,
+	})
+}
+
+// CompileAndApplyWithMeta runs the HIGH-thinking Knowledge Compiler with explicit event date and participant metadata.
+func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta CompileMeta) (CompileSummary, error) {
+	sourceKind := meta.SourceKind
+	sourceRef := meta.SourceRef
+	ownerUserID := meta.OwnerUserID
+	title := meta.Title
+	rawContent := meta.RawContent
+	eventDate := formatEventDatePT(meta.EventTime)
 	var out CompileSummary
 	if o.compiler == nil || strings.TrimSpace(rawContent) == "" {
 		return out, nil
@@ -173,6 +219,8 @@ func (o *Orchestrator) CompileAndApply(
 		SourceKind:     sourceKind,
 		SourceRef:      sourceRef,
 		Title:          title,
+		EventDate:      eventDate,
+		Participants:   meta.Participants,
 		RawContent:     rawContent,
 		BookTOC:        toc,
 		StyleGuide:     styleGuide,
@@ -282,14 +330,16 @@ func (o *Orchestrator) CompileAndApply(
 		body := strings.TrimSpace(nc.Content)
 		if hasWriter {
 			if drafted, wErr := writer.DraftChapterMarkdown(ctx, EditorialDraftRequest{
-				Mode:       "new_chapter",
-				Slug:       slug,
-				Title:      title,
-				Summary:    strings.TrimSpace(nc.Summary),
-				Citation:   citation,
-				StyleGuide: styleGuide,
-				RawContent: rawContent,
-				DraftSeed:  body,
+				Mode:         "new_chapter",
+				Slug:         slug,
+				Title:        title,
+				EventDate:    eventDate,
+				Participants: meta.Participants,
+				Summary:      strings.TrimSpace(nc.Summary),
+				Citation:     citation,
+				StyleGuide:   styleGuide,
+				RawContent:   rawContent,
+				DraftSeed:    body,
 			}); wErr == nil && strings.TrimSpace(drafted) != "" {
 				body = strings.TrimSpace(drafted)
 			}
@@ -361,6 +411,8 @@ func (o *Orchestrator) CompileAndApply(
 				Mode:            "chapter_patch",
 				Slug:            chapter,
 				Title:           title,
+				EventDate:       eventDate,
+				Participants:    meta.Participants,
 				Summary:         strings.TrimSpace(patch.Summary),
 				Citation:        citation,
 				StyleGuide:      styleGuide,
@@ -434,8 +486,10 @@ func (o *Orchestrator) CompileAndApply(
 func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterPatchProposal, citation string) error {
 	chapter := strings.TrimSpace(patch.Chapter)
 	citedNew := strings.TrimSpace(patch.NewText)
-	if !strings.Contains(strings.ToLower(citedNew), "source:") && strings.TrimSpace(citation) != "" {
-		citedNew = fmt.Sprintf("%s\n\nSource: %s (%s)", citedNew, citation, time.Now().UTC().Format("2006-01-02"))
+	lowerNew := strings.ToLower(citedNew)
+	alreadyCited := strings.Contains(lowerNew, "source:") || strings.Contains(lowerNew, "/chapters/briefing-") || strings.Contains(lowerNew, "meeting ")
+	if !alreadyCited && strings.TrimSpace(citation) != "" {
+		citedNew = fmt.Sprintf("%s\n\nSource: %s · %s", citedNew, citation, time.Now().UTC().Format("2006-01-02"))
 	}
 	commitMsg := fmt.Sprintf("ghostteam(compiler): update %s", chapter)
 	if strings.TrimSpace(patch.Summary) != "" {
