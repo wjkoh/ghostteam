@@ -654,7 +654,7 @@ func RunServe(ctx context.Context, cfg ServerConfig, onReady func(addr string)) 
 			runGoalSupervisor(ctx, workCtx, rt.Orchestrator, rt.Telemetry, time.Duration(supervisorMinutes)*time.Minute, rt.Logger)
 		})
 		startWorker(func() {
-			runPRReviewGateLoop(ctx, workCtx, rt.Orchestrator, rt.Telemetry, 60*time.Second, rt.Logger)
+			runPRReviewGateLoop(ctx, workCtx, rt.Orchestrator, rt.Telemetry, 15*time.Second, rt.Logger)
 		})
 		rt.Logger.Info("24/7 autonomous goal supervisor enabled", "interval_minutes", supervisorMinutes)
 	}
@@ -888,7 +888,7 @@ func runPRReviewGateLoop(stopCtx, workCtx context.Context, orch *orchestrator.Or
 	select {
 	case <-stopCtx.Done():
 		return
-	case <-time.After(10 * time.Second):
+	case <-time.After(5 * time.Second):
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

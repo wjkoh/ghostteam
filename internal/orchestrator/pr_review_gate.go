@@ -484,12 +484,19 @@ func (o *Orchestrator) dispatchPRFixRound(ctx context.Context, item trackedPRRev
 		item.PRNumber, item.Repo, item.PRNumber, nextFixRound,
 		item.Repo, item.PRNumber, snap.URL, o.prAuthorshipAndBodyRules(),
 	)
-	payload, _ := json.Marshal(map[string]any{
+	authorName, authorEmail := parseNameEmail(o.wl.PRCommitAuthor)
+	payloadMap := map[string]any{
 		"repo":      item.Repo,
+		"branch":    item.Branch,
 		"objective": taskPrompt,
 		"mode":      "self_improve_pr_fix",
 		"max_turns": 30,
-	})
+	}
+	if authorName != "" && authorEmail != "" {
+		payloadMap["git_author_name"] = authorName
+		payloadMap["git_author_email"] = authorEmail
+	}
+	payload, _ := json.Marshal(payloadMap)
 	_, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 		Kind:        "agent_task",
 		PayloadJSON: string(payload),

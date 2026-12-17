@@ -2,14 +2,17 @@
 """Headless Vertex AI (gemini-4-neon) tool-calling agent runner for Cloud Run sandbox jobs.
 
 Uses keyless GCE Workload Identity ADC tokens and pure Python 3 stdlib to execute
-multi-turn research, coding, git, and Playwright Chromium verification tasks inside /workspace.
+multi-turn research, coding, git, GitHub PR API, and Playwright Chromium verification tasks
+inside /workspace with parallel tool batching and pre-cloned git setup.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import pathlib
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -18,6 +21,7 @@ import urllib.request
 WORKSPACE = pathlib.Path("/workspace").resolve()
 META_TOKEN_URL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 META_PROJECT_URL = "http://metadata.google.internal/computeMetadata/v1/project/project-id"
+STATE_LOCK = threading.Lock()
 
 
 def metadata_get(url: str) -> str:
@@ -74,7 +78,7 @@ TOOLS_SPEC = [
         "functionDeclarations": [
             {
                 "name": "run_shell",
-                "description": "Execute a bash command inside /workspace (for git, tests, builds, ffmpeg, grep, curl). Timeout max 120s.",
+                "description": "Execute a bash command inside /workspace (for git, tests, builds, ffmpeg, grep, curl). Timeout max 120s. Batch related shell checks with && to minimize turns.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -86,7 +90,7 @@ TOOLS_SPEC = [
             },
             {
                 "name": "read_file",
-                "description": "Read a UTF-8 text file inside /workspace (optional 1-based start_line and end_line).",
+                "description": "Read a UTF-8 text file inside /workspace (optional 1-based start_line and end_line). Emit multiple read_file calls in parallel when inspecting several files.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
@@ -120,6 +124,24 @@ TOOLS_SPEC = [
                         "new_text": {"type": "STRING"},
                     },
                     "required": ["path", "old_text", "new_text"],
+                },
+            },
+            {
+                "name": "github_pr",
+                "description": "Create a Ready-for-Review GitHub Pull Request, update a PR body, or post a PR comment using GITHUB_TOKEN without writing shell curl scripts.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "action": {"type": "STRING", "description": "One of: create, update_body, comment"},
+                        "repo": {"type": "STRING", "description": "owner/repo slug"},
+                        "title": {"type": "STRING"},
+                        "head": {"type": "STRING", "description": "Feature branch name (for create)"},
+                        "base": {"type": "STRING", "description": "Target branch (default main, for create)"},
+                        "body": {"type": "STRING", "description": "Markdown PR body or comment body"},
+                        "pr_number": {"type": "INTEGER", "description": "PR number (for update_body or comment)"},
+                        "draft": {"type": "BOOLEAN", "description": "Defaults to false (Ready-for-Review)"},
+                    },
+                    "required": ["action", "repo", "body"],
                 },
             },
             {
@@ -182,6 +204,64 @@ def call_vertex(project: str, location: str, model: str, system_prompt: str, con
     raise last_err
 
 
+def run_github_pr(args: dict) -> dict:
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not token:
+        return {"error": "GITHUB_TOKEN is not set in worker environment"}
+    action = str(args.get("action", "")).strip().lower()
+    repo = str(args.get("repo", "")).strip().strip("/")
+    body = str(args.get("body", ""))
+    if "/" not in repo:
+        return {"error": f"invalid repo slug: {repo}"}
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "ghostteam-worker",
+    }
+    if action == "create":
+        title = str(args.get("title", "")).strip()
+        head = str(args.get("head", "")).strip()
+        base = str(args.get("base", "main") or "main").strip()
+        draft = bool(args.get("draft", False))
+        if not title or not head:
+            return {"error": "create requires title and head branch"}
+        url = f"https://api.github.com/repos/{repo}/pulls"
+        method = "POST"
+        payload = {"title": title, "head": head, "base": base, "body": body, "draft": draft}
+    elif action == "update_body":
+        pr_num = int(args.get("pr_number") or 0)
+        if pr_num <= 0:
+            return {"error": "update_body requires pr_number > 0"}
+        url = f"https://api.github.com/repos/{repo}/pulls/{pr_num}"
+        method = "PATCH"
+        payload = {"body": body}
+    elif action == "comment":
+        pr_num = int(args.get("pr_number") or 0)
+        if pr_num <= 0:
+            return {"error": "comment requires pr_number > 0"}
+        url = f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments"
+        method = "POST"
+        payload = {"body": body}
+    else:
+        return {"error": f"unsupported github_pr action: {action}"}
+
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return {
+                "status": resp.status,
+                "html_url": data.get("html_url", ""),
+                "number": data.get("number", args.get("pr_number", 0)),
+                "draft": data.get("draft", False),
+            }
+    except urllib.error.HTTPError as err:
+        err_body = err.read().decode("utf-8", errors="replace")[:1200]
+        return {"error": f"github HTTP {err.code}: {err_body}"}
+
+
 def run_playwright_inspect(url: str, screenshot_name: str, result_gcs_uri: str, screenshots_gcs: list) -> dict:
     if not (url.startswith("https://") or url.startswith("http://127.0.0.1") or url.startswith("http://localhost")):
         return {"error": "url must be https:// or http://localhost"}
@@ -225,10 +305,51 @@ const fs = require('fs');
         try:
             upload_to_gcs(shot_file, dst, "image/png")
             data["screenshot_gcs_uri"] = dst
-            screenshots_gcs.append(dst)
+            with STATE_LOCK:
+                screenshots_gcs.append(dst)
         except Exception as exc:
             data["screenshot_upload_error"] = str(exc)
     return data
+
+
+def preclone_workspace(payload: dict) -> str:
+    """Pre-clone the target repository, switch to the feature branch, and set git author before Turn 1."""
+    repo_dir = WORKSPACE / "repo"
+    if repo_dir.exists():
+        return ""
+    repo_url = str(payload.get("repo_url", "")).strip()
+    repo_slug = str(payload.get("repo", "")).strip().strip("/")
+    branch = str(payload.get("branch", "")).strip()
+    mode = str(payload.get("mode", "")).strip()
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+
+    if not repo_url and "/" in repo_slug and token:
+        repo_url = f"https://x-access-token:{token}@github.com/{repo_slug}.git"
+    if not repo_url.startswith("https://"):
+        return ""
+
+    clone_cmd = ["git", "clone", "--depth", "1"]
+    if branch and mode == "self_improve_pr_fix":
+        clone_cmd += ["--branch", branch]
+    clone_cmd += [repo_url, str(repo_dir)]
+    try:
+        subprocess.run(clone_cmd, check=True, timeout=120, capture_output=True, text=True)
+        if branch and mode != "self_improve_pr_fix":
+            subprocess.run(["git", "checkout", "-b", branch], cwd=str(repo_dir), check=True, timeout=30, capture_output=True, text=True)
+        author_name = str(payload.get("git_author_name", "")).strip()
+        author_email = str(payload.get("git_author_email", "")).strip()
+        if author_name:
+            subprocess.run(["git", "config", "user.name", author_name], cwd=str(repo_dir), check=True, timeout=15)
+        if author_email:
+            subprocess.run(["git", "config", "user.email", author_email], cwd=str(repo_dir), check=True, timeout=15)
+        notes = [f"Pre-cloned repository into /workspace/repo on branch `{branch or 'default'}`."]
+        if author_name and author_email:
+            notes.append(f"Pre-configured git author `{author_name} <{author_email}>`.")
+        notes.append("Do NOT run git clone or git checkout -b again; start inspecting and editing directly.")
+        return " ".join(notes)
+    except Exception as exc:
+        print(f"preclone warning (agent can still clone manually): {exc}", file=sys.stderr, flush=True)
+        return ""
 
 
 def execute_tool(name: str, args: dict, state: dict) -> dict:
@@ -236,7 +357,8 @@ def execute_tool(name: str, args: dict, state: dict) -> dict:
         if name == "run_shell":
             cmd = str(args.get("command", "")).strip()
             timeout = min(max(int(args.get("timeout_sec") or 60), 5), 120)
-            state["commands_run"].append(cmd)
+            with STATE_LOCK:
+                state["commands_run"].append(cmd)
             proc = subprocess.run(
                 ["bash", "-lc", cmd],
                 cwd=str(WORKSPACE),
@@ -259,7 +381,8 @@ def execute_tool(name: str, args: dict, state: dict) -> dict:
             p = safe_path(str(args["path"]))
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(str(args["content"]), encoding="utf-8")
-            state["files_written"].append(str(p.relative_to(WORKSPACE)))
+            with STATE_LOCK:
+                state["files_written"].append(str(p.relative_to(WORKSPACE)))
             return {"status": "written", "path": str(p.relative_to(WORKSPACE))}
         if name == "edit_file":
             p = safe_path(str(args["path"]))
@@ -269,8 +392,11 @@ def execute_tool(name: str, args: dict, state: dict) -> dict:
             if old not in raw:
                 return {"error": "old_text not found in file"}
             p.write_text(raw.replace(old, new, 1), encoding="utf-8")
-            state["files_written"].append(str(p.relative_to(WORKSPACE)))
+            with STATE_LOCK:
+                state["files_written"].append(str(p.relative_to(WORKSPACE)))
             return {"status": "edited", "path": str(p.relative_to(WORKSPACE))}
+        if name == "github_pr":
+            return run_github_pr(args)
         if name == "playwright_inspect":
             return run_playwright_inspect(
                 str(args["url"]),
@@ -300,22 +426,21 @@ def main() -> int:
     location = os.environ.get("VERTEX_LOCATION", "global")
     project = get_project_id()
 
-    repo_url = str(payload.get("repo_url", "")).strip()
-    branch = str(payload.get("branch", "")).strip()
-    if repo_url.startswith("https://"):
-        clone_cmd = ["git", "clone", "--depth", "1"]
-        if branch:
-            clone_cmd += ["--branch", branch]
-        clone_cmd += [repo_url, str(WORKSPACE / "repo")]
-        subprocess.run(clone_cmd, check=True, timeout=120)
+    preclone_note = preclone_workspace(payload)
 
     system_prompt = (
         "You are an autonomous GhostTeam sandbox engineering and browser-verification agent running inside an isolated Linux container (/workspace). "
-        "You have bash, file read/write/edit, git, ffmpeg, and headless Playwright Chromium tools. "
+        "You have bash, file read/write/edit, native github_pr, git, ffmpeg, and headless Playwright Chromium tools. "
+        "EFFICIENCY RULE: Batch independent read_file and grep/shell tool calls in parallel within a single turn (multiple tool calls execute concurrently). "
+        "Use the native github_pr tool to create Ready-for-Review PRs, update PR bodies, and post PR comments instead of writing ad-hoc curl or Python HTTP scripts. "
+        "Aim to finish focused code changes cleanly in <= 10 turns. "
         "Verify every claim by executing commands or inspecting rendered pages before reporting completion. "
         "When finished, return a concise, concrete final report summarizing what you verified, changed, or discovered."
     )
-    contents = [{"role": "user", "parts": [{"text": f"Objective:\n{objective}"}]}]
+    user_text = f"Objective:\n{objective}"
+    if preclone_note:
+        user_text = f"Workspace Setup:\n{preclone_note}\n\n{user_text}"
+    contents = [{"role": "user", "parts": [{"text": user_text}]}]
     state = {
         "commands_run": [],
         "files_written": [],
@@ -342,12 +467,23 @@ def main() -> int:
             final_text = "\n".join(texts).strip()
             break
 
-        fn_responses = []
-        for fc in fn_calls:
-            name = fc.get("name", "")
-            args = fc.get("args") or {}
-            res = execute_tool(name, args, state)
-            fn_responses.append({"functionResponse": {"name": name, "response": res}})
+        # Execute independent batched tool calls concurrently (preserving deterministic order) unless
+        # multiple calls mutate the same file path.
+        can_parallel = len(fn_calls) > 1 and all(fc.get("name") in ("read_file", "run_shell", "github_pr") for fc in fn_calls)
+        if can_parallel:
+            with ThreadPoolExecutor(max_workers=min(8, len(fn_calls))) as pool:
+                futures = [pool.submit(execute_tool, fc.get("name", ""), fc.get("args") or {}, state) for fc in fn_calls]
+                fn_responses = [
+                    {"functionResponse": {"name": fc.get("name", ""), "response": fut.result()}}
+                    for fc, fut in zip(fn_calls, futures)
+                ]
+        else:
+            fn_responses = []
+            for fc in fn_calls:
+                name = fc.get("name", "")
+                args = fc.get("args") or {}
+                res = execute_tool(name, args, state)
+                fn_responses.append({"functionResponse": {"name": name, "response": res}})
         contents.append({"role": "user", "parts": fn_responses})
 
     output = {

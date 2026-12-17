@@ -558,12 +558,19 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.\n\n%s",
 		repo, strings.TrimSpace(apr.Body), repo, branchName, branchName, repo, repo, o.prAuthorshipAndBodyRules(),
 	)
-	payload, _ := json.Marshal(map[string]any{
+	authorName, authorEmail := parseNameEmail(o.wl.PRCommitAuthor)
+	payloadMap := map[string]any{
 		"repo":      repo,
+		"branch":    branchName,
 		"objective": taskPrompt,
 		"mode":      "self_improve_pr",
 		"max_turns": 36,
-	})
+	}
+	if authorName != "" && authorEmail != "" {
+		payloadMap["git_author_name"] = authorName
+		payloadMap["git_author_email"] = authorEmail
+	}
+	payload, _ := json.Marshal(payloadMap)
 	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 		Kind:        "agent_task",
 		PayloadJSON: string(payload),
@@ -644,12 +651,19 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 		repo, prop.Title, prop.TriggerSource, prop.ProblemEvidence, prop.ProposedChange,
 		eval.MinScore, eval.AvgScore, scorecard, repo, branchName, branchName, repo, repo, o.prAuthorshipAndBodyRules(),
 	)
-	payload, _ := json.Marshal(map[string]any{
+	authorName, authorEmail := parseNameEmail(o.wl.PRCommitAuthor)
+	payloadMap := map[string]any{
 		"repo":      repo,
+		"branch":    branchName,
 		"objective": taskPrompt,
 		"mode":      "self_improve_pr",
 		"max_turns": 36,
-	})
+	}
+	if authorName != "" && authorEmail != "" {
+		payloadMap["git_author_name"] = authorName
+		payloadMap["git_author_email"] = authorEmail
+	}
+	payload, _ := json.Marshal(payloadMap)
 	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 		Kind:        "agent_task",
 		PayloadJSON: string(payload),
