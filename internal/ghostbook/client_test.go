@@ -2,17 +2,43 @@ package ghostbook
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
 func TestGhostbookMCPClient(t *testing.T) {
 	var gotAuth string
+	var gotOldText, gotNewText, gotExpectedSHA string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
+		var req struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"matches":[]}}`))
+		switch req.Params.Name {
+		case "read_chapter":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"slug\":\"board\",\"revision_sha\":\"abc1234\",\"content_markdown\":\"# Chapter\\n\\nExisting ending paragraph.\"}"}]}}`))
+		case "patch_chapter":
+			if v, ok := req.Params.Arguments["old_text"].(string); ok {
+				gotOldText = v
+			}
+			if v, ok := req.Params.Arguments["new_text"].(string); ok {
+				gotNewText = v
+			}
+			if v, ok := req.Params.Arguments["expected_revision_sha"].(string); ok {
+				gotExpectedSHA = v
+			}
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"{\"commit_sha\":\"def5678\"}"}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"matches":[]}}`))
+		}
 	}))
 	defer srv.Close()
 
@@ -31,8 +57,11 @@ func TestGhostbookMCPClient(t *testing.T) {
 	if err != nil || ch == "" {
 		t.Fatalf("ReadChapter failed: ch=%q err=%v", ch, err)
 	}
-	if err := cli.PatchChapter(context.Background(), "board", "sync", "# Board"); err != nil {
+	if err := cli.PatchChapter(context.Background(), "board", "sync", "### Added Section"); err != nil {
 		t.Fatalf("PatchChapter failed: %v", err)
+	}
+	if gotOldText != "Existing ending paragraph." || !strings.Contains(gotNewText, "### Added Section") || gotExpectedSHA != "abc1234" {
+		t.Fatalf("expected surgical append via read_chapter anchor, got old=%q new=%q sha=%q", gotOldText, gotNewText, gotExpectedSHA)
 	}
 	if _, err := cli.TableOfContents(context.Background()); err != nil {
 		t.Fatalf("TableOfContents failed: %v", err)
@@ -40,8 +69,14 @@ func TestGhostbookMCPClient(t *testing.T) {
 	if err := cli.PatchChapterSurgical(context.Background(), "04-rails", "update", "sha123", "old", "new"); err != nil {
 		t.Fatalf("PatchChapterSurgical failed: %v", err)
 	}
-	unwrapped := unwrapMCPText("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello world\"}]}}\n")
-	if unwrapped != "hello world" {
-		t.Fatalf("expected unwrapped SSE MCP text, got %q", unwrapped)
+	unwrapped, err := unwrapMCPText("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello world\"}]}}\n")
+	if err != nil || unwrapped != "hello world" {
+		t.Fatalf("expected unwrapped SSE MCP text, got %q err=%v", unwrapped, err)
+	}
+	if _, err := unwrapMCPText(`{"jsonrpc":"2.0","id":2,"result":{"isError":true,"content":[{"type":"text","text":"old_text is required"}]}}`); err == nil || !strings.Contains(err.Error(), "old_text is required") {
+		t.Fatalf("expected MCP isError to fail closed with Go error, got %v", err)
+	}
+	if _, err := unwrapMCPText(`{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid params"}}`); err == nil || !strings.Contains(err.Error(), "invalid params") {
+		t.Fatalf("expected JSON-RPC error to fail closed with Go error, got %v", err)
 	}
 }

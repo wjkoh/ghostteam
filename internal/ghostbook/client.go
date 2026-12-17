@@ -116,6 +116,35 @@ func (c *Client) PatchChapter(ctx context.Context, slug, message, content string
 	if c.baseURL == "" {
 		return nil
 	}
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return nil
+	}
+
+	// Ghostbook's patch_chapter requires surgical old_text/new_text replacement.
+	// Read the current chapter, anchor on its unique trailing block, and append cleanly.
+	if rawChap, err := c.ReadChapter(ctx, slug); err == nil {
+		var chap struct {
+			ContentMarkdown   string `json:"content_markdown"`
+			Markdown          string `json:"markdown"`
+			RevisionSHA       string `json:"revision_sha"`
+			LatestRevisionSHA string `json:"latest_revision_sha"`
+		}
+		if json.Unmarshal([]byte(rawChap), &chap) == nil {
+			md := chap.ContentMarkdown
+			if md == "" {
+				md = chap.Markdown
+			}
+			sha := strings.TrimSpace(chap.RevisionSHA)
+			if sha == "" {
+				sha = strings.TrimSpace(chap.LatestRevisionSHA)
+			}
+			if anchor := findUniqueTrailingAnchor(md); anchor != "" {
+				return c.PatchChapterSurgical(ctx, slug, message, sha, anchor, anchor+"\n\n"+content)
+			}
+		}
+	}
+
 	payload, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
@@ -134,6 +163,28 @@ func (c *Client) PatchChapter(ctx context.Context, slug, message, content string
 	}
 	_, err = c.postMCP(ctx, payload)
 	return err
+}
+
+func findUniqueTrailingAnchor(markdown string) string {
+	trimmed := strings.TrimRight(markdown, "\r\n")
+	if trimmed == "" {
+		return ""
+	}
+	lines := strings.Split(trimmed, "\n")
+	// Try increasingly longer trailing slices until the anchor matches uniquely in the chapter.
+	for _, window := range []int{1, 2, 3, 5, 8, 15, len(lines)} {
+		if window > len(lines) {
+			window = len(lines)
+		}
+		cand := strings.TrimSpace(strings.Join(lines[len(lines)-window:], "\n"))
+		if cand == "" {
+			continue
+		}
+		if strings.Count(markdown, cand) == 1 {
+			return cand
+		}
+	}
+	return trimmed
 }
 
 func (c *Client) PatchChapterSurgical(ctx context.Context, slug, commitMessage, expectedSHA, oldText, newText string) error {
@@ -242,10 +293,10 @@ func (c *Client) postMCP(ctx context.Context, body []byte) (string, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("ghostbook mcp status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	return unwrapMCPText(string(raw)), nil
+	return unwrapMCPText(string(raw))
 }
 
-func unwrapMCPText(raw string) string {
+func unwrapMCPText(raw string) (string, error) {
 	body := strings.TrimSpace(raw)
 	// Handle MCP Streamable HTTP SSE frames (event: message\ndata: {...}).
 	if strings.Contains(body, "data:") {
@@ -261,23 +312,38 @@ func unwrapMCPText(raw string) string {
 		}
 	}
 	var rpc struct {
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
 		Result struct {
+			IsError bool `json:"isError"`
 			Content []struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			} `json:"content"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(body), &rpc); err == nil && len(rpc.Result.Content) > 0 {
+	if err := json.Unmarshal([]byte(body), &rpc); err == nil {
+		if rpc.Error != nil {
+			return "", fmt.Errorf("ghostbook mcp rpc error %d: %s", rpc.Error.Code, strings.TrimSpace(rpc.Error.Message))
+		}
 		var parts []string
 		for _, item := range rpc.Result.Content {
 			if t := strings.TrimSpace(item.Text); t != "" {
 				parts = append(parts, t)
 			}
 		}
-		if len(parts) > 0 {
-			return strings.Join(parts, "\n")
+		text := strings.Join(parts, "\n")
+		if rpc.Result.IsError {
+			if text == "" {
+				text = body
+			}
+			return "", fmt.Errorf("ghostbook mcp tool error: %s", text)
+		}
+		if text != "" {
+			return text, nil
 		}
 	}
-	return body
+	return body, nil
 }
