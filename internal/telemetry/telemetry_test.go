@@ -2,6 +2,8 @@ package telemetry
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -14,7 +16,7 @@ func TestCollectorRingBufferRedactionAndCounters(t *testing.T) {
 	logger := slog.New(col.WrapHandler(base))
 
 	logger.Info("startup", "api_key", "super-secret-value", "team_id", "acme")
-	logger.Warn("vertex retry", "status", 503, "bearer_token", "tok_123")
+	logger.Warn("vertex retry", "status", 503, "bearer_token", "tok_123", "err", errors.New("permission denied on job"))
 	col.RecordHTTP(200)
 	col.RecordHTTP(500)
 	col.RecordLLMCall(LLMCallTrace{
@@ -47,6 +49,14 @@ func TestCollectorRingBufferRedactionAndCounters(t *testing.T) {
 	}
 	if len(snap.RecentErrors) != 1 || snap.RecentErrors[0].Attrs["bearer_token"] != "[REDACTED]" {
 		t.Fatalf("expected redacted recent error, got %+v", snap.RecentErrors)
+	}
+	// Regression: Go error values must serialize as readable error text in /api/telemetry JSON, never {}.
+	rawJSON, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("json.Marshal(snap): %v", err)
+	}
+	if !strings.Contains(string(rawJSON), "permission denied on job") || strings.Contains(string(rawJSON), `"err":{}`) {
+		t.Fatalf("expected error string serialized cleanly in telemetry JSON, got %s", string(rawJSON))
 	}
 	if len(snap.RecentLogs) != 2 || snap.RecentLogs[1].Attrs["api_key"] != "[REDACTED]" {
 		t.Fatalf("expected redacted api_key in logs, got %+v", snap.RecentLogs)

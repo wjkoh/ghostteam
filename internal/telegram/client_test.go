@@ -224,3 +224,44 @@ func TestClientGetUpdatesCallbackHTMLFallbackAndMimeInference(t *testing.T) {
 		}
 	}
 }
+
+func TestClientIsChatMember(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bottest-token/getChatMember" {
+			http.NotFound(w, r)
+			return
+		}
+		uid := r.URL.Query().Get("user_id")
+		w.Header().Set("Content-Type", "application/json")
+		switch uid {
+		case "10001":
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"status":"creator"}}`))
+		case "10002":
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"status":"member"}}`))
+		case "10003":
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"status":"left"}}`))
+		case "10004":
+			http.Error(w, `{"ok":false,"description":"Bad Request: user not found"}`, http.StatusBadRequest)
+		default:
+			http.Error(w, "internal error", http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient("test-token", nil, nil)
+	cli.SetBaseURL(srv.URL)
+
+	for uid, want := range map[int64]bool{10001: true, 10002: true, 10003: false, 10004: false} {
+		got, err := cli.IsChatMember(context.Background(), -99020, uid)
+		if err != nil || got != want {
+			t.Fatalf("IsChatMember(%d) = (%v, %v), want (%v, nil)", uid, got, err, want)
+		}
+	}
+	if _, err := cli.IsChatMember(context.Background(), -99020, 99999); err == nil {
+		t.Fatal("expected error on 500 getChatMember response")
+	}
+	unconfigured := NewClient("", nil, nil)
+	if _, err := unconfigured.IsChatMember(context.Background(), -99020, 10001); err == nil {
+		t.Fatal("expected error when bot token unset")
+	}
+}

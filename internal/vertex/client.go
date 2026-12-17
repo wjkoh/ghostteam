@@ -41,6 +41,7 @@ var (
 	_ orchestrator.Synthesizer             = (*Synthesizer)(nil)
 	_ orchestrator.MeetingAudioTranscriber = (*Synthesizer)(nil)
 	_ orchestrator.KnowledgeCompiler       = (*Compiler)(nil)
+	_ orchestrator.SelfImprovementPanel    = (*Compiler)(nil)
 )
 
 const inlineAudioThresholdBytes = 12 << 20 // 12 MiB inlineData cap; larger MP3s upload to GCS fileData

@@ -131,3 +131,52 @@ func TestCloudRunConfigFromEnvAndGCSResultPolling(t *testing.T) {
 		t.Fatal("expected error for non-gs:// URI")
 	}
 }
+
+func TestCloudRunUploadGCSObject(t *testing.T) {
+	t.Parallel()
+	var gotAuth, gotCT, gotPath string
+	var gotBody []byte
+	failNext := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failNext {
+			http.Error(w, "storage unavailable", http.StatusInternalServerError)
+			return
+		}
+		gotAuth = r.Header.Get("Authorization")
+		gotCT = r.Header.Get("Content-Type")
+		gotPath = r.URL.RequestURI()
+		buf := make([]byte, 1024)
+		n, _ := r.Body.Read(buf)
+		gotBody = buf[:n]
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"backups/acme/ghostteam.db.gz"}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{
+		Project:      "acme-proj",
+		JobName:      "ghostteam-worker",
+		ResultBucket: "acme-backups",
+		GCSBaseURL:   srv.URL,
+	})
+	cli.SetHTTPClient(srv.Client())
+	cli.SetTokenSource(staticToken("tok_up"))
+
+	uri, err := cli.UploadGCSObject(context.Background(), "backups/acme/ghostteam.db.gz", "application/gzip", []byte("gz-payload"))
+	if err != nil {
+		t.Fatalf("UploadGCSObject: %v", err)
+	}
+	if uri != "gs://acme-backups/backups/acme/ghostteam.db.gz" || gotAuth != "Bearer tok_up" || gotCT != "application/gzip" || string(gotBody) != "gz-payload" {
+		t.Fatalf("unexpected upload details: uri=%q auth=%q ct=%q body=%q path=%q", uri, gotAuth, gotCT, string(gotBody), gotPath)
+	}
+
+	failNext = true
+	if _, err := cli.UploadGCSObject(context.Background(), "backups/acme/fail.db.gz", "", []byte("x")); err == nil {
+		t.Fatal("expected error on GCS 500 response")
+	}
+
+	noBucket := NewClient(Config{Project: "acme"})
+	if _, err := noBucket.UploadGCSObject(context.Background(), "a.gz", "", []byte("x")); err == nil {
+		t.Fatal("expected error when ResultBucket empty")
+	}
+}

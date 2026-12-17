@@ -245,3 +245,41 @@ func TestHermeticEndToEndServerWebhookApprovalAndGracefulDrain(t *testing.T) {
 		t.Fatal("timed out waiting for graceful drain")
 	}
 }
+
+func TestBuildRuntimeWiresAdaptersAndEnvHelpers(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "test-gemini-key")
+	t.Setenv("VERTEX_PROJECT", "acme-proj")
+	t.Setenv("CLOUDRUN_JOB_NAME", "ghostteam-worker")
+	t.Setenv("MEDIA_GCS_BUCKET", "acme-backups")
+	t.Setenv("BUILDER_GITHUB_OWNER", "acme")
+	t.Setenv("BUILDER_GITHUB_REPO", "demo-v0")
+	t.Setenv("BUILDER_GITHUB_TOKEN", "ghp_test")
+	t.Setenv("RECALL_API_KEY", "rc_test")
+	t.Setenv("DASHBOARD_TOKEN", "dash_tok")
+	t.Setenv("TEST_INT_VAR", "42")
+	t.Setenv("TEST_BOOL_ON", "true")
+	t.Setenv("TEST_BOOL_OFF", "off")
+
+	if envInt("TEST_INT_VAR", 7) != 42 || envInt("TEST_INT_MISSING", 7) != 7 {
+		t.Fatal("envInt parsing failed")
+	}
+	if !envBool("TEST_BOOL_ON", false) || envBool("TEST_BOOL_OFF", true) || !envBool("TEST_BOOL_MISSING", true) {
+		t.Fatal("envBool parsing failed")
+	}
+
+	wlPath := filepath.Join("..", "..", "examples", "whitelist.example.json")
+	dbPath := filepath.Join(t.TempDir(), "rt.db")
+	rt, err := BuildRuntime(ServerConfig{
+		WhitelistPath: wlPath,
+		DBPath:        dbPath,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}, context.Background(), nil)
+	if err != nil {
+		t.Fatalf("BuildRuntime: %v", err)
+	}
+	t.Cleanup(func() { _ = rt.Store.Close() })
+
+	if rt.Orchestrator == nil || rt.Recall == nil || rt.Telemetry == nil {
+		t.Fatalf("expected all runtime adapters wired, got %+v", rt)
+	}
+}

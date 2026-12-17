@@ -12,6 +12,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/email"
 	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
@@ -407,4 +408,80 @@ func FuzzTruncateTelegramHTML(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestVertexSelfImprovementPanelAndGroupRecapLiveRoster(t *testing.T) {
+	var sawLiveMembers bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rawBody, _ := json.Marshal(body)
+		s := string(rawBody)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(s, "autonomous engineering discovery lead"):
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"proposals\":[{\"repo\":\"acme/demo-v0\",\"title\":\"Add wire banner\",\"problem_evidence\":\"Ch4 update\",\"proposed_change\":\"Show banner\",\"trigger_source\":\"Book commit\",\"risk\":\"low\"}]}"}]}}]}`))
+		case strings.Contains(s, "independent four-persona review panel"):
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"reviews\":[{\"persona\":\"product_value\",\"score\":0.92,\"critique\":\"Clear gain\"},{\"persona\":\"architect_security\",\"score\":0.91,\"critique\":\"Safe\"},{\"persona\":\"simplicity_roi\",\"score\":0.89,\"critique\":\"Small diff\"},{\"persona\":\"strategic_alignment\",\"score\":0.90,\"critique\":\"Aligned\"}],\"summary\":\"Strong consensus.\"}"}]}}]}`))
+		case strings.Contains(s, "live_members=[Alice Smith, Bob Jones]"):
+			sawLiveMembers = true
+			richHTML := "<b>Acme Discovery Call Recap</b>\n<i>Dec 16, Alice and Bob</i>\n\n<b>Key Findings</b>\n" +
+				strings.Repeat("Concrete product findings with 50~60% allocation details. ", 20) +
+				"\n\n<b>Master Book Updates</b>\n<blockquote>• <a href=\"https://book.example.com/chapters/briefing-1\">Briefing</a>\n• <a href=\"https://book.example.com/chapters/04-rails#sec\">Chapter 4</a></blockquote>"
+			inner, _ := json.Marshal(map[string]any{
+				"chat_id":   -99020,
+				"rationale": "Matches live members.",
+				"message":   richHTML,
+			})
+			outer, _ := json.Marshal(map[string]any{
+				"candidates": []any{map[string]any{
+					"content": map[string]any{
+						"parts": []any{map[string]any{"text": string(inner)}},
+					},
+				}},
+			})
+			_, _ = w.Write(outer)
+		default:
+			http.Error(w, "unexpected prompt", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL})
+	cli.SetHTTPClient(srv.Client())
+	ctx := context.Background()
+
+	comp := NewCompiler(cli)
+	props, err := comp.DiscoverImprovements(ctx, orchestrator.SelfImproveDiscoveryRequest{
+		AllowedRepos:    []string{"acme/demo-v0"},
+		RecentBookDiffs: "- [abc] Updated Ch4",
+	})
+	if err != nil || len(props) != 1 || props[0].Repo != "acme/demo-v0" {
+		t.Fatalf("DiscoverImprovements: props=%+v err=%v", props, err)
+	}
+	eval, err := comp.EvaluateProposal(ctx, props[0], "TOC")
+	if err != nil || len(eval.Reviews) != 4 || eval.Reviews[0].Score < 0.9 {
+		t.Fatalf("EvaluateProposal: eval=%+v err=%v", eval, err)
+	}
+
+	synth := NewSynthesizer(cli, "https://book.example.com")
+	routed, err := synth.RouteGroupRecap(ctx, orchestrator.GroupRouteRequest{
+		SourceKind:   "meeting_recap",
+		Title:        "Acme Discovery Call",
+		Participants: []string{"Alice Smith", "Bob Jones"},
+		Summary:      "Detailed SFO findings",
+		LinkURL:      "https://book.example.com/chapters/briefing-1",
+		Groups: []config.GroupChat{
+			{ChatID: -99020, Name: "SF Group", Mode: config.ModeApprovalGatedPost, Audience: "SF team"},
+		},
+		GroupMembers: map[int64][]string{
+			-99020: {"Alice Smith", "Bob Jones"},
+		},
+	}, 3500)
+	if err != nil {
+		t.Fatalf("RouteGroupRecap: %v", err)
+	}
+	if !sawLiveMembers || routed.ChatID != -99020 || len(routed.Message) <= 1200 || !strings.Contains(routed.Message, "</blockquote>") {
+		t.Fatalf("expected live_members prompt and >1200-char balanced HTML recap, saw=%v routed=%+v", sawLiveMembers, routed)
+	}
 }

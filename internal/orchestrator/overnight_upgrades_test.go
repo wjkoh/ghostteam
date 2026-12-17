@@ -16,6 +16,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telegram"
 )
 
 type fakeCloudRunFeedbackAndBackup struct {
@@ -277,5 +278,87 @@ func TestLiveTelegramGroupRosterRefreshAndRoutingInjection(t *testing.T) {
 	_ = orch.draftGroupRecap(ctx, "meeting_recap", "Discovery Call", []string{"Alice Smith", "Bob Jones"}, "Call notes", "https://book.example.com/chapters/b1", "")
 	if len(router.lastReq.GroupMembers[-99020]) != 3 {
 		t.Fatalf("expected live 3-member roster injected into GroupRouteRequest for -99020, got %+v", router.lastReq.GroupMembers)
+	}
+}
+
+type failingSendTG struct {
+	fakeTG
+	failErr error
+}
+
+func (f *failingSendTG) SendMessage(ctx context.Context, req policy.TelegramRequest, markup *telegram.InlineKeyboardMarkup) (policy.Decision, error) {
+	if f.failErr != nil {
+		return policy.Decision{Allow: true}, f.failErr
+	}
+	return f.fakeTG.SendMessage(ctx, req, markup)
+}
+
+// TestGroupRecapCharacterLimitInvariantAndSendRollback locks two real production regressions:
+// 1) A rich 1,800-char 5-link HTML group recap must pass BOTH draft generation AND policy.Engine approval.
+// 2) Any Telegram send failure must roll the approval cleanly back to pending via ReopenApproval.
+func TestGroupRecapCharacterLimitInvariantAndSendRollback(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -99020, Name: "Working Group SF", Mode: config.ModeApprovalGatedPost, Audience: "SF execution team"},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "limit_rollback.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	ftg := &failingSendTG{
+		fakeTG:  fakeTG{pol: pol, store: st},
+		failErr: os.ErrDeadlineExceeded,
+	}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: ftg})
+	ctx := context.Background()
+
+	richHTML := "<b>Acme Singapore SFO Discovery Call Summary</b>\n<i>Dec 16, Team Sync</i>\n\n" +
+		strings.Repeat("Detailed findings covering 50~60% US allocation and 2~3% quarterly credit yield. ", 16) +
+		"\n\n<b>Master Book Updates</b>\n<blockquote>" +
+		"• <a href=\"https://book.example.com/chapters/briefing-1\">Briefing</a>\n" +
+		"• <a href=\"https://book.example.com/chapters/03-gtm#wedge\">Chapter 3</a>\n" +
+		"• <a href=\"https://book.example.com/chapters/04-rails#pb\">Chapter 4</a>\n" +
+		"• <a href=\"https://book.example.com/chapters/05-shelf#deals\">Chapter 5</a>\n" +
+		"• <a href=\"https://book.example.com/chapters/13-sg#playbook\">Chapter 13</a></blockquote>"
+	if len(richHTML) < 1600 || len(richHTML) > 3500 {
+		t.Fatalf("test fixture must sit between 1600 and 3500 chars to catch 1200-char policy drift, got %d", len(richHTML))
+	}
+
+	aprID, err := st.CreateApproval(ctx, store.Approval{
+		Kind:         "group_post",
+		TargetUserID: -99020,
+		Body:         richHTML,
+		MetadataJSON: `{"group_name":"Working Group SF"}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+
+	// 1. Simulated Telegram error MUST roll approval back to pending (never lost as approved).
+	if _, err := orch.ReviewGroupPostApproval(ctx, aprID, "approve", "", -99020, "", 10001); err == nil {
+		t.Fatal("expected error on simulated Telegram failure")
+	}
+	afterFail, err := st.GetApproval(ctx, aprID)
+	if err != nil || afterFail.Status != "pending" {
+		t.Fatalf("expected failed send rolled back to pending, got %+v err=%v", afterFail, err)
+	}
+
+	// 2. Once Telegram succeeds, the 1,800-char rich HTML recap MUST pass real policy.Engine and send cleanly.
+	ftg.failErr = nil
+	decided, err := orch.ReviewGroupPostApproval(ctx, aprID, "approve", "", -99020, "", 10001)
+	if err != nil || decided.Status != "approved" {
+		t.Fatalf("expected rich 1,800-char HTML group recap approved through real policy.Engine, got decided=%+v err=%v", decided, err)
+	}
+	if len(ftg.sent) != 1 || ftg.sent[0].ChatID != -99020 || ftg.sent[0].ParseMode != "HTML" {
+		t.Fatalf("expected 1 HTML group message sent to -99020, got %+v", ftg.sent)
 	}
 }

@@ -234,7 +234,15 @@ func (h *teeHandler) Handle(ctx context.Context, r slog.Record) error {
 			attrs[key] = "[REDACTED]"
 			return
 		}
-		attrs[key] = a.Value.Resolve().Any()
+		val := a.Value.Resolve().Any()
+		switch typed := val.(type) {
+		case error:
+			attrs[key] = typed.Error()
+		case interface{ String() string }:
+			attrs[key] = typed.String()
+		default:
+			attrs[key] = val
+		}
 	}
 	for _, a := range h.baseAttrs {
 		addAttr(a)

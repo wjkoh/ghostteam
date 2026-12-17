@@ -389,3 +389,62 @@ func TestStoreMigrationsMetricsGoalsApprovalsAndEmails(t *testing.T) {
 		t.Fatalf("Metrics: %+v err=%v", m, err)
 	}
 }
+
+func TestStoreBackupToFileDynamicUsersAndEmailUnmark(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "src.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if err := st.UpsertDynamicUser(ctx, DynamicUser{
+		TelegramID:  20010,
+		Handle:      "@alice_dyn",
+		DisplayName: "Alice Dyn",
+		Email:       "alice.dyn@example.com",
+		Tier:        "verified_inbound",
+		Timezone:    "UTC",
+		ApprovedBy:  10001,
+	}); err != nil {
+		t.Fatalf("UpsertDynamicUser: %v", err)
+	}
+	byEmail, ok, err := st.GetDynamicUserByEmail(ctx, "ALICE.DYN@example.com")
+	if err != nil || !ok || byEmail.TelegramID != 20010 {
+		t.Fatalf("GetDynamicUserByEmail: got=%+v ok=%v err=%v", byEmail, ok, err)
+	}
+	allDyn, err := st.ListDynamicUsers(ctx)
+	if err != nil || len(allDyn) != 1 || allDyn[0].DisplayName != "Alice Dyn" {
+		t.Fatalf("ListDynamicUsers: got=%+v err=%v", allDyn, err)
+	}
+
+	first, err := st.MarkEmailProcessed(ctx, "em_1")
+	if err != nil || !first {
+		t.Fatalf("MarkEmailProcessed first: %v %v", first, err)
+	}
+	dup, err := st.MarkEmailProcessed(ctx, "em_1")
+	if err != nil || dup {
+		t.Fatalf("MarkEmailProcessed dup: %v %v", dup, err)
+	}
+	if err := st.UnmarkEmailProcessed(ctx, "em_1"); err != nil {
+		t.Fatalf("UnmarkEmailProcessed: %v", err)
+	}
+	retry, err := st.MarkEmailProcessed(ctx, "em_1")
+	if err != nil || !retry {
+		t.Fatalf("MarkEmailProcessed after unmark: %v %v", retry, err)
+	}
+
+	snapPath := filepath.Join(t.TempDir(), "backup.db")
+	if err := st.BackupToFile(ctx, snapPath); err != nil {
+		t.Fatalf("BackupToFile: %v", err)
+	}
+	restored, err := Open(snapPath)
+	if err != nil {
+		t.Fatalf("Open restored snapshot: %v", err)
+	}
+	t.Cleanup(func() { _ = restored.Close() })
+	restoredUsers, err := restored.ListDynamicUsers(ctx)
+	if err != nil || len(restoredUsers) != 1 || restoredUsers[0].TelegramID != 20010 {
+		t.Fatalf("expected dynamic user preserved in hot backup, got %+v err=%v", restoredUsers, err)
+	}
+}
