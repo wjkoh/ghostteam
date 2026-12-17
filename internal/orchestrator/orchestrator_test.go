@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -647,6 +648,8 @@ func TestIMIPCalendarInviteAutoRSVPExternalHoldAndCancel(t *testing.T) {
 
 type fakeRecallClient struct {
 	created []recall.BotRequest
+	deleted []string
+	media   map[string][]byte
 }
 
 func (f *fakeRecallClient) CreateBot(_ context.Context, req recall.BotRequest) (recall.Bot, error) {
@@ -654,8 +657,20 @@ func (f *fakeRecallClient) CreateBot(_ context.Context, req recall.BotRequest) (
 	return recall.Bot{ID: "bot_test_001"}, nil
 }
 
+func (f *fakeRecallClient) DeleteBot(_ context.Context, botID string) error {
+	f.deleted = append(f.deleted, botID)
+	return nil
+}
+
 func (f *fakeRecallClient) FetchTranscript(_ context.Context, _ string) (string, map[string]string, error) {
 	return "", nil, nil
+}
+
+func (f *fakeRecallClient) DownloadMedia(_ context.Context, mediaURL string, _ int64) ([]byte, error) {
+	if data, ok := f.media[mediaURL]; ok {
+		return data, nil
+	}
+	return []byte("ID3-sample-audio"), nil
 }
 
 func TestRecallJoinCommandCalendarAutoScheduleAndTranscriptWebhook(t *testing.T) {
@@ -672,7 +687,12 @@ func TestRecallJoinCommandCalendarAutoScheduleAndTranscriptWebhook(t *testing.T)
 	pol := policy.New(wl, st)
 	tg := &fakeTG{pol: pol, store: st}
 	mail := &fakeMail{pol: pol}
-	rc := &fakeRecallClient{}
+	rc := &fakeRecallClient{
+		media: map[string][]byte{
+			"https://cdn.example.com/audio.mp3": []byte("ID3-captured-meeting-audio"),
+		},
+	}
+	mediaDir := filepath.Join(t.TempDir(), "media")
 
 	orch := New(Dependencies{
 		Whitelist: wl,
@@ -681,6 +701,7 @@ func TestRecallJoinCommandCalendarAutoScheduleAndTranscriptWebhook(t *testing.T)
 		Telegram:  tg,
 		Email:     mail,
 		Recall:    rc,
+		MediaDir:  mediaDir,
 	})
 	ctx := context.Background()
 
@@ -810,6 +831,56 @@ func TestRecallJoinCommandCalendarAutoScheduleAndTranscriptWebhook(t *testing.T)
 	m, _ := st.Metrics(ctx)
 	if m.PendingApprovals != 1 {
 		t.Fatalf("expected 1 pending conflict escalation approval from meeting transcript, got %d", m.PendingApprovals)
+	}
+
+	// 4. Clean meeting capture persists MP3 audio to MediaDir, stores chat + participants + transcript in SQLite,
+	// and sends exactly ONE Telegram HTML recap across multiple completion webhooks.
+	sentBeforeRecap := len(tg.sent)
+	if err := orch.HandleRecallWebhook(ctx, recall.WebhookEvent{
+		Event:        "transcript.done",
+		BotID:        "bot_clean_002",
+		Metadata:     map[string]string{"meeting_uid": "mtg-recall-sched@example.com"},
+		Transcript:   "Alice Smith: Let us launch Pilot 1 cleanly.",
+		AudioURL:     "https://cdn.example.com/audio.mp3",
+		Participants: []string{"Alice Smith", "Bob Jones"},
+		ChatMessages: []recall.ChatMessage{{Sender: "Bob Jones", Text: "Shared deck link: https://book.example.com"}},
+		RawPayload:   `{"event":"transcript.done"}`,
+	}); err != nil {
+		t.Fatalf("HandleRecallWebhook clean transcript: %v", err)
+	}
+	// Second webhook (recording.done) for same bot must NOT send a duplicate recap.
+	if err := orch.HandleRecallWebhook(ctx, recall.WebhookEvent{
+		Event:      "recording.done",
+		BotID:      "bot_clean_002",
+		Metadata:   map[string]string{"meeting_uid": "mtg-recall-sched@example.com"},
+		AudioURL:   "https://cdn.example.com/audio.mp3",
+		RawPayload: `{"event":"recording.done"}`,
+	}); err != nil {
+		t.Fatalf("HandleRecallWebhook recording.done: %v", err)
+	}
+	if len(tg.sent)-sentBeforeRecap != 1 {
+		t.Fatalf("expected exactly 1 admin recap across duplicate webhooks, got %d", len(tg.sent)-sentBeforeRecap)
+	}
+	savedMP3, err := os.ReadFile(filepath.Join(mediaDir, "bot_clean_002.mp3"))
+	if err != nil || string(savedMP3) != "ID3-captured-meeting-audio" {
+		t.Fatalf("expected persisted MP3 in mediaDir, got %q err=%v", string(savedMP3), err)
+	}
+	art, err := st.GetMeetingArtifact(ctx, "bot_clean_002")
+	if err != nil || art.Title != "Scheduled Sync" || len(art.ChatMessages) != 1 || len(art.Participants) != 2 || art.AudioPath == "" {
+		t.Fatalf("unexpected persisted meeting artifact: %+v err=%v", art, err)
+	}
+
+	// 5. Cancelling a scheduled meeting deletes its scheduled Recall bot.
+	cancelFuture := strings.ReplaceAll(futureICS, "METHOD:REQUEST", "METHOD:CANCEL")
+	if err := orch.HandleInboundEmail(ctx, email.InboundEmail{
+		From:    "alice@example.com",
+		Subject: "Canceled: Scheduled Sync",
+		Text:    cancelFuture,
+	}); err != nil {
+		t.Fatalf("cancel scheduled ICS: %v", err)
+	}
+	if len(rc.deleted) != 1 || rc.deleted[0] != "bot_test_001" {
+		t.Fatalf("expected cancelled meeting to delete Recall bot_test_001, got %v", rc.deleted)
 	}
 }
 

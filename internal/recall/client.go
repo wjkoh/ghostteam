@@ -24,6 +24,7 @@ const (
 	defaultBotName   = "GhostDesk Notetaker"
 	maxWebhookBytes  = 2 << 20
 	maxTranscriptRaw = 5 << 20
+	maxMediaBytes    = 64 << 20
 	maxClockSkew     = 5 * time.Minute
 )
 
@@ -77,38 +78,54 @@ type BotRequest struct {
 	Metadata   map[string]string
 }
 
-// Bot represents a Recall.ai bot resource returned by CreateBot / GetBot.
-type Bot struct {
-	ID            string            `json:"id"`
-	MeetingURL    any               `json:"meeting_url,omitempty"`
-	BotName       string            `json:"bot_name,omitempty"`
-	JoinAt        string            `json:"join_at,omitempty"`
-	Metadata      map[string]string `json:"metadata,omitempty"`
-	TranscriptURL string            `json:"-"`
-	VideoURL      string            `json:"-"`
-	AudioURL      string            `json:"-"`
+// ChatMessage represents a single in-meeting chat message captured by Recall participant events.
+type ChatMessage struct {
+	Sender    string `json:"sender"`
+	Text      string `json:"text"`
+	To        string `json:"to,omitempty"`
+	Timestamp string `json:"timestamp,omitempty"`
 }
 
-// WebhookEvent represents a parsed Recall.ai status or transcript completion webhook.
+// Bot represents a Recall.ai bot resource returned by CreateBot / GetBot.
+type Bot struct {
+	ID                   string            `json:"id"`
+	MeetingURL           any               `json:"meeting_url,omitempty"`
+	BotName              string            `json:"bot_name,omitempty"`
+	JoinAt               string            `json:"join_at,omitempty"`
+	Metadata             map[string]string `json:"metadata,omitempty"`
+	RecordingID          string            `json:"-"`
+	TranscriptURL        string            `json:"-"`
+	VideoURL             string            `json:"-"`
+	AudioURL             string            `json:"-"`
+	ParticipantEventsURL string            `json:"-"`
+	ParticipantsURL      string            `json:"-"`
+}
+
+// WebhookEvent represents a parsed Recall.ai status, recording, or artifact completion webhook.
 type WebhookEvent struct {
-	Event       string            `json:"event"`
-	BotID       string            `json:"bot_id"`
-	StatusCode  string            `json:"status_code,omitempty"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
-	Transcript  string            `json:"transcript,omitempty"`
-	VideoURL    string            `json:"video_url,omitempty"`
-	AudioURL    string            `json:"audio_url,omitempty"`
-	RawPayload  string            `json:"-"`
-	DownloadURL string            `json:"-"`
+	Event        string            `json:"event"`
+	BotID        string            `json:"bot_id"`
+	RecordingID  string            `json:"recording_id,omitempty"`
+	StatusCode   string            `json:"status_code,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
+	Transcript   string            `json:"transcript,omitempty"`
+	ChatMessages []ChatMessage     `json:"chat_messages,omitempty"`
+	Participants []string          `json:"participants,omitempty"`
+	VideoURL     string            `json:"video_url,omitempty"`
+	AudioURL     string            `json:"audio_url,omitempty"`
+	RawPayload   string            `json:"-"`
+	DownloadURL  string            `json:"-"`
 }
 
 // WebhookHandler processes verified Recall.ai events.
 type WebhookHandler func(ctx context.Context, ev WebhookEvent) error
 
-// MeetingClient abstracts Recall.ai bot creation and transcript retrieval for hermetic tests.
+// MeetingClient abstracts Recall.ai bot lifecycle and media retrieval for hermetic tests.
 type MeetingClient interface {
 	CreateBot(ctx context.Context, req BotRequest) (Bot, error)
+	DeleteBot(ctx context.Context, botID string) error
 	FetchTranscript(ctx context.Context, botID string) (string, map[string]string, error)
+	DownloadMedia(ctx context.Context, mediaURL string, maxBytes int64) ([]byte, error)
 }
 
 var _ MeetingClient = (*Client)(nil)
@@ -193,7 +210,7 @@ func (c *Client) CreateBot(ctx context.Context, req BotRequest) (Bot, error) {
 		"meeting_url": meetingURL,
 		"bot_name":    botName,
 		"recording_config": map[string]any{
-			"video_mixed_mp4":    map[string]any{},
+			"video_mixed_mp4":    nil,
 			"audio_mixed_mp3":    map[string]any{},
 			"participant_events": map[string]any{},
 			"meeting_metadata":   map[string]any{},
@@ -246,7 +263,38 @@ func (c *Client) CreateBot(ctx context.Context, req BotRequest) (Bot, error) {
 	return bot, nil
 }
 
-// GetBot fetches bot metadata and any completed transcript download URL via GET /api/v1/bot/{id}.
+// DeleteBot removes a scheduled Recall.ai bot via DELETE /api/v1/bot/{id}.
+func (c *Client) DeleteBot(ctx context.Context, botID string) error {
+	if !c.cfg.Enabled() {
+		return ErrNotConfigured
+	}
+	botID = strings.TrimSpace(botID)
+	if !safeIDRE.MatchString(botID) {
+		return errors.New("recall: invalid bot id")
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.cfg.BaseURL+"/api/v1/bot/"+botID, nil)
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Authorization", "Token "+c.cfg.APIKey)
+	httpReq.Header.Set("Accept", "application/json")
+
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("recall delete bot: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		return nil
+	}
+	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	return fmt.Errorf("recall delete bot status %d: %s", resp.StatusCode, strings.TrimSpace(string(respRaw)))
+}
+
+// GetBot fetches bot metadata and any completed media download URLs via GET /api/v1/bot/{id}.
 func (c *Client) GetBot(ctx context.Context, botID string) (Bot, error) {
 	if !c.cfg.Enabled() {
 		return Bot{}, ErrNotConfigured
@@ -286,6 +334,7 @@ func (c *Client) GetBot(ctx context.Context, botID string) (Bot, error) {
 		JoinAt     string            `json:"join_at"`
 		Metadata   map[string]string `json:"metadata"`
 		Recordings []struct {
+			ID             string `json:"id"`
 			MediaShortcuts struct {
 				Transcript struct {
 					Data struct {
@@ -302,6 +351,12 @@ func (c *Client) GetBot(ctx context.Context, botID string) (Bot, error) {
 						DownloadURL string `json:"download_url"`
 					} `json:"data"`
 				} `json:"audio_mixed"`
+				ParticipantEvents struct {
+					Data struct {
+						ParticipantEventsDownloadURL string `json:"participant_events_download_url"`
+						ParticipantsDownloadURL      string `json:"participants_download_url"`
+					} `json:"data"`
+				} `json:"participant_events"`
 			} `json:"media_shortcuts"`
 		} `json:"recordings"`
 	}
@@ -316,6 +371,9 @@ func (c *Client) GetBot(ctx context.Context, botID string) (Bot, error) {
 		Metadata:   parsed.Metadata,
 	}
 	for _, rec := range parsed.Recordings {
+		if bot.RecordingID == "" {
+			bot.RecordingID = strings.TrimSpace(rec.ID)
+		}
 		if bot.TranscriptURL == "" {
 			bot.TranscriptURL = strings.TrimSpace(rec.MediaShortcuts.Transcript.Data.DownloadURL)
 		}
@@ -325,8 +383,98 @@ func (c *Client) GetBot(ctx context.Context, botID string) (Bot, error) {
 		if bot.AudioURL == "" {
 			bot.AudioURL = strings.TrimSpace(rec.MediaShortcuts.AudioMixed.Data.DownloadURL)
 		}
+		if bot.ParticipantEventsURL == "" {
+			bot.ParticipantEventsURL = strings.TrimSpace(rec.MediaShortcuts.ParticipantEvents.Data.ParticipantEventsDownloadURL)
+		}
+		if bot.ParticipantsURL == "" {
+			bot.ParticipantsURL = strings.TrimSpace(rec.MediaShortcuts.ParticipantEvents.Data.ParticipantsDownloadURL)
+		}
 	}
 	return bot, nil
+}
+
+// FetchAudioMixedURL queries GET /api/v1/audio_mixed?recording_id={id} when media_shortcuts.audio_mixed is absent.
+func (c *Client) FetchAudioMixedURL(ctx context.Context, recordingID string) (string, error) {
+	if !c.cfg.Enabled() {
+		return "", ErrNotConfigured
+	}
+	recordingID = strings.TrimSpace(recordingID)
+	if !safeIDRE.MatchString(recordingID) {
+		return "", errors.New("recall: invalid recording id")
+	}
+	endpoint := c.cfg.BaseURL + "/api/v1/audio_mixed?recording_id=" + url.QueryEscape(recordingID)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	httpReq.Header.Set("Authorization", "Token "+c.cfg.APIKey)
+	httpReq.Header.Set("Accept", "application/json")
+
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return "", fmt.Errorf("recall audio_mixed list: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("recall audio_mixed list status %d", resp.StatusCode)
+	}
+	var listed struct {
+		Results []struct {
+			Data struct {
+				DownloadURL string `json:"download_url"`
+			} `json:"data"`
+		} `json:"results"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxWebhookBytes)).Decode(&listed); err != nil {
+		return "", err
+	}
+	for _, r := range listed.Results {
+		if u := strings.TrimSpace(r.Data.DownloadURL); u != "" {
+			return u, nil
+		}
+	}
+	return "", nil
+}
+
+// DownloadMedia downloads a presigned Recall media URL (without Authorization header) up to maxBytes.
+func (c *Client) DownloadMedia(ctx context.Context, mediaURL string, maxBytes int64) ([]byte, error) {
+	mediaURL = strings.TrimSpace(mediaURL)
+	if mediaURL == "" {
+		return nil, errors.New("recall: empty media url")
+	}
+	dlURL, err := url.Parse(mediaURL)
+	if err != nil || (dlURL.Scheme != "https" && !strings.HasPrefix(mediaURL, c.cfg.BaseURL)) {
+		return nil, errors.New("recall: unsafe media download url")
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxMediaBytes
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("recall media download status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("recall: media payload exceeds %d byte cap", maxBytes)
+	}
+	return data, nil
 }
 
 // FetchTranscript retrieves a bot's completed speaker-attributed transcript as plain text.
@@ -338,31 +486,82 @@ func (c *Client) FetchTranscript(ctx context.Context, botID string) (string, map
 	if bot.TranscriptURL == "" {
 		return "", bot.Metadata, nil
 	}
-	dlURL, err := url.Parse(bot.TranscriptURL)
-	if err != nil || (dlURL.Scheme != "https" && !strings.HasPrefix(bot.TranscriptURL, c.cfg.BaseURL)) {
-		return "", bot.Metadata, errors.New("recall: unsafe transcript download url")
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, bot.TranscriptURL, nil)
-	if err != nil {
-		return "", bot.Metadata, err
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return "", bot.Metadata, err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", bot.Metadata, fmt.Errorf("recall transcript download status %d", resp.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTranscriptRaw))
+	raw, err := c.DownloadMedia(ctx, bot.TranscriptURL, maxTranscriptRaw)
 	if err != nil {
 		return "", bot.Metadata, err
 	}
 	return formatTranscriptJSON(raw), bot.Metadata, nil
+}
+
+// FetchParticipantArtifacts downloads participant_events and participants JSON files and returns
+// captured in-meeting chat messages and deduplicated participant display names.
+func (c *Client) FetchParticipantArtifacts(ctx context.Context, eventsURL, participantsURL string) ([]ChatMessage, []string) {
+	seenNames := make(map[string]struct{})
+	var names []string
+	addName := func(name string) {
+		n := strings.TrimSpace(name)
+		if n == "" {
+			return
+		}
+		if _, dup := seenNames[n]; !dup {
+			seenNames[n] = struct{}{}
+			names = append(names, n)
+		}
+	}
+
+	if participantsURL != "" {
+		if raw, err := c.DownloadMedia(ctx, participantsURL, maxTranscriptRaw); err == nil {
+			var plist []struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(raw, &plist) == nil {
+				for _, p := range plist {
+					addName(p.Name)
+				}
+			}
+		}
+	}
+
+	var chats []ChatMessage
+	if eventsURL != "" {
+		if raw, err := c.DownloadMedia(ctx, eventsURL, maxTranscriptRaw); err == nil {
+			var events []struct {
+				Action      string `json:"action"`
+				Participant struct {
+					Name string `json:"name"`
+				} `json:"participant"`
+				Timestamp struct {
+					Absolute string `json:"absolute"`
+				} `json:"timestamp"`
+				Data *struct {
+					Text string `json:"text"`
+					To   string `json:"to"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(raw, &events) == nil {
+				for _, ev := range events {
+					addName(ev.Participant.Name)
+					if ev.Action == "chat_message" && ev.Data != nil {
+						txt := strings.TrimSpace(ev.Data.Text)
+						if txt == "" {
+							continue
+						}
+						sender := strings.TrimSpace(ev.Participant.Name)
+						if sender == "" {
+							sender = "Participant"
+						}
+						chats = append(chats, ChatMessage{
+							Sender:    sender,
+							Text:      txt,
+							To:        strings.TrimSpace(ev.Data.To),
+							Timestamp: strings.TrimSpace(ev.Timestamp.Absolute),
+						})
+					}
+				}
+			}
+		}
+	}
+	return chats, names
 }
 
 // VerifyWebhook validates Recall workspace verification headers (webhook-*) or legacy Svix headers (svix-*).
@@ -447,19 +646,33 @@ func (c *Client) WebhookHandler(onEvent WebhookHandler) http.Handler {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		if (ev.Event == "transcript.done" || ev.Event == "bot.done") && ev.BotID != "" && c.cfg.Enabled() {
+		if isArtifactReadyEvent(ev.Event) && ev.BotID != "" && c.cfg.Enabled() {
 			if bot, bErr := c.GetBot(r.Context(), ev.BotID); bErr == nil {
+				ev.RecordingID = bot.RecordingID
 				ev.VideoURL = bot.VideoURL
 				ev.AudioURL = bot.AudioURL
 				ev.DownloadURL = bot.TranscriptURL
 				if len(ev.Metadata) == 0 {
 					ev.Metadata = bot.Metadata
 				}
-			}
-			if tr, meta, err := c.FetchTranscript(r.Context(), ev.BotID); err == nil {
-				ev.Transcript = tr
-				if len(ev.Metadata) == 0 {
-					ev.Metadata = meta
+				if ev.AudioURL == "" && bot.RecordingID != "" {
+					if audioURL, aErr := c.FetchAudioMixedURL(r.Context(), bot.RecordingID); aErr == nil && audioURL != "" {
+						ev.AudioURL = audioURL
+					}
+				}
+				if bot.TranscriptURL != "" {
+					if rawTr, tErr := c.DownloadMedia(r.Context(), bot.TranscriptURL, maxTranscriptRaw); tErr == nil {
+						ev.Transcript = formatTranscriptJSON(rawTr)
+					}
+				}
+				if bot.ParticipantEventsURL != "" || bot.ParticipantsURL != "" {
+					chats, participants := c.FetchParticipantArtifacts(r.Context(), bot.ParticipantEventsURL, bot.ParticipantsURL)
+					if len(chats) > 0 {
+						ev.ChatMessages = chats
+					}
+					if len(participants) > 0 {
+						ev.Participants = participants
+					}
 				}
 			}
 		}
@@ -475,6 +688,15 @@ func (c *Client) WebhookHandler(onEvent WebhookHandler) http.Handler {
 	})
 }
 
+func isArtifactReadyEvent(event string) bool {
+	switch strings.TrimSpace(event) {
+	case "bot.done", "recording.done", "transcript.done", "participant_events.done", "audio_mixed.done":
+		return true
+	default:
+		return false
+	}
+}
+
 func parseWebhookEvent(raw []byte) (WebhookEvent, error) {
 	var envelope struct {
 		Event string `json:"event"`
@@ -483,8 +705,21 @@ func parseWebhookEvent(raw []byte) (WebhookEvent, error) {
 				ID       string            `json:"id"`
 				Metadata map[string]string `json:"metadata"`
 			} `json:"bot"`
+			Recording struct {
+				ID string `json:"id"`
+			} `json:"recording"`
 			Data struct {
-				Code string `json:"code"`
+				Code        string `json:"code"`
+				Participant struct {
+					Name string `json:"name"`
+				} `json:"participant"`
+				Timestamp struct {
+					Absolute string `json:"absolute"`
+				} `json:"timestamp"`
+				Data *struct {
+					Text string `json:"text"`
+					To   string `json:"to"`
+				} `json:"data"`
 			} `json:"data"`
 		} `json:"data"`
 	}
@@ -494,13 +729,29 @@ func parseWebhookEvent(raw []byte) (WebhookEvent, error) {
 	if strings.TrimSpace(envelope.Event) == "" {
 		return WebhookEvent{}, errors.New("missing event")
 	}
-	return WebhookEvent{
-		Event:      strings.TrimSpace(envelope.Event),
-		BotID:      strings.TrimSpace(envelope.Data.Bot.ID),
-		StatusCode: strings.TrimSpace(envelope.Data.Data.Code),
-		Metadata:   envelope.Data.Bot.Metadata,
-		RawPayload: string(raw),
-	}, nil
+	ev := WebhookEvent{
+		Event:       strings.TrimSpace(envelope.Event),
+		BotID:       strings.TrimSpace(envelope.Data.Bot.ID),
+		RecordingID: strings.TrimSpace(envelope.Data.Recording.ID),
+		StatusCode:  strings.TrimSpace(envelope.Data.Data.Code),
+		Metadata:    envelope.Data.Bot.Metadata,
+		RawPayload:  string(raw),
+	}
+	if ev.Event == "participant_events.chat_message" && envelope.Data.Data.Data != nil {
+		if txt := strings.TrimSpace(envelope.Data.Data.Data.Text); txt != "" {
+			sender := strings.TrimSpace(envelope.Data.Data.Participant.Name)
+			if sender == "" {
+				sender = "Participant"
+			}
+			ev.ChatMessages = []ChatMessage{{
+				Sender:    sender,
+				Text:      txt,
+				To:        strings.TrimSpace(envelope.Data.Data.Data.To),
+				Timestamp: strings.TrimSpace(envelope.Data.Data.Timestamp.Absolute),
+			}}
+		}
+	}
+	return ev, nil
 }
 
 func formatTranscriptJSON(raw []byte) string {

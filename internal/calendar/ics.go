@@ -23,6 +23,7 @@ var (
 	ErrInvalidICS = errors.New("calendar: invalid or incomplete iCalendar payload")
 	meetURLRE     = regexp.MustCompile(`https://meet\.google\.com/[a-zA-Z0-9-]+`)
 	zoomURLRE     = regexp.MustCompile(`https://[a-zA-Z0-9.-]*zoom\.us/j/[0-9]+(?:\?[^\s<>"]*)?`)
+	teamsURLRE    = regexp.MustCompile(`https://teams\.(?:microsoft|live)\.com/[^\s<>"]+`)
 )
 
 // Event represents a normalized VEVENT parsed from an iMIP .ics calendar payload.
@@ -351,6 +352,9 @@ func extractMeetingURL(text string) string {
 	}
 	if z := zoomURLRE.FindString(text); z != "" {
 		return z
+	}
+	if tm := teamsURLRE.FindString(text); tm != "" {
+		return tm
 	}
 	return ""
 }

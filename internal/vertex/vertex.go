@@ -518,6 +518,59 @@ func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyReque
 	return truncateRunes(strings.TrimSpace(out), maxChars), nil
 }
 
+// SummarizeMeeting generates a concise Telegram HTML recap of a completed meeting grounded in its
+// speaker-attributed transcript, in-meeting chat messages, participants, and saved audio status.
+func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.MeetingSummaryRequest, maxChars int) (string, error) {
+	if s.client == nil {
+		return "", ErrNotConfigured
+	}
+	if maxChars <= 0 {
+		maxChars = 1200
+	}
+	sysPrompt := fmt.Sprintf(
+		"You are an internal AI agent team sending a post-meeting recap to the pilot admin on Telegram. "+
+			"Write in the primary language spoken in the meeting (Korean or English; bilingual if mixed). "+
+			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
+			"Use a short bold header line with the meeting title, then clean newline bullet lines starting with '• ' covering: "+
+			"1) key decisions and takeaways, 2) action items with owners if mentioned, 3) any links or notes shared in meeting chat, and 4) confirmation that audio/transcript is archived. "+
+			"Escape literal ampersands as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags. "+
+			"Use ONLY facts from the provided transcript and chat log. Keep the entire recap strictly under %d characters.",
+		maxChars,
+	)
+	var b strings.Builder
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = "Meeting " + req.BotID
+	}
+	fmt.Fprintf(&b, "Meeting: %s (bot_id=%s)\n", title, req.BotID)
+	if len(req.Participants) > 0 {
+		fmt.Fprintf(&b, "Participants: %s\n", strings.Join(req.Participants, ", "))
+	}
+	fmt.Fprintf(&b, "Audio MP3 archived on server: %v (%d KB)\n", req.AudioSaved, (req.AudioBytes+1023)/1024)
+	if strings.TrimSpace(req.Transcript) != "" {
+		fmt.Fprintf(&b, "\nTranscript:\n%s\n", truncateRunes(strings.TrimSpace(req.Transcript), 12000))
+	}
+	if len(req.ChatMessages) > 0 {
+		b.WriteString("\nIn-meeting chat messages:\n")
+		for _, c := range req.ChatMessages {
+			fmt.Fprintf(&b, "- %s: %s\n", c.Sender, c.Text)
+		}
+	}
+	bookURL := req.GhostbookURL
+	if bookURL == "" {
+		bookURL = s.bookURL
+	}
+	if bookURL != "" {
+		fmt.Fprintf(&b, "\nMaster Book URL: %s\n", bookURL)
+	}
+
+	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	if err != nil {
+		return "", err
+	}
+	return truncateRunes(strings.TrimSpace(out), maxChars), nil
+}
+
 // TranscribeVoice transcribes a Telegram voice note (e.g. 20-second Korean or English audio) using Gemini 4 Neon.
 func (s *Synthesizer) TranscribeVoice(ctx context.Context, audio []byte, mimeType string) (string, error) {
 	if s.client == nil {

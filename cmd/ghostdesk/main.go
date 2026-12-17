@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -225,6 +226,11 @@ func runServe(args []string) error {
 		recallPort = recallClient
 	}
 
+	mediaDir := strings.TrimSpace(os.Getenv("MEDIA_DIR"))
+	if mediaDir == "" {
+		mediaDir = filepath.Join(filepath.Dir(*dbPath), "media")
+	}
+
 	orch := orchestrator.New(orchestrator.Dependencies{
 		Whitelist:       wl,
 		Store:           st,
@@ -236,6 +242,7 @@ func runServe(args []string) error {
 		Scout:           scoutWorker,
 		Builder:         builderWorker,
 		Recall:          recallPort,
+		MediaDir:        mediaDir,
 		Gate:            gate,
 		Synthesizer:     synth,
 		Logger:          logger,

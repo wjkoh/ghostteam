@@ -194,6 +194,20 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 	if err != nil || pdfSummary == "" {
 		t.Fatalf("SummarizeEmail with inline PDF failed: %q err=%v", pdfSummary, err)
 	}
+
+	// 8. SummarizeMeeting generates bounded recap from transcript, chat, and audio state.
+	mtgRecap, err := synth.SummarizeMeeting(ctx, orchestrator.MeetingSummaryRequest{
+		Title:        "Weekly Sync",
+		BotID:        "bot_123",
+		Participants: []string{"Alice Smith"},
+		Transcript:   "Alice Smith: Ready for launch.",
+		AudioSaved:   true,
+		AudioBytes:   4096,
+		GhostbookURL: "https://book.example.com",
+	}, 200)
+	if err != nil || mtgRecap == "" || utf8.RuneCountInString(mtgRecap) > 200 {
+		t.Fatalf("SummarizeMeeting failed: %q err=%v", mtgRecap, err)
+	}
 }
 
 func TestUnconfiguredClientFailsClosed(t *testing.T) {
