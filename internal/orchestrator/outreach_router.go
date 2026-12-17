@@ -301,7 +301,7 @@ func (o *Orchestrator) QueueGroupRecapApproval(ctx context.Context, sourceKind, 
 		Kind:         "group_post",
 		TargetUserID: grp.ChatID,
 		TicketID:     sourceRef,
-		Body:         truncateRunes(strings.TrimSpace(routed.Message), o.directReplyLimit()),
+		Body:         truncateRunes(strings.TrimSpace(routed.Message), o.groupRecapLimit()),
 		MetadataJSON: string(metaBytes),
 	})
 	if err != nil {
@@ -337,6 +337,14 @@ func (o *Orchestrator) checkOutreachImportance(ctx context.Context, kind, target
 	return p, p >= thresh
 }
 
+func (o *Orchestrator) groupRecapLimit() int {
+	limit := o.directReplyLimit()
+	if limit < 3500 {
+		return 3500
+	}
+	return limit
+}
+
 func (o *Orchestrator) draftGroupRecap(ctx context.Context, sourceKind, title string, participants []string, summary, linkURL, extraGuidance string) GroupRouteResult {
 	groups := o.wl.ApprovalGroups()
 	if len(groups) == 0 {
@@ -351,7 +359,7 @@ func (o *Orchestrator) draftGroupRecap(ctx context.Context, sourceKind, title st
 			LinkURL:       linkURL,
 			Groups:        groups,
 			ExtraGuidance: extraGuidance,
-		}, o.directReplyLimit())
+		}, o.groupRecapLimit())
 		if err == nil {
 			if res.ChatID == 0 {
 				return GroupRouteResult{}
@@ -360,7 +368,7 @@ func (o *Orchestrator) draftGroupRecap(ctx context.Context, sourceKind, title st
 				return GroupRouteResult{
 					ChatID:    res.ChatID,
 					Rationale: truncateRunes(strings.TrimSpace(res.Rationale), 240),
-					Message:   truncateRunes(strings.TrimSpace(res.Message), o.directReplyLimit()),
+					Message:   truncateRunes(strings.TrimSpace(res.Message), o.groupRecapLimit()),
 				}
 			}
 		}

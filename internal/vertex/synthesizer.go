@@ -293,7 +293,7 @@ func (s *Synthesizer) RouteGroupRecap(ctx context.Context, req orchestrator.Grou
 		return orchestrator.GroupRouteResult{}, nil
 	}
 	if maxChars <= 0 {
-		maxChars = 1100
+		maxChars = 3500
 	}
 	sysPrompt := fmt.Sprintf(
 		"You are routing a meeting note or staging release update to the single most appropriate internal Telegram group chat. "+
@@ -301,7 +301,7 @@ func (s *Synthesizer) RouteGroupRecap(ctx context.Context, req orchestrator.Grou
 			"Rules: "+
 			"1) Pick the single best candidate `chat_id` matching the scope and audience of this update. If this is a solo test call, private 1:1, or cross-team platform/tooling adoption demo that does NOT belong in any listed business project group, return `chat_id: 0`. "+
 			"2) Write `rationale`: 1 crisp sentence explaining WHY this specific room fits (or why none fits). "+
-			"3) Write `message`: a clean, highly scannable Telegram HTML recap for the whole group obeying these style and layout rules strictly: %s %s Match the meeting language; link directly to the specific related Master Book chapter page URL(s) provided, and omit the Master Book section if Share link URL is empty; keep strictly under %d characters. "+
+			"3) Write `message`: a clean, highly scannable Telegram HTML recap for the whole group obeying these style and layout rules strictly: %s %s Match the meeting language; link directly to the specific related Master Book chapter page URL(s) provided, and omit the Master Book section if Share link URL is empty; aim for a soft visible length of roughly 500 to 900 Korean characters or 150 to 280 English words (HTML tags and URLs do not count toward visible length), staying within %d raw characters total. "+
 			"4) Honor any extra admin guidance strictly. "+
 			"Respond ONLY with JSON: {\"chat_id\": -123456, \"rationale\": \"string\", \"message\": \"string\"}.",
 		TelegramStyleRules,
