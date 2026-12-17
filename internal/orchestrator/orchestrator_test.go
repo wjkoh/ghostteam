@@ -25,18 +25,25 @@ import (
 )
 
 type fakeTG struct {
-	pol     *policy.Engine
-	store   *store.Store
-	sent    []policy.TelegramRequest
-	markups []*telegram.InlineKeyboardMarkup
-	edits   []string
-	acks    []string
-	files   map[string][]byte
-	sendErr error
+	pol         *policy.Engine
+	store       *store.Store
+	sent        []policy.TelegramRequest
+	markups     []*telegram.InlineKeyboardMarkup
+	edits       []string
+	editMarkups []*telegram.InlineKeyboardMarkup
+	acks        []string
+	files       map[string][]byte
+	sendErr     error
+	onAck       func()
+	onEdit      func()
 }
 
-func (f *fakeTG) EditMessageText(_ context.Context, _, _ int64, text, _ string, _ *telegram.InlineKeyboardMarkup) error {
+func (f *fakeTG) EditMessageText(_ context.Context, _, _ int64, text, _ string, markup *telegram.InlineKeyboardMarkup) error {
 	f.edits = append(f.edits, text)
+	f.editMarkups = append(f.editMarkups, markup)
+	if f.onEdit != nil {
+		f.onEdit()
+	}
 	return nil
 }
 
@@ -67,6 +74,9 @@ func (f *fakeTG) SendMessage(ctx context.Context, req policy.TelegramRequest, ma
 
 func (f *fakeTG) AnswerCallback(_ context.Context, _, text string) error {
 	f.acks = append(f.acks, text)
+	if f.onAck != nil {
+		f.onAck()
+	}
 	return nil
 }
 
@@ -2708,5 +2718,98 @@ func TestGroupOnlyOutreachBlocksOneToOneAndSupportsOptionalMention(t *testing.T)
 	}
 	if len(tg.sent) != 1 || tg.sent[0].ChatID != -99050 || strings.Contains(tg.sent[0].Text, "@bob_exec") {
 		t.Fatalf("expected group send without @bob_exec mention, got %+v", tg.sent)
+	}
+}
+
+func TestCallbackInstantFeedbackOrderingButtonClearAndDedup(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -99060, Name: "Sandbox Group", Mode: config.ModeApprovalGatedPost},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "cb_regression.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	var sequence []string
+	compileCalls := 0
+	pol := policy.New(wl, st)
+	tg := &fakeTG{
+		pol:    pol,
+		store:  st,
+		onAck:  func() { sequence = append(sequence, "ack") },
+		onEdit: func() { sequence = append(sequence, "edit") },
+	}
+	comp := captureCompiler{onCompile: func(_ CompileKnowledgeRequest) {
+		compileCalls++
+		sequence = append(sequence, "compile")
+	}}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, Compiler: comp})
+	ctx := context.Background()
+
+	aprID, err := st.CreateApproval(ctx, store.Approval{
+		Kind:         "proactive_dm",
+		TargetUserID: 10002,
+		Body:         "Confirm custody rail?",
+		MetadataJSON: `{"options":["Confirmed","Need check"]}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+
+	// 1. Peer tap keeps inline buttons intact and fires ack + edit with 💬.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		CallbackQuery: &telegram.CallbackQuery{
+			ID:      "cb_peer_1",
+			From:    telegram.User{ID: 10003},
+			Message: &telegram.Message{MessageID: 88, Chat: telegram.Chat{ID: -99060, Type: "group"}, Text: "Confirm custody rail?"},
+			Data:    "opt:" + aprID + ":1",
+		},
+	}); err != nil {
+		t.Fatalf("peer callback: %v", err)
+	}
+	if len(tg.editMarkups) != 1 || tg.editMarkups[0] == nil || len(tg.editMarkups[0].InlineKeyboard) != 2 {
+		t.Fatalf("peer click must keep 2 buttons live for owner, got %+v", tg.editMarkups)
+	}
+
+	// 2. Owner tap MUST fire ack -> edit (clearing buttons) BEFORE compile runs.
+	sequence = nil
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		CallbackQuery: &telegram.CallbackQuery{
+			ID:      "cb_owner_1",
+			From:    telegram.User{ID: 10002},
+			Message: &telegram.Message{MessageID: 88, Chat: telegram.Chat{ID: -99060, Type: "group"}, Text: "Confirm custody rail?"},
+			Data:    "opt:" + aprID + ":0",
+		},
+	}); err != nil {
+		t.Fatalf("owner callback: %v", err)
+	}
+	if strings.Join(sequence, ",") != "ack,edit,compile" {
+		t.Fatalf("expected instant feedback order ack,edit,compile; got %v", sequence)
+	}
+	if len(tg.editMarkups) != 2 || tg.editMarkups[1] == nil || len(tg.editMarkups[1].InlineKeyboard) != 0 {
+		t.Fatalf("owner click must clear inline buttons (empty keyboard), got %+v", tg.editMarkups[1])
+	}
+
+	// 3. Stale duplicate tap on an already-resolved (✅) message is deduplicated with ZERO extra compile calls.
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		CallbackQuery: &telegram.CallbackQuery{
+			ID:      "cb_dup_1",
+			From:    telegram.User{ID: 10002},
+			Message: &telegram.Message{MessageID: 88, Chat: telegram.Chat{ID: -99060, Type: "group"}, Text: tg.edits[1]},
+			Data:    "opt:" + aprID + ":0",
+		},
+	}); err != nil {
+		t.Fatalf("dup callback: %v", err)
+	}
+	if compileCalls != 1 {
+		t.Fatalf("expected duplicate click deduplicated (1 total compile), got %d", compileCalls)
 	}
 }
