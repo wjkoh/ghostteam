@@ -3,7 +3,9 @@ set -euo pipefail
 
 TASK_ID="${TASK_ID:-task-local}"
 TASK_KIND="${TASK_KIND:-ping}"
-TASK_PAYLOAD_JSON="${TASK_PAYLOAD_JSON:-{}}"
+if [[ -z "${TASK_PAYLOAD_JSON:-}" ]]; then
+  TASK_PAYLOAD_JSON='{}'
+fi
 RESULT_GCS_URI="${RESULT_GCS_URI:-}"
 
 TMPDIR=$(mktemp -d /tmp/gd-worker.XXXXXX)
