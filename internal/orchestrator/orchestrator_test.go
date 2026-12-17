@@ -1424,6 +1424,18 @@ func TestAutoPatchMasterBookWritesHighRiskDirectlyWhileHaltingConflicts(t *testi
 	if !strings.Contains(book.patches["04-rails"], "Direct wire confirmed for Q1.") {
 		t.Fatalf("expected high-risk non-conflicting patch written directly, got %q", book.patches["04-rails"])
 	}
+	if len(cRes.UpdatedChapters) != 1 || cRes.UpdatedChapters[0] != "04-rails" {
+		t.Fatalf("expected UpdatedChapters=[04-rails], got %v", cRes.UpdatedChapters)
+	}
+	foundDeepLink := false
+	for _, m := range tg.sent {
+		if strings.Contains(m.Text, "/chapters/04-rails") {
+			foundDeepLink = true
+		}
+	}
+	if !foundDeepLink {
+		t.Fatalf("expected direct /chapters/04-rails link in admin notification, got %+v", tg.sent)
+	}
 	if strings.Contains(book.patches["04-rails"], "custody required") {
 		t.Fatal("contradictory patch must never be written even when AutoPatchMasterBook is true")
 	}

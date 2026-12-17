@@ -746,7 +746,7 @@ func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyReque
 		"You are an internal AI agent team replying to a teammate in Telegram DM. "+
 			"Reply in the exact same language as the user message (Korean or English) with crisp, scannable formatting. "+
 			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
-			"Use a short bold header line, then clean newline bullet lines starting with '• ', and end with a clickable Master Book link when relevant. "+
+			"Use a short bold header line, then clean newline bullet lines starting with '• ', and end with clickable links to the exact related Master Book chapter page(s) (<MasterBookURL>/chapters/<slug>) found in the search context or tickets rather than the bare homepage whenever specific chapters apply. "+
 			"Escape literal ampersands as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags. "+
 			"Answer using ONLY the provided open gap tickets, scheduled meetings, and Master Book context. Never fabricate facts. "+
 			"Keep the entire reply strictly under %d characters.",
@@ -953,7 +953,7 @@ func (s *Synthesizer) RouteGroupRecap(ctx context.Context, req orchestrator.Grou
 			"Rules: "+
 			"1) Pick the single best candidate `chat_id` matching the scope and audience of this update. If this is a solo test call, private 1:1, or unrelated external demo that does NOT belong in any listed project group, return `chat_id: 0`. "+
 			"2) Write `rationale`: 1 crisp sentence explaining WHY this specific room fits (or why none fits). "+
-			"3) Write `message`: a clean, scannable Telegram HTML recap for the whole group (use ONLY <b>, <code>, <a href=\"URL\"> tags and '• ' bullet lines; match the meeting language — natural Korean or English; escape literal & as &amp;; never use Markdown asterisks or backticks; include the share URL at the bottom; keep strictly under %d characters). "+
+			"3) Write `message`: a clean, scannable Telegram HTML recap for the whole group (use ONLY <b>, <code>, <a href=\"URL\"> tags and '• ' bullet lines; match the meeting language — natural Korean or English; escape literal & as &amp;; never use Markdown asterisks or backticks; link directly to the specific related Master Book chapter page URL(s) provided rather than the bare homepage; keep strictly under %d characters). "+
 			"4) Honor any extra admin guidance strictly. "+
 			"Respond ONLY with JSON: {\"chat_id\": -123456, \"rationale\": \"string\", \"message\": \"string\"}.",
 		maxChars,

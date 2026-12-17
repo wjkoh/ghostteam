@@ -2502,7 +2502,9 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 	// Run the HIGH-thinking Knowledge Compiler once per completed meeting to update private working memory
 	// and apply hybrid Master Book patches (auto-patch low-risk cited facts; 1-tap approval for major edits).
 	if art.CompiledAt == "" && combinedText != "" && o.compiler != nil {
+		var updatedChapters []string
 		if cRes, cErr := o.CompileAndApply(ctx, "meeting", ev.BotID, 0, art.Title, combinedText); cErr == nil {
+			updatedChapters = cRes.UpdatedChapters
 			_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
 				BotID:      ev.BotID,
 				CompiledAt: time.Now().UTC().Format(time.RFC3339),
@@ -2518,10 +2520,20 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 		} else {
 			o.log.Warn("post-meeting knowledge compilation failed", "bot_id", ev.BotID, "err", cErr)
 		}
+		shareLink := o.wl.GhostbookURL
+		var chapterLinksNote string
+		if len(updatedChapters) > 0 {
+			shareLink = o.chapterURL(updatedChapters[0])
+			var urls []string
+			for _, slug := range updatedChapters {
+				urls = append(urls, o.chapterURL(slug))
+			}
+			chapterLinksNote = "\nRelated Master Book pages: " + strings.Join(urls, ", ")
+		}
 		o.NotifyInterestedTeammates(ctx, "meeting_recap", "mtg:"+ev.BotID,
-			art.Title, truncateRunes(recap+"\n"+art.Transcript, 1600), o.wl.GhostbookURL)
+			art.Title, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 1600), shareLink)
 		o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+ev.BotID,
-			art.Title, art.Participants, truncateRunes(recap+"\n"+art.Transcript, 3000), o.wl.GhostbookURL)
+			art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)
 	}
 	return nil
 }

@@ -94,6 +94,7 @@ type CompileSummary struct {
 	PrivateNotes    int
 	ResolvedTickets int
 	NewGoals        int
+	UpdatedChapters []string
 }
 
 // CompileAndApply runs the HIGH-thinking Knowledge Compiler on raw content, stores private or immature notes
@@ -266,17 +267,20 @@ func (o *Orchestrator) CompileAndApply(
 				if summaryLine == "" {
 					summaryLine = truncateRunes(newText, 180)
 				}
+				chapURL := o.chapterURL(chapter)
 				msg := fmt.Sprintf("<b>Master Book Updated</b> · <code>%s</code>\n• %s", html.EscapeString(chapter), html.EscapeString(summaryLine))
-				if o.wl.GhostbookURL != "" {
-					msg += fmt.Sprintf("\n<a href=\"%s\">Open Master Book</a>", html.EscapeString(o.wl.GhostbookURL))
+				if chapURL != "" {
+					msg += fmt.Sprintf("\n<a href=\"%s\">Open %s</a>", html.EscapeString(chapURL), html.EscapeString(chapter))
 				}
 				o.notifyAdminsHTML(ctx, msg)
 			}
+			out.UpdatedChapters = appendUniqueSlug(out.UpdatedChapters, chapter)
 			out.AutoPatched++
 			continue
 		}
 
 		if err := o.queueBookPatchApproval(ctx, patch, citation); err == nil {
+			out.UpdatedChapters = appendUniqueSlug(out.UpdatedChapters, chapter)
 			out.QueuedPatches++
 		}
 	}
@@ -552,10 +556,22 @@ func (o *Orchestrator) RunBookGuardian(ctx context.Context) (GuardianResult, err
 			AfterText:  fmt.Sprintf("resolved=%d promoted_goals=%d synced_patches=%d", cRes.ResolvedTickets, cRes.NewGoals, cRes.AutoPatched+cRes.QueuedPatches),
 			Decision:   "audited",
 		})
+		shareLink := o.chapterURL(firstChapterSlug(c.FilesChanged))
+		if len(c.FilesChanged) > 1 {
+			var extraLinks []string
+			for _, f := range c.FilesChanged {
+				if u := o.chapterURL(f); u != "" && u != o.wl.GhostbookURL {
+					extraLinks = append(extraLinks, u)
+				}
+			}
+			if len(extraLinks) > 0 {
+				chapters += "\nRelated chapter URLs: " + strings.Join(extraLinks, ", ")
+			}
+		}
 		o.NotifyInterestedTeammates(ctx, "master_book_change", "book:"+sha,
 			fmt.Sprintf("Master Book updated: %s", c.CommitMessage),
 			fmt.Sprintf("Author: %s <%s>\nFiles: %s\nChanges:\n%s", c.AuthorName, c.AuthorEmail, chapters, truncateRunes(diff, 1400)),
-			o.wl.GhostbookURL)
+			shareLink)
 	}
 
 	_ = o.store.SetRuntimeValue(ctx, "last_seen_book_sha", latestSHA)
@@ -1166,6 +1182,57 @@ func containsHangul(s string) bool {
 		}
 	}
 	return false
+}
+
+// chapterURL builds a direct Ghostbook chapter link (<base>/chapters/<slug>), falling back to base URL.
+func (o *Orchestrator) chapterURL(slugOrFile string) string {
+	base := strings.TrimRight(strings.TrimSpace(o.wl.GhostbookURL), "/")
+	if base == "" {
+		return ""
+	}
+	slug := normalizeChapterSlug(slugOrFile)
+	if slug == "" {
+		return base
+	}
+	return base + "/chapters/" + slug
+}
+
+func normalizeChapterSlug(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimPrefix(s, "/")
+	s = strings.TrimPrefix(s, "src/")
+	s = strings.TrimPrefix(s, "chapters/")
+	s = strings.TrimSuffix(s, ".md")
+	s = strings.Trim(s, "/")
+	if s == "" || strings.EqualFold(s, "summary") || strings.ContainsAny(s, " \t\n\r") {
+		return ""
+	}
+	return s
+}
+
+func firstChapterSlug(files []string) string {
+	for _, f := range files {
+		if slug := normalizeChapterSlug(f); slug != "" {
+			return slug
+		}
+	}
+	return ""
+}
+
+func appendUniqueSlug(list []string, raw string) []string {
+	slug := normalizeChapterSlug(raw)
+	if slug == "" {
+		return list
+	}
+	for _, existing := range list {
+		if existing == slug {
+			return list
+		}
+	}
+	return append(list, slug)
 }
 
 // QueueGroupRecapApproval routes a completed meeting recap or staging release to the single most appropriate
