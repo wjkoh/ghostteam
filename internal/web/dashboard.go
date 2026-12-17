@@ -322,6 +322,9 @@ type dashboardData struct {
 	Telemetry         *telemetry.Snapshot
 	RecentErrors      []telemetry.LogEntry
 	RecentLLMCalls    []telemetry.LLMCallTrace
+	LLMUsage          store.LLMUsageSummary
+	TodaySpendLabel   string
+	WeekSpendLabel    string
 }
 
 func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -432,6 +435,7 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	llmUsage, _ := d.store.LLMUsageSummary(ctx, time.Now().UTC(), 7)
 	data := dashboardData{
 		TeamID:            d.wl.TeamID,
 		GhostbookURL:      d.wl.GhostbookURL,
@@ -452,6 +456,9 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 		Telemetry:         snapPtr,
 		RecentErrors:      recentErrs,
 		RecentLLMCalls:    recentLLM,
+		LLMUsage:          llmUsage,
+		TodaySpendLabel:   fmt.Sprintf("$%.3f", llmUsage.TodayUSD),
+		WeekSpendLabel:    fmt.Sprintf("$%.3f", llmUsage.Last7DaysUSD),
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

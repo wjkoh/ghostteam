@@ -254,6 +254,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	if vCfg.Enabled() {
 		vClient := vertex.NewClient(vCfg)
 		vClient.SetTelemetry(col, logger)
+		vClient.SetUsageRecorder(st)
 		gate = vertex.NewDecisionGate(vClient)
 		synth = vertex.NewSynthesizer(vClient, wl.GhostbookURL)
 		comp := vertex.NewCompiler(vClient)

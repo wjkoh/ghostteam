@@ -63,7 +63,7 @@ func (c *Compiler) ReviewPullRequestDiff(ctx context.Context, req orchestrator.P
 		wg.Add(1)
 		go func(idx int, sp blindReviewerSpec) {
 			defer wg.Done()
-			v, err := c.runSingleBlindPRReview(ctx, sp, userPrompt)
+			v, err := c.runSingleBlindPRReview(ctx, sp, userPrompt, req.PriorFixRound)
 			verdicts[idx] = v
 			errs[idx] = err
 		}(i, spec)
@@ -83,10 +83,14 @@ func (c *Compiler) ReviewPullRequestDiff(ctx context.Context, req orchestrator.P
 	return orchestrator.NormalizePRDiffReview(res, req.CIStatus, req.PriorFixRound), nil
 }
 
-func (c *Compiler) runSingleBlindPRReview(ctx context.Context, spec blindReviewerSpec, userPrompt string) (orchestrator.PRPersonaVerdict, error) {
+func (c *Compiler) runSingleBlindPRReview(ctx context.Context, spec blindReviewerSpec, userPrompt string, priorFixRound int) (orchestrator.PRPersonaVerdict, error) {
+	brevityRule := "Keep findings tight and non-repetitive (<= 75 words, 1-3 crisp sentences strictly on your specialty; NEVER re-summarize the whole PR from scratch)."
+	if priorFixRound > 0 {
+		brevityRule = "This is a FOLLOW-UP RE-REVIEW after a fix commit. Keep findings ultra-tight (<= 45 words, 1-2 sentences): verify strictly whether prior findings are resolved and whether any new regression was introduced; do NOT re-explain the entire PR."
+	}
 	sysPrompt := spec.roleRule + "\n\n" +
-		"Write concise, active Strunk & White English in findings and fix_suggestions (zero fluff). " +
-		"Respond ONLY with JSON: {\"score\":0.0,\"verdict\":\"approve|request_changes|reject\",\"findings\":\"1-3 crisp sentences grounded in exact diff lines or CI/Gemini evidence\",\"fix_suggestions\":\"concrete required edits if verdict is request_changes or reject, else empty\"}."
+		brevityRule + " Use active Strunk & White English with zero fluff. " +
+		"Respond ONLY with JSON: {\"score\":0.0,\"verdict\":\"approve|request_changes|reject\",\"findings\":\"concise specialty-scoped review grounded in exact diff lines or CI evidence\",\"fix_suggestions\":\"concrete required edits if verdict is request_changes or reject, else empty\"}."
 
 	raw, err := c.client.GenerateWithThinking(ctx, c.client.cfg.NeonModel, spec.thinking, sysPrompt, userPrompt, "", nil, true)
 	if err != nil {

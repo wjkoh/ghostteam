@@ -3,6 +3,8 @@ FROM mcr.microsoft.com/playwright:v1.52.0-noble
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    gcc \
+    libc6-dev \
     git \
     jq \
     curl \

@@ -344,11 +344,31 @@
     </div>
   </div>
   <div class="kpi-grid">
+    <div class="kpi"><div class="kpi-v">{{.TodaySpendLabel}}</div><div class="kpi-k">Est. LLM Spend Today · {{.LLMUsage.TodayCalls}} calls</div></div>
+    <div class="kpi"><div class="kpi-v">{{.WeekSpendLabel}}</div><div class="kpi-k">Est. LLM Spend 7d · {{.LLMUsage.Last7DaysCalls}} calls</div></div>
     <div class="kpi"><div class="kpi-v">{{.Telemetry.AllocMiB}} MiB</div><div class="kpi-k">Heap · {{.Telemetry.Goroutines}} goroutines</div></div>
-    <div class="kpi"><div class="kpi-v">{{.Telemetry.Counters.LLMCalls}}</div><div class="kpi-k">LLM Calls · {{.Telemetry.Counters.LLMErrors}} err</div></div>
-    <div class="kpi"><div class="kpi-v">{{.Telemetry.Counters.PromptTokens}}</div><div class="kpi-k">Prompt Tokens</div></div>
+    <div class="kpi"><div class="kpi-v">{{.Telemetry.Counters.LLMCalls}}</div><div class="kpi-k">Process LLM Calls · {{.Telemetry.Counters.LLMErrors}} err</div></div>
     <div class="kpi"><div class="kpi-v">{{.Telemetry.Counters.ToolCalls}}</div><div class="kpi-k">Tool Calls · {{.Telemetry.Counters.ToolErrors}} err</div></div>
   </div>
+  {{if .LLMUsage.ByOp}}
+  <div class="table-card" style="margin-bottom:16px">
+    <table class="data-table">
+      <thead><tr><th>Operation</th><th>Model</th><th>7d Calls</th><th>Errors</th><th>Tokens in / out / think</th><th>Est. 7d USD</th></tr></thead>
+      <tbody>
+        {{range .LLMUsage.ByOp}}
+        <tr>
+          <td><code>{{.Op}}</code></td>
+          <td><code>{{.Model}}</code></td>
+          <td class="nowrap">{{.Calls}}</td>
+          <td class="nowrap">{{.Errors}}</td>
+          <td class="nowrap">{{.PromptTokens}} / {{.OutputTokens}} / {{.ThoughtsTokens}}</td>
+          <td class="nowrap"><strong>${{printf "%.4f" .EstimatedUSD}}</strong></td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{end}}
   {{if .RecentErrors}}
   <div class="card">
     <div class="card-header">

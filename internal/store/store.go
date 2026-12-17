@@ -359,6 +359,20 @@ CREATE TABLE IF NOT EXISTS goals (
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS llm_usage_daily (
+	day_utc TEXT NOT NULL,
+	op TEXT NOT NULL,
+	model TEXT NOT NULL,
+	calls INTEGER NOT NULL DEFAULT 0,
+	errors INTEGER NOT NULL DEFAULT 0,
+	prompt_tokens INTEGER NOT NULL DEFAULT 0,
+	output_tokens INTEGER NOT NULL DEFAULT 0,
+	thoughts_tokens INTEGER NOT NULL DEFAULT 0,
+	estimated_usd REAL NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL,
+	PRIMARY KEY (day_utc, op, model)
+);
 CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status, priority ASC, updated_at ASC);
 
 CREATE TABLE IF NOT EXISTS processed_emails (

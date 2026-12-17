@@ -16,6 +16,7 @@ import (
 const (
 	prReviewGateQueueKey   = "pr_review_gate_queue"
 	prReviewCIWaitMax      = 20 * time.Minute
+	prReviewCIRegisterWait = 90 * time.Second
 	prReviewGeminiNudgeAt  = 1 * time.Minute
 	prReviewGeminiWaitMax  = 4 * time.Minute
 	prReviewFixWaitMax     = 25 * time.Minute
@@ -38,6 +39,8 @@ type trackedPRReview struct {
 	GeminiNudged    bool      `json:"gemini_nudged,omitempty"`
 	FixRounds       int       `json:"fix_rounds,omitempty"`
 	LastReviewedSHA string    `json:"last_reviewed_sha,omitempty"`
+	LastSeenSHA     string    `json:"last_seen_sha,omitempty"`
+	LastSHASeenAt   time.Time `json:"last_sha_seen_at,omitempty"`
 	FixDispatchedAt time.Time `json:"fix_dispatched_at,omitempty"`
 }
 
@@ -207,12 +210,24 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 			continue
 		}
 
-		// Wait for GitHub Actions CI checks while still pending (capped at 20m).
+		// Track when we first observe a new HeadSHA so GitHub Actions has a short grace window (90s)
+		// to register its workflow run before we conclude CI is absent ("none").
+		if snap.HeadSHA != "" && snap.HeadSHA != item.LastSeenSHA {
+			item.LastSeenSHA = snap.HeadSHA
+			item.LastSHASeenAt = now.UTC()
+		}
+
+		// Wait for GitHub Actions CI checks while still pending (capped at 20m) or briefly after a fresh push
+		// when GitHub Actions has not registered the workflow run yet (capped at 90s).
 		ageRef := item.EnqueuedAt
 		if !item.FixDispatchedAt.IsZero() && item.FixDispatchedAt.After(ageRef) {
 			ageRef = item.FixDispatchedAt
 		}
 		if snap.CIStatus == "pending" && now.Sub(ageRef) < prReviewCIWaitMax {
+			remaining = append(remaining, item)
+			continue
+		}
+		if snap.CIStatus == "none" && !item.LastSHASeenAt.IsZero() && now.Sub(item.LastSHASeenAt) < prReviewCIRegisterWait {
 			remaining = append(remaining, item)
 			continue
 		}
@@ -637,21 +652,30 @@ func personaDisplayTitle(persona string) string {
 	}
 }
 
+func verdictBadge(verdict string) string {
+	switch strings.ToLower(strings.TrimSpace(verdict)) {
+	case "approve":
+		return "✅ APPROVE"
+	case "reject":
+		return "🛑 REJECT"
+	default:
+		return "🔧 REQUEST CHANGES"
+	}
+}
+
 func formatPersonaReviewComment(r PRPersonaVerdict, round int, headSHA string) string {
 	shortSHA := strings.TrimSpace(headSHA)
 	if len(shortSHA) > 7 {
 		shortSHA = shortSHA[:7]
 	}
-	verdictLabel := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(r.Verdict), "_", " "))
 	var b strings.Builder
-	fmt.Fprintf(&b, "### %s · Round %d\n\n", personaDisplayTitle(r.Persona), round)
-	fmt.Fprintf(&b, "**Vote:** `%s` · **Score:** `%.2f`", verdictLabel, r.Score)
+	fmt.Fprintf(&b, "### %s · Round %d — %s (`%.2f`)\n\n", personaDisplayTitle(r.Persona), round, verdictBadge(r.Verdict), r.Score)
 	if shortSHA != "" {
-		fmt.Fprintf(&b, " · **Commit:** `%s`", shortSHA)
+		fmt.Fprintf(&b, "_Commit `%s`_\n\n", shortSHA)
 	}
-	fmt.Fprintf(&b, "\n\n%s\n", strings.TrimSpace(r.Findings))
+	fmt.Fprintf(&b, "%s\n", strings.TrimSpace(r.Findings))
 	if fix := strings.TrimSpace(r.FixSuggestions); fix != "" {
-		fmt.Fprintf(&b, "\n**Requested Change:** %s\n", fix)
+		fmt.Fprintf(&b, "\n**Action Required:** %s\n", fix)
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -660,29 +684,47 @@ func formatMasterCoordinatorComment(review PRDiffReviewResult, snap builder.PRSn
 	var decisionHeadline string
 	switch review.Decision {
 	case "recommend_approve":
-		decisionHeadline = "GO — Ready for Human Merge"
+		decisionHeadline = "✅ GO — Ready for Human Merge"
 	case "request_fix":
-		decisionHeadline = fmt.Sprintf("ITERATE — Dispatching Code Writer (Fix Round %d of %d)", priorFixRounds+1, prReviewMaxFixRounds)
+		decisionHeadline = fmt.Sprintf("🔧 ITERATE — Dispatching Code Writer (Fix Round %d of %d)", priorFixRounds+1, prReviewMaxFixRounds)
 	default:
-		decisionHeadline = "CLOSE — Agent-Rejected"
+		decisionHeadline = "🛑 CLOSE — Agent-Rejected"
+	}
+	shortSHA := strings.TrimSpace(snap.HeadSHA)
+	if len(shortSHA) > 7 {
+		shortSHA = shortSHA[:7]
+	}
+	ciBadge := snap.CIStatus
+	switch snap.CIStatus {
+	case "success":
+		ciBadge = "✅ success"
+	case "failure":
+		ciBadge = "❌ failure"
+	case "pending":
+		ciBadge = "⏳ pending"
 	}
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "### Master Coordinator · Round %d Decision: %s\n\n", round, decisionHeadline)
+	fmt.Fprintf(&b, "| Check | Status |\n| :--- | :--- |\n")
 	if strings.TrimSpace(review.QuorumLabel) != "" {
-		fmt.Fprintf(&b, "**Blind Vote Quorum:** `%s`\n", review.QuorumLabel)
+		fmt.Fprintf(&b, "| **Blind Quorum** | `%s` (min `%.2f`, avg `%.2f`) |\n", review.QuorumLabel, review.MinScore, review.AvgScore)
 	}
-	fmt.Fprintf(&b, "**CI Status:** `%s` (%s)\n", snap.CIStatus, snap.CISummary)
+	fmt.Fprintf(&b, "| **CI** | %s (`%s`) |\n", ciBadge, snap.CISummary)
+	if shortSHA != "" {
+		fmt.Fprintf(&b, "| **Reviewed Commit** | `%s` (Round %d) |\n", shortSHA, round)
+	}
+	for _, r := range review.Reviews {
+		fmt.Fprintf(&b, "| **%s** | %s (`%.2f`) |\n", personaDisplayTitle(r.Persona), verdictBadge(r.Verdict), r.Score)
+	}
 	if len(snap.GeminiComments) > 0 {
-		fmt.Fprintf(&b, "**External Automated Reviewers:** %d comment(s) reviewed\n", len(snap.GeminiComments))
+		fmt.Fprintf(&b, "| **External Reviewers** | %d comment(s) reviewed |\n", len(snap.GeminiComments))
 	}
-	fmt.Fprintf(&b, "**Scorecard:** min `%.2f`, avg `%.2f`\n\n", review.MinScore, review.AvgScore)
-	fmt.Fprintf(&b, "%s\n", strings.TrimSpace(review.Summary))
 	if review.DissentSummary != "" && review.Decision == "recommend_approve" {
-		fmt.Fprintf(&b, "\n> **Dissenting Minority Note:** %s\n", review.DissentSummary)
+		fmt.Fprintf(&b, "\n> **Minority Note:** %s\n", review.DissentSummary)
 	}
 	if review.Decision == "request_fix" && strings.TrimSpace(review.FixInstructions) != "" {
-		fmt.Fprintf(&b, "\n**Handoff Checklist for Code Writer:**\n%s\n", strings.TrimSpace(review.FixInstructions))
+		fmt.Fprintf(&b, "\n**Code Writer Fix Checklist:**\n%s\n", strings.TrimSpace(review.FixInstructions))
 	}
 	return strings.TrimSpace(b.String())
 }

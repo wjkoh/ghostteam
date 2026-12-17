@@ -196,10 +196,10 @@ func TestPRReviewGateWaitForCIGeminiAndRecommendApprove(t *testing.T) {
 	if len(gh.comments) != 5 {
 		t.Fatalf("expected /gemini review + 3 individual persona comments + 1 Master Coordinator comment (5 total), got %d: %+v", len(gh.comments), gh.comments)
 	}
-	if !strings.Contains(gh.comments[1], "### Architect & Security Reviewer · Round 1") ||
-		!strings.Contains(gh.comments[2], "### Simplicity & ROI Reviewer · Round 1") ||
-		!strings.Contains(gh.comments[3], "### Product & Operator Reviewer · Round 1") ||
-		!strings.Contains(gh.comments[4], "### Master Coordinator · Round 1 Decision: GO — Ready for Human Merge") {
+	if !strings.Contains(gh.comments[1], "### Architect & Security Reviewer · Round 1 — ✅ APPROVE") ||
+		!strings.Contains(gh.comments[2], "### Simplicity & ROI Reviewer · Round 1 — ✅ APPROVE") ||
+		!strings.Contains(gh.comments[3], "### Product & Operator Reviewer · Round 1 — ✅ APPROVE") ||
+		!strings.Contains(gh.comments[4], "### Master Coordinator · Round 1 Decision: ✅ GO — Ready for Human Merge") {
 		t.Fatalf("unexpected individual reviewer / coordinator comments: %+v", gh.comments)
 	}
 	pending, _ := st.ListApprovals(ctx, "pending", 10)

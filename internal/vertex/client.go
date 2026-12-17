@@ -114,12 +114,18 @@ func NewMetadataTokenProvider() *MetadataTokenProvider {
 	return gcpauth.NewMetadataTokenProvider()
 }
 
+// UsageRecorder persists daily LLM token and USD spend metrics across process restarts.
+type UsageRecorder interface {
+	RecordLLMUsage(ctx context.Context, now time.Time, op, model string, promptTokens, outputTokens, thoughtsTokens int, ok bool) error
+}
+
 // Client invokes Gemini models on keyless Vertex AI (preferred when VertexProject is set) or Developer API.
 type Client struct {
 	cfg       Config
 	http      *http.Client
 	tokens    TokenSource
 	telemetry *telemetry.Collector
+	usage     UsageRecorder
 	log       *slog.Logger
 }
 
@@ -136,6 +142,11 @@ func NewClient(cfg Config) *Client {
 func (c *Client) SetTelemetry(col *telemetry.Collector, lg *slog.Logger) {
 	c.telemetry = col
 	c.log = lg
+}
+
+// SetUsageRecorder attaches a persistent daily token and USD spend ledger (e.g. SQLite Store).
+func (c *Client) SetUsageRecorder(rec UsageRecorder) {
+	c.usage = rec
 }
 
 type usageMetadata struct {
@@ -161,6 +172,11 @@ func (c *Client) recordLLM(op, model, thinking string, start time.Time, usage us
 	}
 	if c.telemetry != nil {
 		c.telemetry.RecordLLMCall(tr)
+	}
+	if c.usage != nil {
+		uCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = c.usage.RecordLLMUsage(uCtx, time.Now().UTC(), op, model, usage.PromptTokenCount, usage.CandidatesTokenCount, usage.ThoughtsTokenCount, callErr == nil)
+		cancel()
 	}
 	if c.log != nil {
 		if callErr != nil {
