@@ -60,6 +60,20 @@ func TestClientBlocksSilentGroupBeforeHTTP(t *testing.T) {
 	if hits.Load() != 1 {
 		t.Fatalf("expected 1 HTTP call, got %d", hits.Load())
 	}
+
+	// SendChatAction blocks silent group before HTTP and succeeds for admin DM.
+	if err := cli.SendChatAction(context.Background(), -1001000001, "typing"); !errors.Is(err, policy.ErrSilentGroupWriteBlocked) {
+		t.Fatalf("expected ErrSilentGroupWriteBlocked on SendChatAction, got %v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 0 extra HTTP calls for blocked group typing, got %d", hits.Load())
+	}
+	if err := cli.SendChatAction(context.Background(), 10001, "typing"); err != nil {
+		t.Fatalf("SendChatAction admin DM failed: %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 total HTTP calls after admin typing, got %d", hits.Load())
+	}
 }
 
 func TestClientGetFileAndDownloadVoice(t *testing.T) {

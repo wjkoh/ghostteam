@@ -239,6 +239,10 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 		text = strings.TrimSpace(msg.Caption)
 	}
 
+	// Show native Telegram "typing..." indicator during voice download, DecisionGate, and Ghostbook synthesis.
+	stopTyping := o.startTyping(ctx, user.TelegramID)
+	defer stopTyping()
+
 	// Voice-note capture: download via Telegram getFile and transcribe via Synthesizer.
 	if msg.Voice != nil && strings.TrimSpace(msg.Voice.FileID) != "" && o.voice != nil {
 		audioBytes, contentType, err := o.voice.DownloadFile(ctx, msg.Voice.FileID)
@@ -431,6 +435,33 @@ func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.Use
 		return fmt.Sprintf("Recorded. Full context log: %s", o.wl.GhostbookURL)
 	}
 	return reply
+}
+
+func (o *Orchestrator) startTyping(ctx context.Context, chatID int64) func() {
+	act, ok := o.tg.(telegram.ChatActionSender)
+	if !ok || chatID <= 0 {
+		return func() {}
+	}
+	typingCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = act.SendChatAction(typingCtx, chatID, "typing")
+		ticker := time.NewTicker(4 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-typingCtx.Done():
+				return
+			case <-ticker.C:
+				_ = act.SendChatAction(typingCtx, chatID, "typing")
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 func (o *Orchestrator) DispatchGapQuestion(ctx context.Context, ticketID string, targetUserID int64) (string, error) {

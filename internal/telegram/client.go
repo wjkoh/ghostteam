@@ -84,6 +84,10 @@ type FileDownloader interface {
 	DownloadFile(ctx context.Context, fileID string) ([]byte, string, error)
 }
 
+type ChatActionSender interface {
+	SendChatAction(ctx context.Context, chatID int64, action string) error
+}
+
 type Client struct {
 	baseURL string
 	token   string
@@ -202,6 +206,48 @@ func (c *Client) AnswerCallback(ctx context.Context, callbackID, text string) er
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	return nil
+}
+
+// SendChatAction emits a Telegram chat action (e.g. "typing") strictly through policy.Engine
+// so silent groups, never_dm users, unknown users, and /pause remain fail-closed.
+func (c *Client) SendChatAction(ctx context.Context, chatID int64, action string) error {
+	dec, err := c.policy.CheckTelegramSend(ctx, policy.TelegramRequest{
+		ChatID: chatID,
+		Kind:   policy.KindDirectReply,
+		Text:   action,
+	})
+	if err != nil {
+		return err
+	}
+	if !dec.Allow || c.token == "" {
+		return nil
+	}
+	action = strings.TrimSpace(action)
+	if action == "" {
+		action = "typing"
+	}
+	body, err := json.Marshal(map[string]any{
+		"chat_id": chatID,
+		"action":  action,
+	})
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("%s/bot%s/sendChatAction", c.baseURL, c.token)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
 	return nil
 }
 
