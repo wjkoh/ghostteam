@@ -347,3 +347,64 @@ func FuzzSanitizeTelegramStyle(f *testing.F) {
 		}
 	})
 }
+
+func TestTruncateTelegramHTMLPreservesBalancedTags(t *testing.T) {
+	t.Parallel()
+	raw := `<b>Acme Call Summary</b>` + "\n\n" +
+		`<blockquote>• <a href="https://book.example.com/chapters/briefing-1">Briefing</a>` + "\n" +
+		`• <a href="https://book.example.com/chapters/03-wedge#sec-1">Chapter 3</a></blockquote>`
+	out := TruncateTelegramHTML(raw, 95)
+	if utf8.RuneCountInString(out) > 95 {
+		t.Fatalf("exceeded limit 95: len=%d out=%q", utf8.RuneCountInString(out), out)
+	}
+	if strings.Count(out, "<blockquote") != strings.Count(out, "</blockquote>") {
+		t.Fatalf("unbalanced blockquote tags: %q", out)
+	}
+	if strings.Count(out, "<a ") != strings.Count(out, "</a>") {
+		t.Fatalf("unbalanced anchor tags: %q", out)
+	}
+	if strings.Contains(out, "<a href=\"https://book.example.com/chapters/03") && !strings.Contains(out, "</a>") {
+		t.Fatalf("split anchor tag mid-URL: %q", out)
+	}
+	// Unsupported tags like <script> must be escaped rather than emitted raw.
+	escaped := TruncateTelegramHTML("Check <script>alert(1)</script> and <b>ok</b>", 120)
+	if strings.Contains(escaped, "<script>") || !strings.Contains(escaped, "<b>ok</b>") {
+		t.Fatalf("expected unsupported tag escaped and valid <b> preserved, got %q", escaped)
+	}
+}
+
+func FuzzTruncateTelegramHTML(f *testing.F) {
+	f.Add("<b>Title</b>\n<blockquote>• <a href=\"https://book.example.com/chapters/x\">Link</a></blockquote>", 64)
+	f.Add("<i>Nested <b>bold and <code>code</code></i></b> < 10%", 40)
+	f.Add("한글 요약 <b>중요</b> <a href=\"https://example.com\">링크</a>", 25)
+	f.Add("<B >uppercase bold</B>", 64)
+	f.Add("<A href=</a>", 64)
+	f.Fuzz(func(t *testing.T, input string, limit int) {
+		if !utf8.ValidString(input) {
+			return
+		}
+		if limit < 0 {
+			limit = 0
+		}
+		if limit > 4096 {
+			limit = 4096
+		}
+		out := TruncateTelegramHTML(SanitizeTelegramStyle(input), limit)
+		if !utf8.ValidString(out) {
+			t.Fatalf("invalid UTF-8 output from %q", input)
+		}
+		if utf8.RuneCountInString(out) > limit {
+			t.Fatalf("output exceeded limit %d: got %d (%q)", limit, utf8.RuneCountInString(out), out)
+		}
+		for _, tag := range []string{"b", "i", "code", "blockquote", "a"} {
+			openTag := "<" + tag + ">"
+			if tag == "a" {
+				openTag = "<a "
+			}
+			closeTag := "</" + tag + ">"
+			if strings.Count(out, openTag) != strings.Count(out, closeTag) {
+				t.Fatalf("unbalanced <%s> tags in %q (from %q, limit=%d)", tag, out, input, limit)
+			}
+		}
+	})
+}

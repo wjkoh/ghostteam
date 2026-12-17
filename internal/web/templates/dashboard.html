@@ -158,9 +158,10 @@
         <input type="text" name="reason" placeholder="Optional for approve; recommended when rejecting (e.g. soften Korean tone, wait until after meeting)">
         <div class="actions">
           {{if .IsReconcile}}
+          <button type="submit" name="action" value="record_open" class="btn-approve">Record as Open Question</button>
+          <button type="submit" name="action" value="adopt_synthesis" class="btn-ghost">Adopt Synthesis</button>
           <button type="submit" name="action" value="adopt_a" class="btn-ghost">Adopt A</button>
           <button type="submit" name="action" value="adopt_b" class="btn-ghost">Adopt B</button>
-          <button type="submit" name="action" value="adopt_synthesis" class="btn-approve">Adopt Synthesis</button>
           <button type="submit" name="action" value="ask_both" class="btn-ghost">Ask Both</button>
           <button type="submit" name="action" value="reject" class="btn-reject">Dismiss</button>
           {{else}}

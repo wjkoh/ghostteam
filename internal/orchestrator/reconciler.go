@@ -85,6 +85,81 @@ func (o *Orchestrator) ResolveOpinionReconciliation(ctx context.Context, aprID, 
 		})
 		return apr, nil
 
+	case "record_open":
+		openDoc := strings.TrimSpace(editedBody)
+		if openDoc == "" || openDoc == strings.TrimSpace(apr.Body) {
+			askQ := strings.TrimSpace(meta.AskQuestion)
+			if askQ == "" {
+				askQ = fmt.Sprintf("Leadership alignment required to reconcile %s.", meta.Topic)
+			}
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "### Open Alignment Question: %s\n\n", meta.Topic)
+			fmt.Fprintf(&sb, "Status: Open for leadership alignment.\n\n")
+			fmt.Fprintf(&sb, "- **Position A, %s:** %s\n", strings.TrimSpace(meta.SourceA), strings.TrimSpace(meta.PositionA))
+			fmt.Fprintf(&sb, "- **Position B, %s:** %s\n", strings.TrimSpace(meta.SourceB), strings.TrimSpace(meta.PositionB))
+			fmt.Fprintf(&sb, "- **Open Decision:** %s", askQ)
+			openDoc = sb.String()
+		} else if !strings.HasPrefix(openDoc, "#") {
+			openDoc = fmt.Sprintf("### Open Alignment Question: %s\n\n%s", meta.Topic, openDoc)
+		}
+
+		chapter := strings.TrimSpace(meta.Chapter)
+		if chapter != "" && o.book != nil {
+			patch := ChapterPatchProposal{
+				Chapter: chapter,
+				Risk:    "low",
+				Summary: "Document open alignment question on " + meta.Topic,
+				NewText: openDoc,
+			}
+			if err := o.applyPatchToGhostbook(ctx, patch, meta.SourceRef); err != nil {
+				return apr, err
+			}
+		}
+
+		// Track an open /board gap ticket so the unresolved alignment item stays visible to leadership.
+		ticketID := strings.TrimSpace(apr.TicketID)
+		if ticketID == "" || strings.HasPrefix(ticketID, "conflict:") {
+			ticketID = "OPEN-" + strings.ToUpper(strings.TrimPrefix(aprID, "apr_"))
+		}
+		var owners []int64
+		for _, u := range o.matchStakeholdersByName(meta.UserA, meta.UserB, meta.SourceA, meta.SourceB) {
+			if u.Tier != config.TierNeverDM {
+				owners = append(owners, u.TelegramID)
+			}
+		}
+		if len(owners) == 0 && actorID != 0 {
+			owners = []int64{actorID}
+		}
+		askQ := strings.TrimSpace(meta.AskQuestion)
+		if askQ == "" {
+			askQ = meta.Topic
+		}
+		_ = o.store.UpsertTicket(ctx, store.Ticket{
+			ID:       ticketID,
+			Title:    "Open Alignment: " + meta.Topic,
+			Chapter:  chapter,
+			Owners:   owners,
+			Question: askQ,
+			Status:   "open",
+		})
+
+		note := fmt.Sprintf("%s (ticket=%s)", decisionNote, ticketID)
+		if err := o.store.DecideApprovalFull(ctx, aprID, "approved", actorID, openDoc, "", note); err != nil {
+			return apr, err
+		}
+		apr.Status = "approved"
+		apr.Body = openDoc
+		apr.DecisionReason = note
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			TicketID:   ticketID,
+			ActorID:    actorID,
+			EventType:  "opinion_recorded_open",
+			BeforeText: meta.Topic,
+			AfterText:  truncateRunes(openDoc, 500),
+			Decision:   "record_open:" + ticketID,
+		})
+		return apr, nil
+
 	case "ask_both":
 		question := strings.TrimSpace(editedBody)
 		if question == "" {

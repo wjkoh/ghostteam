@@ -278,6 +278,46 @@ func (c *Client) ReadGCSResult(ctx context.Context, gsURI string) ([]byte, error
 	return raw, nil
 }
 
+// UploadGCSObject uploads raw bytes to the configured ResultBucket at objectPath via keyless GCE workload identity.
+func (c *Client) UploadGCSObject(ctx context.Context, objectPath, contentType string, data []byte) (string, error) {
+	cfg := c.cfg.normalized()
+	if cfg.ResultBucket == "" {
+		return "", errors.New("cloudrun: ResultBucket is not configured")
+	}
+	objectPath = strings.TrimLeft(strings.TrimSpace(objectPath), "/")
+	if objectPath == "" {
+		return "", errors.New("cloudrun: object path is required")
+	}
+	if strings.TrimSpace(contentType) == "" {
+		contentType = "application/octet-stream"
+	}
+	tok, err := c.tokens.Token(ctx)
+	if err != nil {
+		return "", fmt.Errorf("cloudrun gcs upload auth: %w", err)
+	}
+	endpoint := fmt.Sprintf("%s/upload/storage/v1/b/%s/o?uploadType=media&name=%s",
+		cfg.GCSBaseURL, url.PathEscape(cfg.ResultBucket), url.QueryEscape(objectPath))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", contentType)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return "", fmt.Errorf("cloudrun gcs upload status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return fmt.Sprintf("gs://%s/%s", cfg.ResultBucket, objectPath), nil
+}
+
 // WaitForResult polls a worker's GCS result object until it appears or timeout expires.
 func (c *Client) WaitForResult(ctx context.Context, gsURI string, pollInterval, timeout time.Duration) ([]byte, error) {
 	if pollInterval <= 0 {

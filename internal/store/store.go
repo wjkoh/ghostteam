@@ -545,4 +545,14 @@ func (s *Store) UnmarkEmailProcessed(ctx context.Context, emailID string) error 
 	return err
 }
 
+// BackupToFile creates a consistent, online SQLite snapshot at destPath using VACUUM INTO
+// without stopping live WAL readers or writers.
+func (s *Store) BackupToFile(ctx context.Context, destPath string) error {
+	if destPath == "" {
+		return errors.New("store: backup path is required")
+	}
+	_, err := s.db.ExecContext(ctx, `VACUUM INTO ?`, destPath)
+	return err
+}
+
 // HistorySearchRequest scopes a keyword search across GhostTeam's internal SQLite chat history,

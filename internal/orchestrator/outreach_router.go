@@ -11,6 +11,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telegram"
 )
 
 func (o *Orchestrator) NotifyInterestedTeammates(ctx context.Context, sourceKind, sourceRef, title, summary, linkURL string) int {
@@ -337,6 +338,107 @@ func (o *Orchestrator) checkOutreachImportance(ctx context.Context, kind, target
 	return p, p >= thresh
 }
 
+const groupRosterRefreshTTL = 6 * time.Hour
+
+// RefreshGroupRosters queries Telegram getChatMember for each approval-gated group once every 6 hours
+// and caches live member display names in memory so RouteGroupRecap always sees accurate room rosters.
+func (o *Orchestrator) RefreshGroupRosters(ctx context.Context, now time.Time) int {
+	if o.tg == nil {
+		return 0
+	}
+	checker, ok := o.tg.(telegram.ChatMemberChecker)
+	if !ok {
+		return 0
+	}
+	groups := o.wl.ApprovalGroups()
+	if len(groups) == 0 {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	o.groupRosterMu.RLock()
+	fresh := !o.groupRosterAt.IsZero() && now.Sub(o.groupRosterAt) < groupRosterRefreshTTL && len(o.groupRoster) > 0
+	o.groupRosterMu.RUnlock()
+	if fresh {
+		return 0
+	}
+
+	users := make([]config.User, 0, len(o.wl.Users))
+	seenUID := make(map[int64]bool, len(o.wl.Users))
+	for _, u := range o.wl.Users {
+		if u.TelegramID <= 0 || seenUID[u.TelegramID] {
+			continue
+		}
+		seenUID[u.TelegramID] = true
+		users = append(users, u)
+	}
+	if o.store != nil {
+		if dynUsers, err := o.store.ListDynamicUsers(ctx); err == nil {
+			for _, du := range dynUsers {
+				if du.TelegramID <= 0 || seenUID[du.TelegramID] {
+					continue
+				}
+				seenUID[du.TelegramID] = true
+				users = append(users, config.User{
+					TelegramID:  du.TelegramID,
+					DisplayName: du.DisplayName,
+					Handle:      du.Handle,
+				})
+			}
+		}
+	}
+
+	next := make(map[int64][]string, len(groups))
+	updatedRooms := 0
+	for _, g := range groups {
+		var members []string
+		for _, u := range users {
+			callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			isMember, err := checker.IsChatMember(callCtx, g.ChatID, u.TelegramID)
+			cancel()
+			if err != nil {
+				continue
+			}
+			if isMember {
+				label := strings.TrimSpace(u.DisplayName)
+				if label == "" {
+					label = strings.TrimSpace(u.Handle)
+				}
+				if label != "" {
+					members = append(members, label)
+				}
+			}
+		}
+		if len(members) > 0 {
+			next[g.ChatID] = members
+			updatedRooms++
+		}
+	}
+	o.groupRosterMu.Lock()
+	if len(next) > 0 {
+		o.groupRoster = next
+	}
+	o.groupRosterAt = now
+	o.groupRosterMu.Unlock()
+	return updatedRooms
+}
+
+func (o *Orchestrator) cachedGroupRosters() map[int64][]string {
+	o.groupRosterMu.RLock()
+	defer o.groupRosterMu.RUnlock()
+	if len(o.groupRoster) == 0 {
+		return nil
+	}
+	out := make(map[int64][]string, len(o.groupRoster))
+	for k, v := range o.groupRoster {
+		cp := make([]string, len(v))
+		copy(cp, v)
+		out[k] = cp
+	}
+	return out
+}
+
 func (o *Orchestrator) groupRecapLimit() int {
 	limit := o.directReplyLimit()
 	if limit < 3500 {
@@ -358,6 +460,7 @@ func (o *Orchestrator) draftGroupRecap(ctx context.Context, sourceKind, title st
 			Summary:       summary,
 			LinkURL:       linkURL,
 			Groups:        groups,
+			GroupMembers:  o.cachedGroupRosters(),
 			ExtraGuidance: extraGuidance,
 		}, o.groupRecapLimit())
 		if err == nil {

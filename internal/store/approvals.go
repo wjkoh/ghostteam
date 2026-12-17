@@ -346,3 +346,25 @@ func (s *Store) GetDynamicUserByEmail(ctx context.Context, email string) (Dynami
 	u.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
 	return u, true, nil
 }
+
+func (s *Store) ListDynamicUsers(ctx context.Context) ([]DynamicUser, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT telegram_id, handle, display_name, email, tier, timezone, approved_by, created_at
+		FROM dynamic_users ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DynamicUser
+	for rows.Next() {
+		var u DynamicUser
+		var createdRaw string
+		if err := rows.Scan(&u.TelegramID, &u.Handle, &u.DisplayName, &u.Email, &u.Tier, &u.Timezone, &u.ApprovedBy, &createdRaw); err != nil {
+			return nil, err
+		}
+		u.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}

@@ -51,6 +51,9 @@ type Orchestrator struct {
 	otpGen        func() (string, error)
 	log           *slog.Logger
 	botLocks      sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id
+	groupRosterMu sync.RWMutex
+	groupRoster   map[int64][]string
+	groupRosterAt time.Time
 }
 
 type Dependencies struct {

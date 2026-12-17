@@ -51,6 +51,9 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		o.log.Warn("book guardian check error", "err", gErr)
 	}
 
+	// Step 0a: Refresh cached live Telegram group rosters every 6h so group routing matches real members.
+	_ = o.RefreshGroupRosters(ctx, now)
+
 	// Step 0b: Passive Group Digest Sweep batches new substantive human messages across both silent_observer_only
 	// and approval_gated_post rooms into private working memory and the Knowledge Compiler (strictly zero group replies).
 	if digested, compiled, dErr := o.RunPassiveGroupDigestSweep(ctx, now); dErr == nil {
@@ -60,14 +63,20 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		o.log.Warn("passive group digest sweep error", "err", dErr)
 	}
 
-	// Step 0c: Change-triggered Autonomous Multi-Persona Self-Improvement Loop (default 4h cadence, max 2 PRs/day).
-	// Skips immediately at $0 LLM spend when no new Master Book commits, runtime errors, or team notes exist.
+	// Step 0c: Reconcile finished Cloud Run PR worker results (non-blocking GCS check) and run the
+	// change-triggered Autonomous Multi-Persona Self-Improvement Loop (default 4h cadence, max 2 PRs/day).
+	_ = o.ReconcileCloudRunPRJobs(ctx, now)
 	if sRes, sErr := o.RunAutonomousSelfImprovement(ctx, now); sErr == nil {
 		res.AutonomousPRs = sRes.DispatchedPRs
 		res.DecisionProposals = sRes.DecisionCards
 		res.QueuedApprovals += sRes.DecisionCards
 	} else if !errors.Is(sErr, policy.ErrSystemPaused) {
 		o.log.Warn("autonomous self-improvement loop error", "err", sErr)
+	}
+
+	// Step 0d: Daily online SQLite hot backup (VACUUM INTO -> gzip -> private GCS bucket, once per UTC day).
+	if _, bErr := o.MaybeBackupDatabaseToGCS(ctx, now); bErr != nil {
+		o.log.Warn("daily sqlite gcs backup error", "err", bErr)
 	}
 
 	// Ensure open /board gap tickets are represented in the persistent goal queue.

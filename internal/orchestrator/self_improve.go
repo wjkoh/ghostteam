@@ -5,8 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +24,10 @@ const (
 	selfImproveLastRunKey         = "self_improve_last_run_at"
 	selfImproveLastFingerprintKey = "self_improve_last_fingerprint"
 	selfImproveDailyCountPrefix   = "self_improve_prs_day:"
+	selfImprovePendingJobsKey     = "cloudrun_pending_pr_jobs"
 )
+
+var githubPRURLRe = regexp.MustCompile(`https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+`)
 
 // SelfImproveResult summarizes one autonomous multi-persona self-improvement evaluation cycle.
 type SelfImproveResult struct {
@@ -259,11 +265,12 @@ func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now tim
 			}
 			continue
 		}
-		exec, dErr := o.dispatchAutonomousImprovePR(ctx, repo, prop, eval, scorecard)
+		exec, branchName, dErr := o.dispatchAutonomousImprovePR(ctx, repo, prop, eval, scorecard)
 		if dErr != nil {
 			o.log.Warn("autonomous self-improve cloudrun dispatch failed", "repo", repo, "title", title, "err", dErr)
 			continue
 		}
+		o.trackCloudRunPRJob(ctx, exec, repo, title, branchName, now)
 		prsToday++
 		_ = o.store.SetRuntimeValue(ctx, dayKey, strconv.Itoa(prsToday))
 		_ = o.store.SetRuntimeValue(ctx, propHash, "dispatched:"+exec.TaskID)
@@ -518,6 +525,7 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 	if err != nil {
 		return err
 	}
+	o.trackCloudRunPRJob(ctx, exec, repo, meta.Title, branchName, time.Now().UTC())
 	dayKey := selfImproveDailyCountPrefix + time.Now().UTC().Format("2006-01-02")
 	prsToday := 0
 	if rawCount, ok, _ := o.store.GetRuntimeValue(ctx, dayKey); ok {
@@ -541,7 +549,7 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 	return nil
 }
 
-func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo string, prop ImprovementProposal, eval PersonaPanelEvaluation, scorecard string) (cloudrun.Execution, error) {
+func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo string, prop ImprovementProposal, eval PersonaPanelEvaluation, scorecard string) (cloudrun.Execution, string, error) {
 	branchName := fmt.Sprintf("agent/auto-%d", time.Now().UTC().Unix())
 	taskPrompt := fmt.Sprintf(
 		"Autonomous multi-persona self-improvement PR for repository https://github.com/%s.git.\n"+
@@ -565,8 +573,164 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 		"task":      taskPrompt,
 		"max_turns": 24,
 	})
-	return o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 		Kind:        "agent_task",
 		PayloadJSON: string(payload),
 	})
+	return exec, branchName, err
+}
+
+type trackedWorkerJob struct {
+	TaskID       string    `json:"task_id"`
+	Repo         string    `json:"repo"`
+	Title        string    `json:"title"`
+	Branch       string    `json:"branch"`
+	ResultGCSURI string    `json:"result_gcs_uri"`
+	DispatchedAt time.Time `json:"dispatched_at"`
+}
+
+func (o *Orchestrator) trackCloudRunPRJob(ctx context.Context, exec cloudrun.Execution, repo, title, branch string, now time.Time) {
+	if strings.TrimSpace(exec.ResultGCSURI) == "" || strings.TrimSpace(exec.TaskID) == "" {
+		return
+	}
+	var jobs []trackedWorkerJob
+	if raw, ok, _ := o.store.GetRuntimeValue(ctx, selfImprovePendingJobsKey); ok && strings.TrimSpace(raw) != "" {
+		_ = json.Unmarshal([]byte(raw), &jobs)
+	}
+	for _, j := range jobs {
+		if j.TaskID == exec.TaskID {
+			return
+		}
+	}
+	jobs = append(jobs, trackedWorkerJob{
+		TaskID:       exec.TaskID,
+		Repo:         strings.TrimSpace(repo),
+		Title:        strings.TrimSpace(title),
+		Branch:       strings.TrimSpace(branch),
+		ResultGCSURI: strings.TrimSpace(exec.ResultGCSURI),
+		DispatchedAt: now.UTC(),
+	})
+	if b, err := json.Marshal(jobs); err == nil {
+		_ = o.store.SetRuntimeValue(ctx, selfImprovePendingJobsKey, string(b))
+	}
+}
+
+// ReconcileCloudRunPRJobs checks tracked self-improvement Cloud Run executions via non-blocking GCS result reads,
+// notifies pilot_admin with clickable GitHub PR links and summaries once finished, and expires stale runs after 2h.
+func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Time) int {
+	if o.cloudrun == nil {
+		return 0
+	}
+	reader, ok := o.cloudrun.(CloudRunResultReader)
+	if !ok {
+		return 0
+	}
+	raw, exists, err := o.store.GetRuntimeValue(ctx, selfImprovePendingJobsKey)
+	if err != nil || !exists || strings.TrimSpace(raw) == "" {
+		return 0
+	}
+	var jobs []trackedWorkerJob
+	if err := json.Unmarshal([]byte(raw), &jobs); err != nil || len(jobs) == 0 {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	var primaryAdminID int64
+	if admins := o.wl.AdminUsers(); len(admins) > 0 {
+		primaryAdminID = admins[0].TelegramID
+	}
+
+	var remaining []trackedWorkerJob
+	completed := 0
+	for _, job := range jobs {
+		data, rErr := reader.ReadGCSResult(ctx, job.ResultGCSURI)
+		if rErr != nil {
+			if errors.Is(rErr, os.ErrNotExist) {
+				if !job.DispatchedAt.IsZero() && now.Sub(job.DispatchedAt) > 2*time.Hour {
+					o.notifyAdminsHTML(ctx, fmt.Sprintf(
+						"<b>PR Worker Timed Out</b>\n\n<code>%s</code>\n• <b>%s</b>\n• Task <code>%s</code> did not publish a GCS result within 2 hours.",
+						html.EscapeString(job.Repo), html.EscapeString(job.Title), html.EscapeString(job.TaskID),
+					))
+					_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+						ActorID:    primaryAdminID,
+						EventType:  "self_improve_pr_timeout",
+						BeforeText: fmt.Sprintf("%s: %s", job.Repo, job.Title),
+						AfterText:  job.TaskID,
+						Decision:   "timeout",
+					})
+					completed++
+					continue
+				}
+				remaining = append(remaining, job)
+				continue
+			}
+			o.log.Warn("cloudrun pr result read error", "task_id", job.TaskID, "err", rErr)
+			remaining = append(remaining, job)
+			continue
+		}
+
+		var parsed struct {
+			Status      string `json:"status"`
+			PRURL       string `json:"pr_url"`
+			Summary     string `json:"summary"`
+			FinalAnswer string `json:"final_answer"`
+			Answer      string `json:"answer"`
+			Error       string `json:"error"`
+		}
+		_ = json.Unmarshal(data, &parsed)
+		status := strings.TrimSpace(parsed.Status)
+		if status == "" {
+			status = "completed"
+		}
+		summary := strings.TrimSpace(parsed.Summary)
+		if summary == "" {
+			summary = strings.TrimSpace(parsed.FinalAnswer)
+		}
+		if summary == "" {
+			summary = strings.TrimSpace(parsed.Answer)
+		}
+		if summary == "" {
+			summary = strings.TrimSpace(parsed.Error)
+		}
+		prURL := strings.TrimSpace(parsed.PRURL)
+		if prURL == "" {
+			prURL = githubPRURLRe.FindString(string(data))
+		}
+
+		var msg strings.Builder
+		if strings.EqualFold(status, "error") || strings.EqualFold(status, "failed") {
+			fmt.Fprintf(&msg, "<b>PR Worker Failed</b>\n\n<code>%s</code>\n• <b>%s</b>",
+				html.EscapeString(job.Repo), html.EscapeString(job.Title))
+		} else {
+			fmt.Fprintf(&msg, "<b>PR Worker Finished</b>\n\n<code>%s</code>\n• <b>%s</b>",
+				html.EscapeString(job.Repo), html.EscapeString(job.Title))
+		}
+		if job.Branch != "" {
+			fmt.Fprintf(&msg, "\n• Branch: <code>%s</code>", html.EscapeString(job.Branch))
+		}
+		if summary != "" {
+			fmt.Fprintf(&msg, "\n• %s", html.EscapeString(truncateRunes(summary, 280)))
+		}
+		if prURL != "" {
+			fmt.Fprintf(&msg, "\n\n<a href=\"%s\">Open Pull Request on GitHub</a>", html.EscapeString(prURL))
+		}
+		o.notifyAdminsHTML(ctx, msg.String())
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			ActorID:    primaryAdminID,
+			EventType:  "self_improve_pr_completed",
+			BeforeText: fmt.Sprintf("%s: %s", job.Repo, job.Title),
+			AfterText:  strings.TrimSpace(prURL + " " + truncateRunes(summary, 300)),
+			Decision:   status,
+		})
+		completed++
+	}
+
+	if len(remaining) == 0 {
+		_ = o.store.SetRuntimeValue(ctx, selfImprovePendingJobsKey, "[]")
+	} else if b, err := json.Marshal(remaining); err == nil {
+		_ = o.store.SetRuntimeValue(ctx, selfImprovePendingJobsKey, string(b))
+	}
+	return completed
 }

@@ -120,6 +120,13 @@ func TestDashboardVisualQAHeadlessChrome(t *testing.T) {
 		Body:         "Keep Phase 1 strictly zero-custody PB wire; defer omnibus custody review to Phase 2.",
 		MetadataJSON: string(recMeta),
 	})
+	_, _ = st.CreateApproval(ctx, store.Approval{
+		Kind:         "self_improve_pr",
+		TargetUserID: 10001,
+		TicketID:     "improve:acme/demo-v0",
+		Body:         "Repo: acme/demo-v0\nTitle: Add direct wire validation banner\nTrigger: Master Book commit abc1234\n\nEvidence:\nChapter 4 updated PB wire rules.\n\n4-Persona Scorecard (min 0.88, avg 0.91):\n- product_value: 0.92 — Direct UX improvement\n- architect_security: 0.90 — Zero new auth surface",
+		MetadataJSON: `{"repo":"acme/demo-v0","title":"Add direct wire validation banner","trigger_source":"Master Book commit abc1234","min_score":0.88,"avg_score":0.91,"rationale":"4-persona consensus (min 0.88, avg 0.91) on acme/demo-v0."}`,
+	})
 
 	dash := NewDashboard("visual-qa-token", wl, st, orch)
 	col := telemetry.NewCollector()

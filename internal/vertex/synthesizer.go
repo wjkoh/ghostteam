@@ -121,7 +121,7 @@ func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyReque
 	if err != nil {
 		return "", err
 	}
-	return truncateRunes(SanitizeTelegramStyle(out), maxChars), nil
+	return TruncateTelegramHTML(SanitizeTelegramStyle(out), maxChars), nil
 }
 
 // DraftOutreach writes a natural, polite, context-aware Telegram DM draft plus 3 tailored one-tap
@@ -210,10 +210,10 @@ func (s *Synthesizer) DraftOutreach(ctx context.Context, req orchestrator.Outrea
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 		// Graceful fallback if model returned plain text instead of JSON.
 		return orchestrator.OutreachDraftResult{
-			Message: truncateRunes(SanitizeTelegramStyle(raw), maxChars),
+			Message: TruncateTelegramHTML(SanitizeTelegramStyle(raw), maxChars),
 		}, nil
 	}
-	parsed.Message = truncateRunes(SanitizeTelegramStyle(parsed.Message), maxChars)
+	parsed.Message = TruncateTelegramHTML(SanitizeTelegramStyle(parsed.Message), maxChars)
 	cleanOpts := make([]string, 0, len(parsed.Options))
 	for _, opt := range parsed.Options {
 		if t := truncateRunes(strings.TrimSpace(opt), 32); t != "" {
@@ -278,7 +278,7 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 	if err != nil {
 		return "", err
 	}
-	return truncateRunes(SanitizeTelegramStyle(out), maxChars), nil
+	return TruncateTelegramHTML(SanitizeTelegramStyle(out), maxChars), nil
 }
 
 var _ orchestrator.GroupRecapRouter = (*Synthesizer)(nil)
@@ -319,7 +319,12 @@ func (s *Synthesizer) RouteGroupRecap(ctx context.Context, req orchestrator.Grou
 	}
 	b.WriteString("\nCandidate Telegram groups (choose EXACT chat_id or 0 for none):\n")
 	for _, g := range req.Groups {
-		fmt.Fprintf(&b, "- chat_id=%d | name=%s | audience=%s\n", g.ChatID, g.Name, g.Audience)
+		members := req.GroupMembers[g.ChatID]
+		if len(members) > 0 {
+			fmt.Fprintf(&b, "- chat_id=%d | name=%s | live_members=[%s] | audience=%s\n", g.ChatID, g.Name, strings.Join(members, ", "), g.Audience)
+		} else {
+			fmt.Fprintf(&b, "- chat_id=%d | name=%s | audience=%s\n", g.ChatID, g.Name, g.Audience)
+		}
 	}
 	fmt.Fprintf(&b, "\nContent summary:\n%s\n", truncateRunes(strings.TrimSpace(req.Summary), 3200))
 	if strings.TrimSpace(req.ExtraGuidance) != "" {
@@ -335,7 +340,7 @@ func (s *Synthesizer) RouteGroupRecap(ctx context.Context, req orchestrator.Grou
 		return orchestrator.GroupRouteResult{}, fmt.Errorf("vertex route group parse: %w", err)
 	}
 	parsed.Rationale = strings.TrimSpace(parsed.Rationale)
-	parsed.Message = truncateRunes(SanitizeTelegramStyle(parsed.Message), maxChars)
+	parsed.Message = TruncateTelegramHTML(SanitizeTelegramStyle(parsed.Message), maxChars)
 	return parsed, nil
 }
 

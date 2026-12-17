@@ -27,6 +27,7 @@ tasks:
     cmds:
       - go test -fuzz=FuzzRenderTelegramPreviewHTML -fuzztime=3s ./internal/web
       - go test -fuzz=FuzzSanitizeTelegramStyle -fuzztime=3s ./internal/vertex
+      - go test -fuzz=FuzzTruncateTelegramHTML -fuzztime=3s ./internal/vertex
       - go test -fuzz=FuzzExtractOOXMLText -fuzztime=3s ./internal/orchestrator
       - go test -fuzz=FuzzParseICS -fuzztime=3s ./internal/calendar
 

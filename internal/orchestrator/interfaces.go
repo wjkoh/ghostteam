@@ -84,6 +84,16 @@ type CloudRunResultWaiter interface {
 	WaitForResult(ctx context.Context, gsURI string, pollInterval, timeout time.Duration) ([]byte, error)
 }
 
+// CloudRunResultReader optionally performs a single non-blocking read of a dispatched Cloud Run job's GCS result object.
+type CloudRunResultReader interface {
+	ReadGCSResult(ctx context.Context, gsURI string) ([]byte, error)
+}
+
+// GCSObjectUploader optionally uploads backup artifacts to the team's private GCS bucket.
+type GCSObjectUploader interface {
+	UploadGCSObject(ctx context.Context, objectPath, contentType string, data []byte) (string, error)
+}
+
 type OutreachDraftRequest struct {
 	RecipientName      string
 	Honorific          string
@@ -138,6 +148,7 @@ type GroupRouteRequest struct {
 	Summary       string
 	LinkURL       string
 	Groups        []config.GroupChat
+	GroupMembers  map[int64][]string
 	ExtraGuidance string
 }
 

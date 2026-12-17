@@ -2,6 +2,7 @@ package vertex
 
 import (
 	"strings"
+	"unicode/utf8"
 )
 
 // TelegramStyleRules defines the shared Strunk & White style guide enforced across every GhostTeam Telegram prompt.
@@ -112,6 +113,152 @@ func cleanTelegramProseChunk(s string) string {
 	}
 	out = strings.TrimPrefix(out, ", ")
 	return out
+}
+
+func isTelegramHTMLTag(name string) bool {
+	switch name {
+	case "b", "i", "u", "s", "code", "pre", "blockquote", "a":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseTelegramTag(raw string) (tagName string, canonicalOpen string, isClose bool, ok bool) {
+	if len(raw) < 3 || raw[0] != '<' || raw[len(raw)-1] != '>' {
+		return "", "", false, false
+	}
+	inner := strings.TrimSpace(raw[1 : len(raw)-1])
+	if inner == "" {
+		return "", "", false, false
+	}
+	if strings.HasPrefix(inner, "/") {
+		isClose = true
+		inner = strings.TrimSpace(inner[1:])
+	}
+	end := 0
+	for end < len(inner) && ((inner[end] >= 'a' && inner[end] <= 'z') || (inner[end] >= 'A' && inner[end] <= 'Z')) {
+		end++
+	}
+	if end == 0 {
+		return "", "", false, false
+	}
+	tagName = strings.ToLower(inner[:end])
+	if !isTelegramHTMLTag(tagName) {
+		return "", "", false, false
+	}
+	rest := strings.TrimSpace(inner[end:])
+	if isClose {
+		if rest != "" {
+			return "", "", false, false
+		}
+		return tagName, "", true, true
+	}
+	if tagName != "a" {
+		if rest != "" {
+			return "", "", false, false
+		}
+		return tagName, "<" + tagName + ">", false, true
+	}
+	if rest == "" || (inner[end] != ' ' && inner[end] != '\t') || strings.ContainsAny(rest, "<>") {
+		return "", "", false, false
+	}
+	lowerRest := strings.ToLower(rest)
+	if !strings.HasPrefix(lowerRest, `href="`) || !strings.HasSuffix(rest, `"`) || strings.Count(rest, `"`) != 2 {
+		return "", "", false, false
+	}
+	hrefVal := rest[len(`href="`) : len(rest)-1]
+	lowerHref := strings.ToLower(hrefVal)
+	if !(strings.HasPrefix(lowerHref, "https://") || strings.HasPrefix(lowerHref, "http://") || strings.HasPrefix(lowerHref, "tg://")) {
+		return "", "", false, false
+	}
+	return tagName, `<a href="` + hrefVal + `">`, false, true
+}
+
+// TruncateTelegramHTML safely bounds an outbound Telegram HTML message to at most maxRunes runes
+// without ever splitting an HTML tag or leaving unclosed/mismatched Telegram HTML tags.
+func TruncateTelegramHTML(text string, maxRunes int) string {
+	text = strings.TrimSpace(text)
+	if text == "" || maxRunes <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	var stack []string
+	written := 0
+	closeCost := 0
+
+	closeTagCost := func(tag string) int { return len(tag) + 3 } // "</" + tag + ">"
+
+	i := 0
+	for i < len(text) {
+		if text[i] == '<' {
+			if end := strings.IndexByte(text[i:], '>'); end > 0 {
+				rawTag := text[i : i+end+1]
+				if tag, canonicalOpen, isClose, ok := parseTelegramTag(rawTag); ok {
+					if isClose {
+						// Find matching open tag in stack; pop and close up to it so nesting stays strictly valid.
+						matchIdx := -1
+						for k := len(stack) - 1; k >= 0; k-- {
+							if stack[k] == tag {
+								matchIdx = k
+								break
+							}
+						}
+						if matchIdx >= 0 {
+							for k := len(stack) - 1; k >= matchIdx; k-- {
+								closing := "</" + stack[k] + ">"
+								cost := closeTagCost(stack[k])
+								b.WriteString(closing)
+								written += cost
+								closeCost -= cost
+							}
+							stack = stack[:matchIdx]
+						}
+						i += end + 1
+						continue
+					}
+					tagRunes := utf8.RuneCountInString(canonicalOpen)
+					newCloseCost := closeTagCost(tag)
+					if written+tagRunes+closeCost+newCloseCost > maxRunes {
+						break
+					}
+					b.WriteString(canonicalOpen)
+					written += tagRunes
+					stack = append(stack, tag)
+					closeCost += newCloseCost
+					i += end + 1
+					continue
+				}
+			}
+			// Stray or unsupported '<': escape as &lt; so Telegram HTML parser never returns HTTP 400.
+			if written+4+closeCost > maxRunes {
+				break
+			}
+			b.WriteString("&lt;")
+			written += 4
+			i++
+			continue
+		}
+
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+		if written+1+closeCost > maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		written++
+		i += size
+	}
+
+	for k := len(stack) - 1; k >= 0; k-- {
+		b.WriteString("</")
+		b.WriteString(stack[k])
+		b.WriteByte('>')
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // ReplyDM answers a teammate's Telegram DM directly in their language using clean Telegram HTML formatting,

@@ -342,7 +342,7 @@ func (d *Dashboard) handleDecide(w http.ResponseWriter, r *http.Request) {
 	editedBody := strings.TrimSpace(r.FormValue("body"))
 	reason := strings.TrimSpace(r.FormValue("reason"))
 	validAction := action == "approve" || action == "reject" || action == "redraft" ||
-		action == "adopt_a" || action == "adopt_b" || action == "adopt_synthesis" || action == "ask_both"
+		action == "adopt_a" || action == "adopt_b" || action == "adopt_synthesis" || action == "record_open" || action == "ask_both"
 	if aprID == "" || !validAction {
 		http.Redirect(w, r, "/?err="+url.QueryEscape("Missing approval id or action"), http.StatusSeeOther)
 		return
@@ -359,7 +359,7 @@ func (d *Dashboard) handleDecide(w http.ResponseWriter, r *http.Request) {
 	}
 
 	adminID, _ := d.primaryAdmin(r.Context())
-	if action == "adopt_a" || action == "adopt_b" || action == "adopt_synthesis" || action == "ask_both" {
+	if action == "adopt_a" || action == "adopt_b" || action == "adopt_synthesis" || action == "record_open" || action == "ask_both" {
 		decided, err := d.orch.ResolveOpinionReconciliation(r.Context(), aprID, action, editedBody, reason, adminID)
 		if err != nil {
 			http.Redirect(w, r, "/?err="+url.QueryEscape(fmt.Sprintf("Reconcile %s failed: %v", aprID, err)), http.StatusSeeOther)

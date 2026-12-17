@@ -130,6 +130,11 @@ type MessageEditor interface {
 	EditMessageText(ctx context.Context, chatID, messageID int64, text, parseMode string, markup *InlineKeyboardMarkup) error
 }
 
+// ChatMemberChecker checks whether a specific Telegram user currently belongs to a given group chat.
+type ChatMemberChecker interface {
+	IsChatMember(ctx context.Context, chatID, userID int64) (bool, error)
+}
+
 type Client struct {
 	baseURL string
 	token   string
@@ -521,4 +526,53 @@ func inferTelegramMimeType(filePath string, data []byte) string {
 		}
 	}
 	return "audio/ogg"
+}
+
+// IsChatMember queries Telegram getChatMember to verify whether userID is an active member of chatID.
+func (c *Client) IsChatMember(ctx context.Context, chatID, userID int64) (bool, error) {
+	if c.token == "" {
+		return false, errors.New("telegram: bot token not configured")
+	}
+	endpoint := fmt.Sprintf("%s/bot%s/getChatMember?chat_id=%d&user_id=%d",
+		c.baseURL, c.token, chatID, userID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return false, err
+	}
+	if resp.StatusCode == http.StatusBadRequest {
+		return false, nil
+	}
+	if resp.StatusCode >= 300 {
+		return false, fmt.Errorf("telegram getChatMember status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Status string `json:"status"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return false, err
+	}
+	if !parsed.OK {
+		return false, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(parsed.Result.Status)) {
+	case "creator", "administrator", "member", "restricted":
+		return true, nil
+	default:
+		return false, nil
+	}
 }
