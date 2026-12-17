@@ -198,3 +198,23 @@ func TestDashboardAuthRenderApproveEditAndRejectWithReason(t *testing.T) {
 		t.Fatalf("expected rejection feedback saved to private_notes, got %+v err=%v", notes, err)
 	}
 }
+
+func TestRenderTelegramPreviewHTMLSanitizesAndFormats(t *testing.T) {
+	raw := "<b>Call Recap</b>\n<i>Dec 16, Team</i>\n\n<b>Links</b>\n<blockquote>• <a href=\"https://book.example.com/chapters/briefing\">Briefing</a></blockquote>\n<script>alert(1)</script><a href=\"javascript:evil()\">bad</a>"
+	got := string(renderTelegramPreviewHTML(raw))
+	for _, want := range []string{
+		"<b>Call Recap</b>",
+		"<i>Dec 16, Team</i>",
+		"<blockquote>",
+		`<a href="https://book.example.com/chapters/briefing" target="_blank" rel="noopener">Briefing</a>`,
+		"&lt;script&gt;alert(1)&lt;/script&gt;",
+		"&lt;a href=&#34;javascript:evil()&#34;&gt;bad</a>",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected preview to contain %q, got %q", want, got)
+		}
+	}
+	if strings.Contains(got, "<script>") || strings.Contains(got, `href="javascript:`) {
+		t.Fatalf("preview leaked unsafe HTML: %q", got)
+	}
+}

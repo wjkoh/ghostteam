@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"html/template"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -102,6 +104,7 @@ type approvalView struct {
 	Recipient      string
 	TicketID       string
 	Body           string
+	PreviewHTML    template.HTML
 	Rationale      string
 	RelevanceLabel string
 	Options        []string
@@ -498,6 +501,7 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		Recipient:      recipient,
 		TicketID:       a.TicketID,
 		Body:           a.Body,
+		PreviewHTML:    renderTelegramPreviewHTML(a.Body),
 		Rationale:      rationale,
 		RelevanceLabel: relLabel,
 		Options:        opts,
@@ -518,6 +522,49 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		PositionB:      posB,
 		SourceB:        srcB,
 	}
+}
+
+var tgPreviewTagRe = regexp.MustCompile(`(?is)</?(?:b|i|code|blockquote)>|<a\s+href="(https?://[^"]+)">|</a>`)
+
+// renderTelegramPreviewHTML safely renders a Telegram HTML draft into a sanitized dashboard preview bubble,
+// escaping all untrusted markup while preserving only <b>, <i>, <code>, <blockquote>, and http(s) <a href>.
+func renderTelegramPreviewHTML(raw string) template.HTML {
+	normalized := strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
+	if normalized == "" {
+		return ""
+	}
+	matches := tgPreviewTagRe.FindAllStringSubmatchIndex(normalized, -1)
+	var b strings.Builder
+	b.Grow(len(normalized) + 64)
+	last := 0
+	writeText := func(s string) {
+		escaped := html.EscapeString(s)
+		// Restore already-valid &amp; from Telegram HTML so "&amp;" does not double-escape in preview.
+		escaped = strings.ReplaceAll(escaped, "&amp;amp;", "&amp;")
+		escaped = strings.ReplaceAll(escaped, "\n", "<br>")
+		b.WriteString(escaped)
+	}
+	for _, m := range matches {
+		if m[0] > last {
+			writeText(normalized[last:m[0]])
+		}
+		tag := normalized[m[0]:m[1]]
+		if m[2] >= 0 && m[3] >= 0 {
+			href := normalized[m[2]:m[3]]
+			b.WriteString(`<a href="` + html.EscapeString(href) + `" target="_blank" rel="noopener">`)
+		} else {
+			b.WriteString(strings.ToLower(tag))
+		}
+		last = m[1]
+	}
+	if last < len(normalized) {
+		writeText(normalized[last:])
+	}
+	out := b.String()
+	out = strings.ReplaceAll(out, "<br><blockquote>", "<blockquote>")
+	out = strings.ReplaceAll(out, "<blockquote><br>", "<blockquote>")
+	out = strings.ReplaceAll(out, "<br></blockquote>", "</blockquote>")
+	return template.HTML(out)
 }
 
 const dashboardHTML = `<!doctype html>
@@ -555,6 +602,10 @@ const dashboardHTML = `<!doctype html>
   textarea, input[type=text] { width:100%; border:1px solid #cbd5e1; border-radius:8px; padding:10px 12px; font-family:inherit; font-size:15px; color:var(--ink); background:#fff; }
   textarea { min-height:96px; resize:vertical; line-height:1.55; }
   .readonly-body { white-space:pre-wrap; background:#f8fafc; border:1px solid var(--line); border-radius:8px; padding:12px; font-size:14px; }
+  .tg-preview { background:#f8fbff; border:1px solid #dbeafe; border-radius:12px; padding:14px 16px; font-size:14.5px; line-height:1.62; color:#0f172a; margin-bottom:10px; word-break:keep-all; overflow-wrap:anywhere; }
+  .tg-preview blockquote { margin:8px 0 2px; padding:8px 12px; background:#eff6ff; border-left:3px solid #2563eb; border-radius:0 8px 8px 0; font-size:13.5px; line-height:1.65; }
+  .tg-preview i { color:#475569; font-size:13px; }
+  .tg-preview code { background:#e2e8f0; padding:1px 5px; border-radius:4px; font-size:13px; }
   .actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:14px; }
   button { border:0; border-radius:8px; padding:10px 16px; font-size:14px; font-weight:600; cursor:pointer; }
   .btn-approve { background:var(--ok); color:#fff; }
@@ -646,8 +697,12 @@ const dashboardHTML = `<!doctype html>
         </div>
         {{if .ReconcileChap}}<div style="font-size:12px;color:var(--muted);margin-bottom:6px">Target Master Book chapter: <code>{{.ReconcileChap}}</code></div>{{end}}
         {{end}}
-        <label>{{if .IsReconcile}}Recommended Synthesis (editable before committing){{else if .Editable}}Draft Message (editable before sending){{else}}Proposed Action{{end}}</label>
         {{if .Editable}}
+          {{if .PreviewHTML}}
+          <label>Rendered Telegram Preview</label>
+          <div class="tg-preview">{{.PreviewHTML}}</div>
+          {{end}}
+          <label>{{if .IsReconcile}}Recommended Synthesis (editable before committing){{else}}Draft Source (editable before sending){{end}}</label>
           <textarea name="body">{{.Body}}</textarea>
           {{if .ShowOptions}}
           <label>One-Tap Telegram Reply Buttons (one option per line; "7일 알림 끄기" added automatically)</label>
@@ -660,6 +715,7 @@ const dashboardHTML = `<!doctype html>
           <textarea name="options" style="min-height:76px;font-size:14px" placeholder="Option 1&#10;Option 2&#10;Option 3">{{.OptionsText}}</textarea>
           {{end}}
         {{else}}
+          <label>Proposed Action</label>
           <div class="readonly-body">{{.Body}}</div>
         {{end}}
         <label>Feedback or Rejection Reason (saved to agent memory)</label>

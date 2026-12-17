@@ -786,6 +786,16 @@ const TelegramStyleRules = "Apply Strunk & White prose standards across both Eng
 	"STRICT PUNCTUATION HYGIENE: ZERO inline parentheses (...), ZERO single quotes or scare quotes, ZERO em dashes (—), and ZERO middots (·) — use natural commas or conjunctions instead. Never mix Korean and English mid-sentence with parenthetical glosses. " +
 	"Never expose internal ticket IDs or raw Markdown asterisks/backticks."
 
+// TelegramHTMLRules enforces scannable mobile-first Telegram HTML layout across group recaps, summaries, and DM replies.
+const TelegramHTMLRules = "Format using ONLY valid Telegram HTML tags: <b>, <i>, <code>, <blockquote>, and <a href=\"URL\">link text</a>. " +
+	"DESIGN FOR MOBILE SCANNING: " +
+	"1) Start with a short bold title on line 1 (<b>Title</b>), optionally followed on line 2 by a short italic date and participant line (<i>...</i>). " +
+	"2) Insert a blank line between EVERY section so paragraphs never collapse into a dense wall of text. " +
+	"3) Put each section lead-in on its own bold line followed by a newline and 1 to 2 crisp sentences (under 75 Korean characters or 25 English words per section). " +
+	"4) In Korean, write natural numeric ranges with a tilde (50~60%, 2~3%, 2~3년) instead of clunky 50에서 60%. " +
+	"5) When Master Book links apply, separate them with a blank line and a bold header (<b>Master Book 업데이트</b> or <b>Master Book Updates</b>), then wrap them inside one <blockquote> with strictly ONE clickable link per line (• <a href=\"URL\">Label</a>). Never place two links on the same line. " +
+	"Escape literal ampersands as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags."
+
 // SanitizeTelegramStyle deterministically enforces Telegram punctuation hygiene (no em dashes, no middots,
 // no scare single quotes, and no inline parentheses) on prose segments while preserving HTML tags and URLs intact.
 func SanitizeTelegramStyle(text string) string {
@@ -892,12 +902,12 @@ func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyReque
 	sysPrompt := fmt.Sprintf(
 		"You are an internal AI agent team replying to a teammate in Telegram DM. "+
 			"Reply in the exact same language as the user message (Korean or English) with crisp, scannable formatting. "+
-			TelegramStyleRules+" "+
-			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
-			"Use a short bold header line, then clean newline bullet lines starting with '• ', and end with clickable links to the exact related Master Book chapter page(s) (<MasterBookURL>/chapters/<slug>) found in the search context or tickets rather than the bare homepage whenever specific chapters apply. "+
-			"Escape literal ampersands as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags. "+
+			"%s %s "+
+			"Link directly to the exact related Master Book chapter page(s) (<MasterBookURL>/chapters/<slug>) found in the search context or tickets rather than the bare homepage whenever specific chapters apply. "+
 			"Answer using ONLY the provided open gap tickets, scheduled meetings, and Master Book context. Never fabricate facts. "+
 			"Keep the entire reply strictly under %d characters.",
+		TelegramStyleRules,
+		TelegramHTMLRules,
 		maxChars,
 	)
 	var b strings.Builder
@@ -1042,12 +1052,12 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 	sysPrompt := fmt.Sprintf(
 		"You are an internal AI agent team sending a post-meeting recap to the pilot admin on Telegram. "+
 			"Write in the primary language spoken in the meeting (Korean or English; bilingual if mixed). "+
-			TelegramStyleRules+" "+
-			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
-			"Use a short bold header line with the meeting title, then clean newline bullet lines starting with '• ' covering: "+
+			"%s %s "+
+			"Cover clearly spaced sections for: "+
 			"1) key decisions and takeaways, 2) action items with owners if mentioned, 3) any links or notes shared in meeting chat, and 4) confirmation that audio and transcript are archived. "+
-			"Escape literal ampersands as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags. "+
 			"Use ONLY facts from the provided transcript and chat log. Keep the entire recap strictly under %d characters.",
+		TelegramStyleRules,
+		TelegramHTMLRules,
 		maxChars,
 	)
 	var b strings.Builder
@@ -1104,9 +1114,11 @@ func (s *Synthesizer) RouteGroupRecap(ctx context.Context, req orchestrator.Grou
 			"Rules: "+
 			"1) Pick the single best candidate `chat_id` matching the scope and audience of this update. If this is a solo test call, private 1:1, or cross-team platform/tooling adoption demo that does NOT belong in any listed business project group, return `chat_id: 0`. "+
 			"2) Write `rationale`: 1 crisp sentence explaining WHY this specific room fits (or why none fits). "+
-			"3) Write `message`: a clean, scannable Telegram HTML recap for the whole group obeying these style rules strictly: "+TelegramStyleRules+" Use ONLY <b>, <code>, <a href=\"URL\"> tags and '• ' bullet lines; match the meeting language; escape literal & as &amp;; never use Markdown asterisks, backticks, inline parentheses, single quotes, em dashes, or middots; link directly to the specific related Master Book chapter page URL(s) provided, and omit any Master Book link if Share link URL is empty; keep strictly under %d characters. "+
+			"3) Write `message`: a clean, highly scannable Telegram HTML recap for the whole group obeying these style and layout rules strictly: %s %s Match the meeting language; link directly to the specific related Master Book chapter page URL(s) provided, and omit the Master Book section if Share link URL is empty; keep strictly under %d characters. "+
 			"4) Honor any extra admin guidance strictly. "+
 			"Respond ONLY with JSON: {\"chat_id\": -123456, \"rationale\": \"string\", \"message\": \"string\"}.",
+		TelegramStyleRules,
+		TelegramHTMLRules,
 		maxChars,
 	)
 
