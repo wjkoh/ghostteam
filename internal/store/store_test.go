@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -178,5 +179,97 @@ func TestUpsertMeetingArtifactPreservesAudioLLMTranscript(t *testing.T) {
 	}
 	if art.Transcript != "High-accuracy LLM audio transcript" {
 		t.Fatalf("LLM audio transcript was overwritten by Recall STT: %q", art.Transcript)
+	}
+}
+
+func TestSearchHistoryKoreanEnglishAndPrivacyIsolation(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "search_history.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ctx := context.Background()
+
+	// Seed User 10001 private_only note and 1:1 DM (MUST NEVER leak to User 10002).
+	_, _ = st.CreatePrivateNote(ctx, PrivateNote{
+		OwnerUserID: 10001,
+		SourceKind:  "dm",
+		Sensitivity: "private_only",
+		Content:     "Confidential compensation memo zebra999 for Alice only.",
+	})
+	_, _ = st.RecordEvent(ctx, Event{
+		Channel:     "telegram_dm",
+		Direction:   "inbound",
+		ChatID:      10001,
+		UserID:      10001,
+		PayloadJSON: `{"text":"Private 1:1 note zebra999 about salary band","from":{"first_name":"Alice"}}`,
+	})
+
+	// Seed shared team working_draft note, shared telegram_group event, and meeting transcript.
+	_, _ = st.CreatePrivateNote(ctx, PrivateNote{
+		OwnerUserID: 10001,
+		SourceKind:  "tgread_backfill",
+		SourceRef:   "tf1_room",
+		Sensitivity: "working_draft",
+		Content:     "토큰화 TF에서는 RWA 커스터디 분리 구조를 검토 중입니다.",
+	})
+	_, _ = st.RecordEvent(ctx, Event{
+		Channel:     "telegram_group",
+		Direction:   "inbound",
+		ChatID:      -99010,
+		UserID:      10002,
+		PayloadJSON: `{"chat":{"title":"Tokenization TF"},"from":{"first_name":"Bob"},"text":"MAS 13O 세제 요건과 토큰화 일정을 공유합니다."}`,
+	})
+	_, _ = st.UpsertMeetingArtifact(ctx, MeetingArtifact{
+		BotID:      "bot-search-1",
+		Title:      "Singapore SFO Discovery Call",
+		Transcript: "Alice: Quarterly 2.5% distribution credit funds and GPU financing are top demand.",
+	})
+
+	// 1. Privacy check: User 10002 searching for "zebra999" gets ZERO hits.
+	leaked, err := st.SearchHistory(ctx, HistorySearchRequest{
+		Query:             "zebra999",
+		ViewerUserID:      10002,
+		IncludeTeamDrafts: true,
+		Limit:             10,
+	})
+	if err != nil {
+		t.Fatalf("SearchHistory privacy: %v", err)
+	}
+	if len(leaked) != 0 {
+		t.Fatalf("privacy violation: User 10002 saw User 10001 private_only/DM hits: %+v", leaked)
+	}
+
+	// 2. Owner check: User 10001 finds both their own private_only note and DM.
+	ownHits, err := st.SearchHistory(ctx, HistorySearchRequest{
+		Query:             "zebra999",
+		ViewerUserID:      10001,
+		IncludeTeamDrafts: true,
+		Limit:             10,
+	})
+	if err != nil || len(ownHits) != 2 {
+		t.Fatalf("expected User 10001 to find 2 own private hits, got %+v err=%v", ownHits, err)
+	}
+
+	// 3. Korean substring search across group events + team working_draft notes works for User 10002.
+	koHits, err := st.SearchHistory(ctx, HistorySearchRequest{
+		Query:             "토큰화",
+		ViewerUserID:      10002,
+		IncludeTeamDrafts: true,
+		Limit:             10,
+	})
+	if err != nil || len(koHits) < 2 {
+		t.Fatalf("expected >=2 Korean hits across group + working_draft note, got %+v err=%v", koHits, err)
+	}
+
+	// 4. Meeting transcript search finds GPU financing excerpt.
+	mtgHits, err := st.SearchHistory(ctx, HistorySearchRequest{
+		Query:             "GPU financing",
+		ViewerUserID:      10002,
+		IncludeTeamDrafts: true,
+		Limit:             10,
+	})
+	if err != nil || len(mtgHits) != 1 || !strings.Contains(mtgHits[0].Snippet, "GPU financing") {
+		t.Fatalf("expected 1 meeting transcript hit, got %+v err=%v", mtgHits, err)
 	}
 }

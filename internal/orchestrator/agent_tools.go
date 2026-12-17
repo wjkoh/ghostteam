@@ -98,12 +98,25 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 		},
 		{
 			Name:        "list_private_notes",
-			Description: "List private working-memory notes stored in GhostTeam SQLite (strictly scoped to caller visibility).",
+			Description: "List recent working-memory notes stored in GhostTeam SQLite (strictly scoped to caller visibility).",
 			Parameters: map[string]any{
 				"type": "OBJECT",
 				"properties": map[string]any{
 					"limit": map[string]any{"type": "INTEGER", "description": "Maximum notes to return (1-10)"},
 				},
+			},
+		},
+		{
+			Name:        "search_chat_history",
+			Description: "Search across all historical Telegram group messages, group history backfills, working notes, and meeting transcripts by Korean or English keywords, speaker, or room name (strictly isolates private_only notes and other users' 1:1 DMs).",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "STRING", "description": "Keywords, person name, topic, or company to search for"},
+					"room":  map[string]any{"type": "STRING", "description": "Optional substring filter on Telegram group name or meeting title"},
+					"limit": map[string]any{"type": "INTEGER", "description": "Maximum hits to return (default 10, max 20)"},
+				},
+				"required": []string{"query"},
 			},
 		},
 	}
@@ -297,6 +310,28 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		}
 		return map[string]any{"notes": notes}, nil
 
+	case "search_chat_history":
+		q := strArg("query")
+		room := strArg("room")
+		if q == "" && room == "" {
+			return map[string]any{"error": "query or room is required"}, nil
+		}
+		lim := intArg("limit", 10)
+		if lim > 20 {
+			lim = 20
+		}
+		hits, err := o.store.SearchHistory(ctx, store.HistorySearchRequest{
+			Query:             q,
+			Room:              room,
+			ViewerUserID:      caller.TelegramID,
+			IncludeTeamDrafts: true,
+			Limit:             lim,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"hits": hits, "count": len(hits)}, nil
+
 	case "search_web_brightdata":
 		if o.scout == nil || !o.scout.BrightDataEnabled() {
 			return map[string]any{"error": "brightdata search not enabled"}, nil
@@ -431,7 +466,7 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 	maxChars := o.directReplyLimit()
 	sysPrompt := fmt.Sprintf(
 		"You are GhostTeam, an autonomous internal AI agent team replying to a teammate in Telegram DM. "+
-			"Use your tools (search_book, read_chapter, list_recent_book_changes, list_open_gaps, list_recent_meetings, list_private_notes, search_web_brightdata, and any MCP tools) across multiple turns whenever needed to verify exact facts, compare chapters, or inspect recent meetings before answering. "+
+			"Use your tools (search_book, read_chapter, list_recent_book_changes, list_open_gaps, list_recent_meetings, list_private_notes, search_chat_history, search_web_brightdata, and any MCP tools) across multiple turns whenever needed to verify exact facts, compare chapters, or inspect past group chats and recent meetings before answering. "+
 			"Reply in the exact same language as the user's message. "+
 			"Apply Strunk & White prose standards across English and Korean: active voice, crisp 12-20 word sentences, omit needless words, natural honorifics with zero flattering fluff, ZERO inline parentheses (...), ZERO single quotes or scare quotes, ZERO em dashes (—), and ZERO middots (·) — use commas or natural conjunctions instead. "+
 			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
@@ -481,7 +516,7 @@ func (o *Orchestrator) runGoalWithAgentLoop(ctx context.Context, goal store.Goal
 		return "", 0, nil, false
 	}
 	sysPrompt := "You are the autonomous GhostTeam Research and Execution Agent working a tracked team goal in a bounded multi-turn tool loop. " +
-		"Investigate the goal thoroughly using search_book, read_chapter, list_recent_meetings, list_open_gaps, list_private_notes, search_web_brightdata, and any configured MCP tools. " +
+		"Investigate the goal thoroughly using search_book, read_chapter, list_recent_meetings, list_open_gaps, list_private_notes, search_chat_history, search_web_brightdata, and any configured MCP tools. " +
 		"You may store early/sensitive findings via save_private_note, launch heavy coding/Playwright checks via dispatch_sandbox_agent when genuinely needed, or queue an approval-gated teammate question via queue_teammate_outreach only when a concrete human binary decision is required. " +
 		"Return a crisp, citation-backed synthesis of verified facts discovered in this cycle so the Knowledge Compiler can decide whether Master Book chapters need updates."
 

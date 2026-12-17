@@ -2601,6 +2601,26 @@ func TestPassiveGroupDigestIngestsAttachmentsOfficeVoiceAndHiddenURLs(t *testing
 	if len(tg.sent) != 0 {
 		t.Fatalf("silent group attachment/link sweep must send ZERO outbound messages, got %+v", tg.sent)
 	}
+
+	// Verify multi-turn agent tool search_chat_history finds the digested attachment/URL history while isolating private_only notes.
+	_, _ = st.CreatePrivateNote(ctx, store.PrivateNote{
+		OwnerUserID: 10001,
+		SourceKind:  "dm",
+		Sensitivity: "private_only",
+		Content:     "Top-secret HR note secret777",
+	})
+	res, err := orch.executeAgentTool(ctx, true, config.User{TelegramID: 10002}, "search_chat_history", map[string]any{
+		"query": "Tokenization Roadmap",
+	})
+	if err != nil || res["count"].(int) == 0 {
+		t.Fatalf("expected search_chat_history to find digested pptx roadmap, got %+v err=%v", res, err)
+	}
+	privRes, err := orch.executeAgentTool(ctx, true, config.User{TelegramID: 10002}, "search_chat_history", map[string]any{
+		"query": "secret777",
+	})
+	if err != nil || privRes["count"].(int) != 0 {
+		t.Fatalf("expected search_chat_history to block other user's private_only note, got %+v err=%v", privRes, err)
+	}
 }
 
 type captureCompiler struct {

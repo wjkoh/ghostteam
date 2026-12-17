@@ -272,10 +272,25 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 	for _, t := range tickets {
 		fmt.Fprintf(&tb, "- [%s] (%s, chapter %s): %s\n", t.ID, t.Status, t.Chapter, t.Title)
 	}
-	drafts, _ := o.store.ListPrivateNotesForUser(ctx, ownerUserID, ownerUserID == 0, 8)
+	drafts, _ := o.store.ListPrivateNotesForUser(ctx, ownerUserID, true, 8)
 	var db strings.Builder
+	seenNoteIDs := make(map[string]struct{}, len(drafts))
 	for _, d := range drafts {
+		seenNoteIDs[d.ID] = struct{}{}
 		fmt.Fprintf(&db, "- (%s, %s): %s\n", d.Sensitivity, d.ChapterHint, truncateRunes(d.Content, 240))
+	}
+	if histHits, hErr := o.store.SearchHistory(ctx, store.HistorySearchRequest{
+		Query:             title,
+		ViewerUserID:      ownerUserID,
+		IncludeTeamDrafts: true,
+		Limit:             6,
+	}); hErr == nil && len(histHits) > 0 {
+		for _, h := range histHits {
+			if _, dup := seenNoteIDs[h.SourceRef]; dup {
+				continue
+			}
+			fmt.Fprintf(&db, "- [history %s · %s]: %s\n", h.SourceKind, h.RoomOrTitle, truncateRunes(h.Snippet, 260))
+		}
 	}
 
 	res, err := o.compiler.CompileKnowledge(ctx, CompileKnowledgeRequest{
