@@ -8,6 +8,7 @@ set -euo pipefail
 
 REPO="${GHOSTTEAM_RELEASE_REPO:-wjkoh/ghostteam}"
 TAG="${GHOSTTEAM_RELEASE_TAG:-main-latest}"
+TOKEN="${GHOSTTEAM_RELEASE_TOKEN:-${GITHUB_TOKEN:-${BUILDER_GITHUB_TOKEN:-}}}"
 BIN_PATH="${GHOSTTEAM_BIN_PATH:-/usr/local/bin/ghostteam}"
 PREV_PATH="${BIN_PATH}.prev"
 SERVICE="${GHOSTTEAM_SERVICE:-ghostteam.service}"
@@ -23,13 +24,56 @@ if ! flock -n 9; then
   exit 0
 fi
 
-BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 TMP_DIR="$(mktemp -d /tmp/ghostteam-pull.XXXXXX)"
 cleanup() { rm -rf "${TMP_DIR}"; }
 trap cleanup EXIT
 
-if ! curl -fsSL --max-time 20 "${BASE_URL}/release-meta.json" -o "${TMP_DIR}/release-meta.json"; then
-  echo "ghostteam-pull-update: release-meta.json not available yet at ${BASE_URL}" >&2
+RELEASE_JSON="${TMP_DIR}/release.json"
+if [[ -n "${TOKEN}" ]]; then
+  if ! curl -fsSL --max-time 20 \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2022-11-28" \
+    "https://api.github.com/repos/${REPO}/releases/tags/${TAG}" \
+    -o "${RELEASE_JSON}"; then
+    echo "ghostteam-pull-update: release ${TAG} not available yet via GitHub API for ${REPO}" >&2
+    exit 0
+  fi
+fi
+
+download_asset() {
+  local name="$1"
+  local dest="$2"
+  local timeout="${3:-20}"
+  if [[ -n "${TOKEN}" ]]; then
+    local asset_url
+    asset_url="$(python3 -c '
+import json, sys
+rel = json.load(open(sys.argv[1]))
+target = sys.argv[2]
+for a in rel.get("assets", []):
+    if a.get("name") == target:
+        print(a.get("url", ""))
+        break
+' "${RELEASE_JSON}" "${name}")"
+    if [[ -z "${asset_url}" ]]; then
+      echo "ghostteam-pull-update: asset ${name} missing from release ${TAG}" >&2
+      return 1
+    fi
+    curl -fsSL --max-time "${timeout}" \
+      -H "Authorization: Bearer ${TOKEN}" \
+      -H "Accept: application/octet-stream" \
+      -H "X-GitHub-Api-Version: 2022-11-28" \
+      "${asset_url}" -o "${dest}"
+  else
+    curl -fsSL --max-time "${timeout}" \
+      "https://github.com/${REPO}/releases/download/${TAG}/${name}" \
+      -o "${dest}"
+  fi
+}
+
+if ! download_asset "release-meta.json" "${TMP_DIR}/release-meta.json" 20; then
+  echo "ghostteam-pull-update: release-meta.json not available yet for ${REPO}@${TAG}" >&2
   exit 0
 fi
 
@@ -56,8 +100,8 @@ if [[ -f "${BAD_SHA_FILE}" ]]; then
 fi
 
 echo "ghostteam-pull-update: pulling ${REPO}@${REMOTE_SHA:0:7} from tag ${TAG}"
-curl -fsSL --max-time 60 "${BASE_URL}/ghostteam-linux-amd64" -o "${TMP_DIR}/ghostteam-linux-amd64"
-curl -fsSL --max-time 20 "${BASE_URL}/ghostteam-linux-amd64.sha256" -o "${TMP_DIR}/ghostteam-linux-amd64.sha256"
+download_asset "ghostteam-linux-amd64" "${TMP_DIR}/ghostteam-linux-amd64" 60
+download_asset "ghostteam-linux-amd64.sha256" "${TMP_DIR}/ghostteam-linux-amd64.sha256" 20
 
 (cd "${TMP_DIR}" && sha256sum -c ghostteam-linux-amd64.sha256)
 
