@@ -28,6 +28,11 @@ type BookWatcher interface {
 	GetCommitDiff(ctx context.Context, commitSHA string) (string, error)
 }
 
+// BookCreator is an optional extension of BookClient for creating standalone chapters (e.g. Appendix G briefings).
+type BookCreator interface {
+	CreateChapter(ctx context.Context, slug, title, parentSlug, partTitle, commitMessage, initialMarkdown string) error
+}
+
 type BookClient interface {
 	Search(ctx context.Context, query string) (string, error)
 	TableOfContents(ctx context.Context) (string, error)
@@ -206,6 +211,40 @@ func (c *Client) PatchChapterSurgical(ctx context.Context, slug, commitMessage, 
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "patch_chapter",
+			"arguments": args,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = c.postMCP(ctx, payload)
+	return err
+}
+
+func (c *Client) CreateChapter(ctx context.Context, slug, title, parentSlug, partTitle, commitMessage, initialMarkdown string) error {
+	if c.baseURL == "" {
+		return nil
+	}
+	args := map[string]any{
+		"slug":             strings.TrimSpace(slug),
+		"title":            strings.TrimSpace(title),
+		"initial_markdown": strings.TrimSpace(initialMarkdown),
+	}
+	if strings.TrimSpace(parentSlug) != "" {
+		args["parent_slug"] = strings.TrimSpace(parentSlug)
+	}
+	if strings.TrimSpace(partTitle) != "" {
+		args["part_title"] = strings.TrimSpace(partTitle)
+	}
+	if strings.TrimSpace(commitMessage) != "" {
+		args["commit_message"] = strings.TrimSpace(commitMessage)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      8,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "create_chapter",
 			"arguments": args,
 		},
 	})

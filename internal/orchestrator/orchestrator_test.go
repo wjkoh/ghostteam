@@ -1436,6 +1436,9 @@ func TestAutoPatchMasterBookWritesHighRiskDirectlyWhileHaltingConflicts(t *testi
 	if !foundDeepLink {
 		t.Fatalf("expected direct /chapters/04-rails link in admin notification, got %+v", tg.sent)
 	}
+	if got := markdownHeadingAnchor("### Discovery Call Takeaways: Acme Group (Singapore SFO)\nbody"); got != "discovery-call-takeaways-acme-group-singapore-sfo" {
+		t.Fatalf("unexpected heading anchor: %q", got)
+	}
 	if strings.Contains(book.patches["04-rails"], "custody required") {
 		t.Fatal("contradictory patch must never be written even when AutoPatchMasterBook is true")
 	}

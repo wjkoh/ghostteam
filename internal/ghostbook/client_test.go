@@ -69,6 +69,9 @@ func TestGhostbookMCPClient(t *testing.T) {
 	if err := cli.PatchChapterSurgical(context.Background(), "04-rails", "update", "sha123", "old", "new"); err != nil {
 		t.Fatalf("PatchChapterSurgical failed: %v", err)
 	}
+	if err := cli.CreateChapter(context.Background(), "briefing-2026-12-16-demo", "Briefing: Dec 16 Demo", "appendix-g", "", "add briefing", "# Briefing"); err != nil {
+		t.Fatalf("CreateChapter failed: %v", err)
+	}
 	unwrapped, err := unwrapMCPText("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello world\"}]}}\n")
 	if err != nil || unwrapped != "hello world" {
 		t.Fatalf("expected unwrapped SSE MCP text, got %q err=%v", unwrapped, err)

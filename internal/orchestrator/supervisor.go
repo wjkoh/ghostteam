@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/ghostbook"
@@ -24,9 +25,23 @@ type CompileKnowledgeRequest struct {
 	Title          string
 	RawContent     string
 	BookTOC        string
+	StyleGuide     string
 	TicketsSummary string
 	ExistingDrafts string
 	GhostbookURL   string
+}
+
+// ChapterCreateProposal creates a new standalone chapter (for example a dedicated Appendix G meeting briefing).
+type ChapterCreateProposal struct {
+	Slug       string `json:"slug"`
+	Title      string `json:"title"`
+	ParentSlug string `json:"parent_slug,omitempty"`
+	PartTitle  string `json:"part_title,omitempty"`
+	Risk       string `json:"risk"` // "low" | "high"
+	Citation   string `json:"citation"`
+	Summary    string `json:"summary"`
+	Content    string `json:"content"`
+	TicketID   string `json:"ticket_id,omitempty"`
 }
 
 // ChapterPatchProposal is a structured Master Book update emitted by the Knowledge Compiler.
@@ -55,14 +70,36 @@ type PromotedTask struct {
 	Priority    int    `json:"priority,omitempty"`
 }
 
-// CompilationResult classifies newly extracted intelligence into Master Book patches, private working notes,
-// newly resolved tickets, and promoted next tasks for sub-agents.
+// CompilationResult classifies newly extracted intelligence into Master Book new chapters, chapter patches,
+// private working notes, newly resolved tickets, and promoted next tasks for sub-agents.
 type CompilationResult struct {
-	BookPatches     []ChapterPatchProposal `json:"book_patches"`
-	PrivateNotes    []PrivateNoteProposal  `json:"private_notes"`
-	ResolvedTickets []string               `json:"resolved_tickets,omitempty"`
-	PromotedTasks   []PromotedTask         `json:"promoted_tasks,omitempty"`
-	NewGoals        []string               `json:"new_goals,omitempty"`
+	NewChapters     []ChapterCreateProposal `json:"new_chapters,omitempty"`
+	BookPatches     []ChapterPatchProposal  `json:"book_patches"`
+	PrivateNotes    []PrivateNoteProposal   `json:"private_notes"`
+	ResolvedTickets []string                `json:"resolved_tickets,omitempty"`
+	PromotedTasks   []PromotedTask          `json:"promoted_tasks,omitempty"`
+	NewGoals        []string                `json:"new_goals,omitempty"`
+}
+
+// EditorialDraftRequest asks Pass 2 of the editorial Compiler to write pure native Markdown (never JSON-escaped)
+// obeying STYLE_GUIDE and grounded in the full source material plus the live target chapter.
+type EditorialDraftRequest struct {
+	Mode            string // "new_chapter" | "chapter_patch"
+	Slug            string
+	Title           string
+	Summary         string
+	Citation        string
+	StyleGuide      string
+	ExistingChapter string
+	RawContent      string
+	DraftSeed       string
+	RelatedLinks    []string
+}
+
+// EditorialWriter is an optional extension of KnowledgeCompiler that writes native Markdown in Pass 2
+// after reading STYLE_GUIDE and the live target chapter.
+type EditorialWriter interface {
+	DraftChapterMarkdown(ctx context.Context, req EditorialDraftRequest) (string, error)
 }
 
 // KnowledgeCompiler abstracts the gemini-4-neon HIGH reasoning pass for hermetic offline testing.
@@ -95,6 +132,7 @@ type CompileSummary struct {
 	ResolvedTickets int
 	NewGoals        int
 	UpdatedChapters []string
+	UpdatedLinks    []string
 }
 
 // CompileAndApply runs the HIGH-thinking Knowledge Compiler on raw content, stores private or immature notes
@@ -111,10 +149,13 @@ func (o *Orchestrator) CompileAndApply(
 		return out, nil
 	}
 
-	var toc string
+	var toc, styleGuide string
 	if o.book != nil {
 		if t, err := o.book.TableOfContents(ctx); err == nil {
-			toc = truncateRunes(strings.TrimSpace(t), 3500)
+			toc = truncateRunes(strings.TrimSpace(t), 4500)
+		}
+		if rawSG, err := o.book.ReadChapter(ctx, "STYLE_GUIDE"); err == nil {
+			styleGuide = truncateRunes(extractChapterMarkdown(rawSG), 6500)
 		}
 	}
 	tickets, _ := o.store.ListAllTickets(ctx)
@@ -134,6 +175,7 @@ func (o *Orchestrator) CompileAndApply(
 		Title:          title,
 		RawContent:     rawContent,
 		BookTOC:        toc,
+		StyleGuide:     styleGuide,
 		TicketsSummary: tb.String(),
 		ExistingDrafts: db.String(),
 		GhostbookURL:   o.wl.GhostbookURL,
@@ -223,6 +265,80 @@ func (o *Orchestrator) CompileAndApply(
 		}
 	}
 
+	writer, hasWriter := o.compiler.(EditorialWriter)
+	creator, hasCreator := o.book.(ghostbook.BookCreator)
+
+	// Pass 2A: Create standalone chapters (e.g. dedicated Appendix G meeting briefings) with native Markdown obeying STYLE_GUIDE.
+	for _, nc := range res.NewChapters {
+		slug := normalizeChapterSlug(nc.Slug)
+		title := strings.TrimSpace(nc.Title)
+		if slug == "" || title == "" {
+			continue
+		}
+		citation := strings.TrimSpace(nc.Citation)
+		if citation == "" {
+			citation = fmt.Sprintf("%s %s", sourceKind, sourceRef)
+		}
+		body := strings.TrimSpace(nc.Content)
+		if hasWriter {
+			if drafted, wErr := writer.DraftChapterMarkdown(ctx, EditorialDraftRequest{
+				Mode:       "new_chapter",
+				Slug:       slug,
+				Title:      title,
+				Summary:    strings.TrimSpace(nc.Summary),
+				Citation:   citation,
+				StyleGuide: styleGuide,
+				RawContent: rawContent,
+				DraftSeed:  body,
+			}); wErr == nil && strings.TrimSpace(drafted) != "" {
+				body = strings.TrimSpace(drafted)
+			}
+		}
+		if body == "" {
+			continue
+		}
+		check, err := o.gate.CheckContradiction(ctx, slug, body)
+		if err != nil {
+			return out, err
+		}
+		if check.Conflict {
+			_ = o.escalateConflict(ctx, config.User{DisplayName: "Compiler (" + sourceKind + ")"}, nc.TicketID, truncateRunes(body, 900), check.Reason)
+			out.HaltedPatches++
+			continue
+		}
+		if hasCreator && (o.wl.AutoPatchMasterBook || strings.EqualFold(strings.TrimSpace(nc.Risk), "low")) {
+			commitMsg := fmt.Sprintf("ghostteam(compiler): add %s", title)
+			if strings.TrimSpace(nc.Summary) != "" {
+				commitMsg = fmt.Sprintf("ghostteam(compiler): %s", truncateRunes(strings.TrimSpace(nc.Summary), 72))
+			}
+			if cErr := creator.CreateChapter(ctx, slug, title, strings.TrimSpace(nc.ParentSlug), strings.TrimSpace(nc.PartTitle), commitMsg, body); cErr != nil {
+				o.log.Warn("compiler create_chapter failed", "slug", slug, "err", cErr)
+				continue
+			}
+			if strings.TrimSpace(nc.TicketID) != "" {
+				_ = o.store.UpdateTicketStatus(ctx, nc.TicketID, "resolved", citation)
+			}
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				TicketID:  nc.TicketID,
+				EventType: "compiler_created_chapter",
+				AfterText: fmt.Sprintf("%s: %s", slug, truncateRunes(nc.Summary, 400)),
+				Decision:  "created:" + slug,
+			})
+			chapURL := o.chapterURL(slug)
+			out.UpdatedChapters = appendUniqueSlug(out.UpdatedChapters, slug)
+			out.UpdatedLinks = appendUniqueString(out.UpdatedLinks, chapURL)
+			if o.wl.AutoPatchMasterBook {
+				msg := fmt.Sprintf("<b>Master Book Briefing Created</b> · <code>%s</code>\n• %s", html.EscapeString(title), html.EscapeString(truncateRunes(nc.Summary, 180)))
+				if chapURL != "" {
+					msg += fmt.Sprintf("\n<a href=\"%s\">Open %s</a>", html.EscapeString(chapURL), html.EscapeString(title))
+				}
+				o.notifyAdminsHTML(ctx, msg)
+			}
+			out.AutoPatched++
+		}
+	}
+
+	// Pass 2B: Apply surgical patches to existing thematic chapters (reading each target chapter + STYLE_GUIDE first).
 	for _, patch := range res.BookPatches {
 		chapter := strings.TrimSpace(patch.Chapter)
 		newText := strings.TrimSpace(patch.NewText)
@@ -232,6 +348,30 @@ func (o *Orchestrator) CompileAndApply(
 		citation := strings.TrimSpace(patch.Citation)
 		if citation == "" {
 			citation = fmt.Sprintf("%s %s", sourceKind, sourceRef)
+		}
+
+		if hasWriter && strings.TrimSpace(patch.OldText) == "" {
+			var existingMD string
+			if o.book != nil {
+				if rawCh, rErr := o.book.ReadChapter(ctx, chapter); rErr == nil {
+					existingMD = truncateRunes(extractChapterMarkdown(rawCh), 9000)
+				}
+			}
+			if drafted, wErr := writer.DraftChapterMarkdown(ctx, EditorialDraftRequest{
+				Mode:            "chapter_patch",
+				Slug:            chapter,
+				Title:           title,
+				Summary:         strings.TrimSpace(patch.Summary),
+				Citation:        citation,
+				StyleGuide:      styleGuide,
+				ExistingChapter: existingMD,
+				RawContent:      rawContent,
+				DraftSeed:       newText,
+				RelatedLinks:    out.UpdatedLinks,
+			}); wErr == nil && strings.TrimSpace(drafted) != "" {
+				newText = strings.TrimSpace(drafted)
+				patch.NewText = newText
+			}
 		}
 
 		// Fail-closed contradiction check before any Master Book write or approval proposal.
@@ -244,6 +384,8 @@ func (o *Orchestrator) CompileAndApply(
 			out.HaltedPatches++
 			continue
 		}
+
+		sectionURL := o.chapterSectionURL(chapter, newText)
 
 		// Hybrid policy: explicit risk="low" always auto-patches; when AutoPatchMasterBook is enabled in the
 		// team whitelist, non-contradictory high-risk patches also write directly and notify pilot_admin.
@@ -267,20 +409,21 @@ func (o *Orchestrator) CompileAndApply(
 				if summaryLine == "" {
 					summaryLine = truncateRunes(newText, 180)
 				}
-				chapURL := o.chapterURL(chapter)
 				msg := fmt.Sprintf("<b>Master Book Updated</b> · <code>%s</code>\n• %s", html.EscapeString(chapter), html.EscapeString(summaryLine))
-				if chapURL != "" {
-					msg += fmt.Sprintf("\n<a href=\"%s\">Open %s</a>", html.EscapeString(chapURL), html.EscapeString(chapter))
+				if sectionURL != "" {
+					msg += fmt.Sprintf("\n<a href=\"%s\">Open section in %s</a>", html.EscapeString(sectionURL), html.EscapeString(chapter))
 				}
 				o.notifyAdminsHTML(ctx, msg)
 			}
 			out.UpdatedChapters = appendUniqueSlug(out.UpdatedChapters, chapter)
+			out.UpdatedLinks = appendUniqueString(out.UpdatedLinks, sectionURL)
 			out.AutoPatched++
 			continue
 		}
 
 		if err := o.queueBookPatchApproval(ctx, patch, citation); err == nil {
 			out.UpdatedChapters = appendUniqueSlug(out.UpdatedChapters, chapter)
+			out.UpdatedLinks = appendUniqueString(out.UpdatedLinks, sectionURL)
 			out.QueuedPatches++
 		}
 	}
@@ -290,7 +433,10 @@ func (o *Orchestrator) CompileAndApply(
 
 func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterPatchProposal, citation string) error {
 	chapter := strings.TrimSpace(patch.Chapter)
-	citedNew := fmt.Sprintf("%s\n\nSource: %s (%s)", strings.TrimSpace(patch.NewText), citation, time.Now().UTC().Format("2006-01-02"))
+	citedNew := strings.TrimSpace(patch.NewText)
+	if !strings.Contains(strings.ToLower(citedNew), "source:") && strings.TrimSpace(citation) != "" {
+		citedNew = fmt.Sprintf("%s\n\nSource: %s (%s)", citedNew, citation, time.Now().UTC().Format("2006-01-02"))
+	}
 	commitMsg := fmt.Sprintf("ghostteam(compiler): update %s", chapter)
 	if strings.TrimSpace(patch.Summary) != "" {
 		commitMsg = fmt.Sprintf("ghostteam(compiler): %s", truncateRunes(strings.TrimSpace(patch.Summary), 72))
@@ -1195,6 +1341,80 @@ func (o *Orchestrator) chapterURL(slugOrFile string) string {
 		return base
 	}
 	return base + "/chapters/" + slug
+}
+
+// chapterSectionURL builds a direct Ghostbook section deep link (<base>/chapters/<slug>#<heading-anchor>)
+// using the first Markdown heading found in md, falling back to chapterURL when no heading is present.
+func (o *Orchestrator) chapterSectionURL(slugOrFile, md string) string {
+	u := o.chapterURL(slugOrFile)
+	if u == "" || u == strings.TrimRight(strings.TrimSpace(o.wl.GhostbookURL), "/") {
+		return u
+	}
+	if anchor := markdownHeadingAnchor(md); anchor != "" {
+		return u + "#" + anchor
+	}
+	return u
+}
+
+func markdownHeadingAnchor(md string) string {
+	for _, rawLine := range strings.Split(md, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(line, "#") {
+			continue
+		}
+		heading := strings.TrimSpace(strings.TrimLeft(line, "#"))
+		if heading == "" {
+			continue
+		}
+		var b strings.Builder
+		lastHyphen := false
+		for _, r := range strings.ToLower(heading) {
+			switch {
+			case unicode.IsLetter(r) || unicode.IsDigit(r):
+				b.WriteRune(r)
+				lastHyphen = false
+			case r == ' ' || r == '-':
+				if b.Len() > 0 && !lastHyphen {
+					b.WriteByte('-')
+					lastHyphen = true
+				}
+			}
+		}
+		return strings.Trim(b.String(), "-")
+	}
+	return ""
+}
+
+func extractChapterMarkdown(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed struct {
+			ContentMarkdown string `json:"content_markdown"`
+			Markdown        string `json:"markdown"`
+		}
+		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+			if strings.TrimSpace(parsed.ContentMarkdown) != "" {
+				return strings.TrimSpace(parsed.ContentMarkdown)
+			}
+			if strings.TrimSpace(parsed.Markdown) != "" {
+				return strings.TrimSpace(parsed.Markdown)
+			}
+		}
+	}
+	return trimmed
+}
+
+func appendUniqueString(list []string, val string) []string {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return list
+	}
+	for _, existing := range list {
+		if existing == val {
+			return list
+		}
+	}
+	return append(list, val)
 }
 
 func normalizeChapterSlug(raw string) string {

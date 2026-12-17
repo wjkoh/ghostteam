@@ -2119,6 +2119,15 @@ func (o *Orchestrator) handleRunWorkerCommand(ctx context.Context, admin config.
 		b, _ := json.Marshal(map[string]string{"url": strings.TrimSpace(parts[2])})
 		payloadJSON = string(b)
 	}
+	if (kind == "agent" || kind == "agent_task") && len(parts) >= 3 {
+		kind = "agent_task"
+		objective := strings.TrimSpace(strings.Join(parts[2:], " "))
+		b, _ := json.Marshal(map[string]any{
+			"objective": objective,
+			"max_turns": 20,
+		})
+		payloadJSON = string(b)
+	}
 	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
 		Kind:        kind,
 		PayloadJSON: payloadJSON,
@@ -2503,8 +2512,10 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 	// and apply hybrid Master Book patches (auto-patch low-risk cited facts; 1-tap approval for major edits).
 	if art.CompiledAt == "" && combinedText != "" && o.compiler != nil {
 		var updatedChapters []string
+		var updatedLinks []string
 		if cRes, cErr := o.CompileAndApply(ctx, "meeting", ev.BotID, 0, art.Title, combinedText); cErr == nil {
 			updatedChapters = cRes.UpdatedChapters
+			updatedLinks = cRes.UpdatedLinks
 			_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
 				BotID:      ev.BotID,
 				CompiledAt: time.Now().UTC().Format(time.RFC3339),
@@ -2522,7 +2533,10 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 		}
 		shareLink := o.wl.GhostbookURL
 		var chapterLinksNote string
-		if len(updatedChapters) > 0 {
+		if len(updatedLinks) > 0 {
+			shareLink = updatedLinks[0]
+			chapterLinksNote = "\nRelated Master Book pages and sections: " + strings.Join(updatedLinks, ", ")
+		} else if len(updatedChapters) > 0 {
 			shareLink = o.chapterURL(updatedChapters[0])
 			var urls []string
 			for _, slug := range updatedChapters {

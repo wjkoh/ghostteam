@@ -1082,8 +1082,11 @@ func NewCompiler(client *Client) *Compiler {
 	return &Compiler{client: client}
 }
 
+var _ orchestrator.EditorialWriter = (*Compiler)(nil)
+
 // CompileKnowledge analyzes raw meeting transcripts, chats, or Scout dossiers at HIGH thinking
-// and emits structured Master Book patch proposals (tagged risk="low" or "high"), private notes, and goals.
+// and emits a structured editorial plan: standalone Appendix G briefings, surgical thematic chapter patches,
+// private working-memory notes, newly resolved tickets, and promoted sub-agent goals.
 func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.CompileKnowledgeRequest) (orchestrator.CompilationResult, error) {
 	if c.client == nil {
 		return orchestrator.CompilationResult{}, ErrNotConfigured
@@ -1092,14 +1095,17 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 		return orchestrator.CompilationResult{}, nil
 	}
 	sysPrompt := "You are the Knowledge Compiler and Master Book Guardian for an internal AI agent team. " +
-		"Analyze the provided meeting transcript, chat log, research dossier, or Master Book human commit diff against the Master Book table of contents and open /board gaps. " +
+		"Analyze the provided full meeting transcript, chat log, research dossier, or Master Book human commit diff against STYLE_GUIDE, the Master Book table of contents, and open /board gaps. " +
 		"Responsibilities: " +
-		"1) Maintain Master Book neatness without ever rewriting human prose style unprompted: emit book_patches ONLY for verified factual additions, cross-chapter consistency syncs, or answering open gaps. Tag risk='low' ONLY for routine factual notes or dates; tag risk='high' for architectural, regulatory, commercial, or cross-chapter structural edits. " +
-		"2) Keep immature, trivial, or sensitive items strictly out of book_patches; put them in private_notes (private_only or working_draft). " +
-		"3) If the input definitively answers any open /board ticket ID, list that exact ticket ID in resolved_tickets so GhostTeam closes the ticket and cancels stale outreach drafts. " +
-		"4) Promote ONLY concrete, high-leverage ideas or core kill-or-scale follow-ups discovered in the input into promoted_tasks assigned to the right sub-agent role: 'scout' (public/regulatory/market research), 'builder' (code/UI prototype or staging test), 'compiler' (cross-chapter reconciliation), or 'coordinator' (only when a binary human decision is truly required). Never promote shallow status check-ins. " +
+		"1) Standalone Meeting Briefings (new_chapters): For any substantive project discovery call, strategy sync, or partner review that belongs in the Master Book (skip solo tests or strictly confidential internal HR/HQ demos), propose ONE dedicated briefing chapter under parent_slug='appendix-g-alignment-and-archive-log' with slug 'briefing-YYYY-MM-DD-<short-topic>' and concise title 'Briefing: Mon DD <Topic>'. Put a brief structured outline in content (Pass 2 will expand it to full STYLE_GUIDE native Markdown). " +
+		"2) Thematic Chapter Patches (book_patches): Maintain Master Book neatness without rewriting human prose unprompted. Emit surgical book_patches ONLY for verified factual additions, cross-chapter consistency syncs, or answering open /board gaps. When a standalone briefing chapter is also created, keep thematic book_patches concise and cross-link the briefing. Tag risk='low' for routine factual notes/dates; risk='high' for architectural, regulatory, or commercial updates. " +
+		"3) Strictly follow STYLE_GUIDE prose standards: Strunk & White active voice, 12-20 word sentences, Markdown tables over nested bullets, zero inline parentheses, zero em dashes, zero scare quotes, zero backticks around prose/numbers/names. " +
+		"4) Keep immature, trivial, or strictly confidential internal organizational items OUT of new_chapters and book_patches; store them in private_notes. " +
+		"5) If the input definitively answers any open /board ticket ID, list that exact ticket ID in resolved_tickets. " +
+		"6) Promote ONLY concrete, high-leverage next tasks into promoted_tasks assigned to 'scout', 'builder', 'compiler', or 'coordinator'. " +
 		"Respond ONLY with JSON matching: " +
-		"{\"book_patches\":[{\"chapter\":\"slug\",\"risk\":\"low|high\",\"citation\":\"string\",\"old_text\":\"\",\"new_text\":\"string\",\"summary\":\"string\",\"ticket_id\":\"\"}]," +
+		"{\"new_chapters\":[{\"slug\":\"briefing-2026-12-16-topic\",\"title\":\"Briefing: Dec 16 Topic\",\"parent_slug\":\"appendix-g-alignment-and-archive-log\",\"part_title\":\"\",\"risk\":\"low|high\",\"citation\":\"string\",\"summary\":\"string\",\"content\":\"string\",\"ticket_id\":\"\"}]," +
+		"\"book_patches\":[{\"chapter\":\"slug\",\"risk\":\"low|high\",\"citation\":\"string\",\"old_text\":\"\",\"new_text\":\"string\",\"summary\":\"string\",\"ticket_id\":\"\"}]," +
 		"\"private_notes\":[{\"sensitivity\":\"private_only|working_draft|candidate_for_book\",\"chapter_hint\":\"\",\"content\":\"string\"}]," +
 		"\"resolved_tickets\":[\"T1-001\"]," +
 		"\"promoted_tasks\":[{\"role\":\"scout|builder|compiler|coordinator\",\"title\":\"string\",\"description\":\"string\",\"priority\":30}]," +
@@ -1110,6 +1116,9 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 	if strings.TrimSpace(req.Title) != "" {
 		fmt.Fprintf(&b, "Title: %s\n", strings.TrimSpace(req.Title))
 	}
+	if strings.TrimSpace(req.StyleGuide) != "" {
+		fmt.Fprintf(&b, "\nMaster Book STYLE_GUIDE (obey strictly):\n%s\n", truncateRunes(strings.TrimSpace(req.StyleGuide), 5000))
+	}
 	if strings.TrimSpace(req.BookTOC) != "" {
 		fmt.Fprintf(&b, "\nMaster Book Table of Contents:\n%s\n", req.BookTOC)
 	}
@@ -1119,7 +1128,7 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 	if strings.TrimSpace(req.ExistingDrafts) != "" {
 		fmt.Fprintf(&b, "\nExisting private working-memory notes:\n%s\n", req.ExistingDrafts)
 	}
-	fmt.Fprintf(&b, "\nRaw content:\n%s", truncateRunes(strings.TrimSpace(req.RawContent), 18000))
+	fmt.Fprintf(&b, "\nRaw content:\n%s", truncateRunes(strings.TrimSpace(req.RawContent), 120000))
 
 	raw, err := c.client.GenerateWithThinking(ctx, c.client.cfg.NeonModel, "HIGH", sysPrompt, b.String(), "", nil, true)
 	if err != nil {
@@ -1130,6 +1139,61 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 		return orchestrator.CompilationResult{}, fmt.Errorf("vertex compiler parse: %w", err)
 	}
 	return res, nil
+}
+
+// DraftChapterMarkdown executes Pass 2 of the editorial Compiler in pure native Markdown (never JSON-escaped)
+// at HIGH thinking level, obeying STYLE_GUIDE and grounded in the full transcript plus live target chapter.
+func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.EditorialDraftRequest) (string, error) {
+	if c.client == nil {
+		return "", ErrNotConfigured
+	}
+	var sysPrompt string
+	if req.Mode == "new_chapter" {
+		sysPrompt = "You are writing a complete, publication-grade Master Book briefing chapter in pure Markdown. " +
+			"Strictly obey the provided Master Book STYLE_GUIDE and Strunk & White prose standards: " +
+			"active voice, crisp 12-20 word sentences, plain builder English, no consultant fluff, " +
+			"Markdown tables for multi-attribute comparisons, numbers, portfolio splits, criteria, and action items, " +
+			"bold lead-ins for bullets and first-column table labels only, " +
+			"ZERO inline parentheses (...), ZERO em dashes (—), ZERO scare quotes, ZERO inline backticks around prose, numbers, percentages, currencies, dates, or names, and ZERO body horizontal rules (---). " +
+			"Structure cleanly with: # Title, a single metadata line (Date, Source, Participants), ## 1. Executive Summary, structured analytical sections with Markdown tables, and a closing section on Strategic Implications and Action Items. " +
+			"Ground EVERY number, name, and claim strictly in the provided source transcript. Output ONLY the finished Markdown with no code fence wrapper."
+	} else {
+		sysPrompt = "You are writing a concise, publication-grade Markdown section to append cleanly to an existing Master Book chapter. " +
+			"Read the existing chapter excerpt carefully so your heading level, tone, numbering, and cross-links match seamlessly without duplicating existing content. " +
+			"Strictly obey the provided Master Book STYLE_GUIDE and Strunk & White prose standards: " +
+			"active voice, crisp 12-20 word sentences, Markdown tables over nested bullet walls, " +
+			"bold lead-ins for bullets and first-column table labels only, " +
+			"ZERO inline parentheses (...), ZERO em dashes (—), ZERO scare quotes, ZERO inline backticks around prose/numbers/names, and ZERO body horizontal rules (---). " +
+			"Start with a clear descriptive ## or ### section heading (used as the deep-link anchor), include any provided related briefing link cleanly, cite the source once in plain prose (no duplicate Source: footer), and output ONLY the Markdown section with no code fence wrapper."
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "Target chapter slug: %s\nTitle: %s\n", strings.TrimSpace(req.Slug), strings.TrimSpace(req.Title))
+	if strings.TrimSpace(req.Summary) != "" {
+		fmt.Fprintf(&b, "Editorial intent: %s\n", strings.TrimSpace(req.Summary))
+	}
+	if strings.TrimSpace(req.Citation) != "" {
+		fmt.Fprintf(&b, "Citation: %s\n", strings.TrimSpace(req.Citation))
+	}
+	if len(req.RelatedLinks) > 0 {
+		fmt.Fprintf(&b, "Related Master Book URLs to cross-link: %s\n", strings.Join(req.RelatedLinks, ", "))
+	}
+	if strings.TrimSpace(req.StyleGuide) != "" {
+		fmt.Fprintf(&b, "\nMaster Book STYLE_GUIDE (obey every rule strictly):\n%s\n", truncateRunes(strings.TrimSpace(req.StyleGuide), 6000))
+	}
+	if strings.TrimSpace(req.ExistingChapter) != "" {
+		fmt.Fprintf(&b, "\nExisting target chapter excerpt (match style and avoid duplication):\n%s\n", truncateRunes(strings.TrimSpace(req.ExistingChapter), 9000))
+	}
+	if strings.TrimSpace(req.DraftSeed) != "" {
+		fmt.Fprintf(&b, "\nPass-1 structured outline / seed:\n%s\n", truncateRunes(strings.TrimSpace(req.DraftSeed), 4000))
+	}
+	fmt.Fprintf(&b, "\nFull verified source material:\n%s", truncateRunes(strings.TrimSpace(req.RawContent), 120000))
+
+	out, err := c.client.GenerateWithThinking(ctx, c.client.cfg.NeonModel, "HIGH", sysPrompt, b.String(), "", nil, false)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(stripCodeFence(out)), nil
 }
 
 func stripCodeFence(s string) string {

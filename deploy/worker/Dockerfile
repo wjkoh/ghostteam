@@ -12,6 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /workspace
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/entrypoint.sh
+COPY agent_runner.py /usr/local/bin/agent_runner.py
+RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/agent_runner.py
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

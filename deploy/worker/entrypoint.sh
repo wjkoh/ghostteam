@@ -132,6 +132,10 @@ const fs = require('fs');
 NODEEOF
     ;;
 
+  agent_task)
+    python3 /usr/local/bin/agent_runner.py "$RESULT_FILE"
+    ;;
+
   *)
     echo "unsupported TASK_KIND: $TASK_KIND" >&2
     exit 2
