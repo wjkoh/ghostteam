@@ -2719,6 +2719,32 @@ func TestGroupOnlyOutreachBlocksOneToOneAndSupportsOptionalMention(t *testing.T)
 	if len(tg.sent) != 1 || tg.sent[0].ChatID != -99050 || strings.Contains(tg.sent[0].Text, "@bob_exec") {
 		t.Fatalf("expected group send without @bob_exec mention, got %+v", tg.sent)
 	}
+
+	// 4. User without Telegram @username uses native tg://user?id= HTML mention inline without duplicating their name.
+	for i := range wl.Users {
+		if wl.Users[i].TelegramID == 10003 {
+			wl.Users[i].Handle = ""
+			wl.Users[i].Honorific = "Carol 매니저님"
+		}
+	}
+	_ = wl.Validate()
+	aprNoHandle, err := st.CreateApproval(ctx, store.Approval{
+		Kind:         "proactive_dm",
+		TargetUserID: 10003,
+		Body:         "Carol 매니저님, UI 시안 확인 부탁드립니다.",
+		MetadataJSON: `{"options":["확인 완료","수정 필요"]}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval no-handle: %v", err)
+	}
+	if _, err := orch.ReviewOutreachApprovalWithMention(ctx, aprNoHandle, "approve", "", nil, -99050, true, "", 10001); err != nil {
+		t.Fatalf("group send with tg://user?id= fallback failed: %v", err)
+	}
+	last := tg.sent[len(tg.sent)-1]
+	wantTag := `<a href="tg://user?id=10003">Carol 매니저님</a>`
+	if last.ParseMode != "HTML" || !strings.Contains(last.Text, wantTag) || strings.Count(last.Text, "Carol 매니저님") != 1 {
+		t.Fatalf("expected inline tg://user?id= HTML mention without duplicate name, got mode=%q text=%q", last.ParseMode, last.Text)
+	}
 }
 
 func TestCallbackInstantFeedbackOrderingButtonClearAndDedup(t *testing.T) {

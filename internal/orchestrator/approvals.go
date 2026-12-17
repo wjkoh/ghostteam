@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"strings"
 	"time"
 
@@ -188,14 +189,34 @@ func (o *Orchestrator) ReviewOutreachApprovalWithMention(ctx context.Context, ap
 				return rollbackPending(policy.ErrSilentGroupWriteBlocked)
 			}
 			sendText := apr.Body
+			parseMode := ""
 			if includeMention {
-				if targetUser, ok := o.lookupUser(ctx, apr.TargetUserID); ok && strings.TrimSpace(targetUser.Handle) != "" {
+				if targetUser, ok := o.lookupUser(ctx, apr.TargetUserID); ok {
 					handle := strings.TrimSpace(targetUser.Handle)
-					if !strings.HasPrefix(handle, "@") {
-						handle = "@" + handle
-					}
-					if !strings.Contains(strings.ToLower(sendText), strings.ToLower(handle)) {
-						sendText = handle + " " + sendText
+					if handle != "" {
+						if !strings.HasPrefix(handle, "@") {
+							handle = "@" + handle
+						}
+						if !strings.Contains(strings.ToLower(sendText), strings.ToLower(handle)) {
+							sendText = handle + " " + sendText
+						}
+					} else if apr.TargetUserID > 0 {
+						label := strings.TrimSpace(targetUser.Honorific)
+						if label == "" {
+							label = strings.TrimSpace(targetUser.DisplayName)
+						}
+						if label == "" {
+							label = fmt.Sprintf("user-%d", apr.TargetUserID)
+						}
+						escapedBody := html.EscapeString(sendText)
+						escapedLabel := html.EscapeString(label)
+						mentionTag := fmt.Sprintf(`<a href="tg://user?id=%d">%s</a>`, apr.TargetUserID, escapedLabel)
+						if strings.Contains(escapedBody, escapedLabel) {
+							sendText = strings.Replace(escapedBody, escapedLabel, mentionTag, 1)
+						} else {
+							sendText = mentionTag + " " + escapedBody
+						}
+						parseMode = "HTML"
 					}
 				}
 			}
@@ -204,6 +225,7 @@ func (o *Orchestrator) ReviewOutreachApprovalWithMention(ctx context.Context, ap
 				ChatID:          deliveryChatID,
 				Kind:            policy.KindGroupRecap,
 				Text:            sendText,
+				ParseMode:       parseMode,
 				AdminPreApprove: true,
 			}, markup)
 			if err != nil {
