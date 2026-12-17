@@ -297,9 +297,6 @@ func runServe(args []string) error {
 		_ = json.NewEncoder(w).Encode(m)
 	})
 	mux.Handle("/webhooks/resend", mailClient.WebhookHandler(orch.HandleInboundEmail))
-	if recallClient != nil {
-		mux.Handle("/webhooks/recall", recallClient.WebhookHandler(orch.HandleRecallWebhook))
-	}
 
 	calFeedToken := strings.TrimSpace(os.Getenv("CALENDAR_FEED_TOKEN"))
 	mux.HandleFunc("/calendar.ics", func(w http.ResponseWriter, r *http.Request) {
@@ -355,6 +352,22 @@ func runServe(args []string) error {
 			defer wg.Done()
 			fn()
 		}()
+	}
+
+	if recallClient != nil {
+		// Return HTTP 202 Accepted to Recall/Svix immediately after signature verification so
+		// multi-minute MP3 downloads and Gemini 4 Neon GCS audio transcription never trigger
+		// webhook HTTP timeouts or context cancellation.
+		mux.Handle("/webhooks/recall", recallClient.WebhookHandler(func(_ context.Context, ev recall.WebhookEvent) error {
+			startWorker(func() {
+				jobCtx, cancel := context.WithTimeout(workCtx, 5*time.Minute)
+				defer cancel()
+				if err := orch.HandleRecallWebhook(jobCtx, ev); err != nil {
+					logger.Warn("async recall webhook processing failed", "bot_id", ev.BotID, "event", ev.Event, "err", err)
+				}
+			})
+			return nil
+		}))
 	}
 
 	if tgToken != "" {

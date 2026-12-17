@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -231,6 +232,7 @@ type Orchestrator struct {
 	compiler      KnowledgeCompiler
 	otpGen        func() (string, error)
 	log           *slog.Logger
+	botLocks      sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id
 }
 
 type Dependencies struct {
@@ -2199,6 +2201,10 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 	if strings.TrimSpace(ev.BotID) == "" {
 		return nil
 	}
+	botLockAny, _ := o.botLocks.LoadOrStore(ev.BotID, &sync.Mutex{})
+	botLock := botLockAny.(*sync.Mutex)
+	botLock.Lock()
+	defer botLock.Unlock()
 
 	meetingUID := ""
 	if ev.Metadata != nil {
