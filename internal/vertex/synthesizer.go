@@ -492,4 +492,36 @@ func (s *Synthesizer) AnalyzeAttachment(ctx context.Context, data []byte, mimeTy
 	return truncateRunes(strings.TrimSpace(out), 2500), nil
 }
 
+var _ orchestrator.QuarantineSanitizer = (*Synthesizer)(nil)
+
+// SanitizeQuarantineTranscript extracts strictly sanitized, speaker-neutral project takeaways from a mixed
+// spontaneous recording, stripping all executive quotes, personnel names, HR/compensation items, corporate
+// restructuring details, and personal remarks so the resulting brief is safe for admin approval.
+func (s *Synthesizer) SanitizeQuarantineTranscript(ctx context.Context, title, transcript string) (string, error) {
+	if s.client == nil {
+		return "", ErrNotConfigured
+	}
+	trimmed := strings.TrimSpace(transcript)
+	if trimmed == "" {
+		return "", nil
+	}
+	sysPrompt := "You are a strict confidentiality sanitizer extracting team-safe product and execution takeaways from an unscheduled recording. " +
+		"RULES: " +
+		"1) Output ONLY concise, factual, speaker-neutral bullet points covering product scope, architecture, regulatory constraints, GTM insights, and concrete next steps. " +
+		"2) COMPLETELY OMIT all verbatim executive quotes, senior leadership names or initials, corporate restructuring, HR/recruiting/compensation remarks, unrelated business unit strategy, and personal or off-the-record comments. " +
+		"3) Write in the recording's primary language (English or Korean). Never include speculation or confidential source attribution. " +
+		"4) If no team-safe project takeaways remain after redaction, output literally: NONE. " +
+		"Keep strictly under 1800 characters."
+	userPrompt := fmt.Sprintf("Context label: %s\n\nRaw ephemeral transcript to sanitize:\n%s", strings.TrimSpace(title), truncateRunes(trimmed, 40000))
+	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, userPrompt, "", nil, false)
+	if err != nil {
+		return "", err
+	}
+	cleaned := strings.TrimSpace(out)
+	if strings.EqualFold(cleaned, "NONE") {
+		return "", nil
+	}
+	return truncateRunes(cleaned, 1800), nil
+}
+
 // Compiler implements orchestrator.KnowledgeCompiler using Gemini 4 Neon at HIGH thinking level

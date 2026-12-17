@@ -165,3 +165,71 @@ func (g *DecisionGate) ScoreOutreachImportance(ctx context.Context, kind, target
 	}
 	return 0, nil
 }
+
+var _ orchestrator.AudioQuarantineClassifier = (*DecisionGate)(nil)
+
+// ClassifyAudioQuarantine scores an ephemeral unscheduled transcript across four calibrated fail-closed axes
+// using native gemini-decision-2 (0 output tokens) so non-project, executive-sensitive, or personal recordings
+// are hard-deleted or strictly sanitized before any team visibility.
+func (g *DecisionGate) ClassifyAudioQuarantine(ctx context.Context, transcript string) (orchestrator.AudioQuarantineScores, error) {
+	if g.client == nil {
+		return orchestrator.AudioQuarantineScores{}, ErrNotConfigured
+	}
+	trimmed := strings.TrimSpace(transcript)
+	if trimmed == "" {
+		return orchestrator.AudioQuarantineScores{}, nil
+	}
+	// Pass a balanced window (opening + middle + closing) so long spontaneous recordings stay under token limits.
+	sample := sampleTranscriptForTriage(trimmed, 12000)
+	if strings.Contains(strings.ToLower(g.client.cfg.DecisionModel), "decision") {
+		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, sample, map[string]any{
+			"project_relevant": map[string]any{
+				"type":         "noul",
+				"instructions": "Does this transcript contain substantive product, engineering, architecture, regulatory, GTM, or execution signal directly relevant to the team's primary product Master Book?",
+			},
+			"confidential_exec": map[string]any{
+				"type":         "noul",
+				"instructions": "Does this transcript contain any confidential executive directives, verbatim senior leadership quotes, corporate restructuring, compensation, HR/recruiting discussions, or non-project internal corporate strategy that must not be shared verbatim with the working team?",
+			},
+			"personal_private": map[string]any{
+				"type":         "noul",
+				"instructions": "Does this transcript contain personal, family, medical, banking, legal, or private off-the-record conversation unrelated to team work?",
+			},
+			"safe_for_team_book": map[string]any{
+				"type":         "noul",
+				"instructions": "Is the entire transcript clean, factual, and safe to synthesize directly into the shared team Master Book without stripping confidential executive, HR, or personal remarks?",
+			},
+		})
+		if err != nil {
+			return orchestrator.AudioQuarantineScores{}, err
+		}
+		return orchestrator.AudioQuarantineScores{
+			ProjectRelevant:  answers["project_relevant"].Noul,
+			ConfidentialExec: answers["confidential_exec"].Noul,
+			PersonalPrivate:  answers["personal_private"].Noul,
+			SafeForTeamBook:  answers["safe_for_team_book"].Noul,
+		}, nil
+	}
+
+	sysPrompt := "Classify this transcript into four 0.0-to-1.0 probabilities. Respond ONLY with JSON: " +
+		`{"project_relevant": float, "confidential_exec": float, "personal_private": float, "safe_for_team_book": float}.`
+	raw, err := g.client.Generate(ctx, g.client.cfg.DecisionModel, sysPrompt, sample, "", nil, true)
+	if err != nil {
+		return orchestrator.AudioQuarantineScores{}, err
+	}
+	var parsed orchestrator.AudioQuarantineScores
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return orchestrator.AudioQuarantineScores{}, fmt.Errorf("vertex quarantine classify parse: %w", err)
+	}
+	return parsed, nil
+}
+
+func sampleTranscriptForTriage(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes || maxRunes < 300 {
+		return s
+	}
+	third := maxRunes / 3
+	midStart := (len(runes) - third) / 2
+	return string(runes[:third]) + "\n...\n" + string(runes[midStart:midStart+third]) + "\n...\n" + string(runes[len(runes)-third:])
+}

@@ -24,6 +24,10 @@ const (
 const (
 	ModeSilentObserverOnly = "silent_observer_only"
 	ModeApprovalGatedPost  = "approval_gated_post"
+
+	UnscheduledAudioQuarantine = "quarantine"
+	UnscheduledAudioAskAdmin   = "ask_admin"
+	UnscheduledAudioIgnore     = "ignore"
 )
 
 type Whitelist struct {
@@ -41,6 +45,7 @@ type Whitelist struct {
 	AutoPatchMasterBook         bool               `json:"auto_patch_master_book,omitempty"`
 	AutoSendWorkingLevelDMs     bool               `json:"auto_send_working_level_dms,omitempty"`
 	GroupOnlyOutreach           bool               `json:"group_only_outreach,omitempty"`
+	UnscheduledAudioMode        string             `json:"unscheduled_audio_mode,omitempty"`
 	SelfImproveRepos            []string           `json:"self_improve_repos,omitempty"`
 	SelfImproveIntervalHours    int                `json:"self_improve_interval_hours,omitempty"`
 	SelfImproveMaxPRsPerDay     int                `json:"self_improve_max_prs_per_day,omitempty"`
@@ -145,6 +150,15 @@ func (w *Whitelist) Validate() error {
 	}
 	if w.OutreachImportanceThreshold <= 0 || w.OutreachImportanceThreshold > 1.0 {
 		w.OutreachImportanceThreshold = 0.90
+	}
+	w.UnscheduledAudioMode = strings.ToLower(strings.TrimSpace(w.UnscheduledAudioMode))
+	if w.UnscheduledAudioMode == "" {
+		w.UnscheduledAudioMode = UnscheduledAudioQuarantine
+	}
+	switch w.UnscheduledAudioMode {
+	case UnscheduledAudioQuarantine, UnscheduledAudioAskAdmin, UnscheduledAudioIgnore:
+	default:
+		return fmt.Errorf("whitelist: invalid unscheduled_audio_mode %q", w.UnscheduledAudioMode)
 	}
 
 	w.allowedDomainsIndex = make(map[string]struct{}, len(w.AllowedEmailDomains))

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wjkoh/ghostteam/internal/audiowatch"
 	"github.com/wjkoh/ghostteam/internal/builder"
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
@@ -157,6 +159,14 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	wl, err := config.LoadWhitelist(cfg.WhitelistPath)
 	if err != nil {
 		return nil, err
+	}
+	if envMode := strings.ToLower(strings.TrimSpace(os.Getenv("GHOSTTEAM_UNSCHEDULED_AUDIO_MODE"))); envMode != "" {
+		switch envMode {
+		case config.UnscheduledAudioQuarantine, config.UnscheduledAudioAskAdmin, config.UnscheduledAudioIgnore:
+			wl.UnscheduledAudioMode = envMode
+		default:
+			logger.Warn("ignoring invalid GHOSTTEAM_UNSCHEDULED_AUDIO_MODE", "value", envMode)
+		}
 	}
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -447,13 +457,129 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		logger.Info("web approval dashboard enabled at /")
 	}
 
+	if workCtx == nil {
+		workCtx = context.Background()
+	}
+	if startWorker == nil {
+		startWorker = func(fn func()) { go fn() }
+	}
+
+	audioIngestToken := strings.TrimSpace(os.Getenv("GHOSTTEAM_AUDIO_INGEST_TOKEN"))
+	requireAudioAuth := func(w http.ResponseWriter, r *http.Request) bool {
+		if audioIngestToken == "" {
+			http.Error(w, "audio ingest disabled", http.StatusNotFound)
+			return false
+		}
+		provided := ""
+		if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
+			provided = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		}
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(audioIngestToken)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return false
+		}
+		return true
+	}
+
+	mux.HandleFunc("/api/audio/check", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !requireAudioAuth(w, r) {
+			return
+		}
+		var req audiowatch.CheckRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			http.Error(w, "invalid json payload", http.StatusBadRequest)
+			return
+		}
+		dec, err := orch.CheckLocalAudio(r.Context(), req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(dec)
+	})
+
+	mux.HandleFunc("/api/audio/upload", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !requireAudioAuth(w, r) {
+			return
+		}
+		sha := strings.ToLower(strings.TrimSpace(r.Header.Get(audiowatch.HeaderAudioSHA256)))
+		reqMode := strings.ToLower(strings.TrimSpace(r.Header.Get(audiowatch.HeaderAudioMode)))
+		reqUID := strings.TrimSpace(r.Header.Get(audiowatch.HeaderMeetingUID))
+		device := strings.TrimSpace(r.Header.Get(audiowatch.HeaderDevice))
+		title := strings.TrimSpace(r.Header.Get(audiowatch.HeaderTitle))
+		durSec, _ := strconv.Atoi(strings.TrimSpace(r.Header.Get(audiowatch.HeaderDurationSec)))
+		manual := strings.EqualFold(strings.TrimSpace(r.Header.Get(audiowatch.HeaderManual)), "true")
+
+		resolvedMode, resolvedUID, vErr := orch.ValidateLocalAudioUpload(r.Context(), sha, reqMode, reqUID, manual)
+		if vErr != nil {
+			http.Error(w, vErr.Error(), http.StatusForbidden)
+			return
+		}
+
+		// Stream MP3 directly to disk (quarantine strictly under /tmp outside SQLite/GCS backups).
+		dstDir := filepath.Join(os.TempDir(), "ghostteam-quarantine")
+		if resolvedMode == audiowatch.ModeMeeting && mediaDir != "" {
+			dstDir = mediaDir
+		}
+		if err := os.MkdirAll(dstDir, 0o700); err != nil {
+			http.Error(w, "prepare audio staging dir failed", http.StatusInternalServerError)
+			return
+		}
+		tmpFile, err := os.CreateTemp(dstDir, fmt.Sprintf("audio-%s-*.mp3", sha[:12]))
+		if err != nil {
+			http.Error(w, "create staging file failed", http.StatusInternalServerError)
+			return
+		}
+		_ = tmpFile.Chmod(0o600)
+		tmpPath := tmpFile.Name()
+		r.Body = http.MaxBytesReader(w, r.Body, audiowatch.MaxUploadBytes)
+		written, copyErr := io.Copy(tmpFile, r.Body)
+		closeErr := tmpFile.Close()
+		if copyErr != nil || closeErr != nil || written == 0 {
+			_ = os.Remove(tmpPath)
+			http.Error(w, "failed reading mp3 body", http.StatusBadRequest)
+			return
+		}
+
+		in := orchestrator.LocalAudioUploadInput{
+			SHA256:      sha,
+			Mode:        resolvedMode,
+			MeetingUID:  resolvedUID,
+			Device:      device,
+			Title:       title,
+			DurationSec: durSec,
+			AudioPath:   tmpPath,
+			AudioBytes:  written,
+			Manual:      manual,
+		}
+		startWorker(func() {
+			jobCtx, cancel := context.WithTimeout(workCtx, 10*time.Minute)
+			defer cancel()
+			if _, iErr := orch.IngestLocalAudio(jobCtx, in); iErr != nil {
+				logger.Warn("async local audio ingest failed", "sha", sha[:12], "mode", resolvedMode, "err", iErr)
+			}
+		})
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(audiowatch.UploadResponse{
+			Status:     "accepted",
+			SHA256:     sha,
+			Mode:       resolvedMode,
+			MeetingUID: resolvedUID,
+		})
+	})
+
 	if recallClient != nil {
-		if workCtx == nil {
-			workCtx = context.Background()
-		}
-		if startWorker == nil {
-			startWorker = func(fn func()) { go fn() }
-		}
 		mux.Handle("/webhooks/recall", recallClient.WebhookHandler(func(_ context.Context, ev recall.WebhookEvent) error {
 			startWorker(func() {
 				jobCtx, cancel := context.WithTimeout(workCtx, 5*time.Minute)

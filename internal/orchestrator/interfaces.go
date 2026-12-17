@@ -34,6 +34,25 @@ type OutreachImportanceScorer interface {
 	ScoreOutreachImportance(ctx context.Context, kind, targetLabel, roleProfile, title, content string) (float64, error)
 }
 
+// AudioQuarantineScores holds calibrated 0..1 probabilities from gemini-decision-2 for unscheduled audio triage.
+type AudioQuarantineScores struct {
+	ProjectRelevant  float64 `json:"project_relevant"`
+	ConfidentialExec float64 `json:"confidential_exec"`
+	PersonalPrivate  float64 `json:"personal_private"`
+	SafeForTeamBook  float64 `json:"safe_for_team_book"`
+}
+
+// AudioQuarantineClassifier scores an ephemeral unscheduled transcript across four fail-closed safety axes.
+type AudioQuarantineClassifier interface {
+	ClassifyAudioQuarantine(ctx context.Context, transcript string) (AudioQuarantineScores, error)
+}
+
+// QuarantineSanitizer extracts strictly sanitized, speaker-neutral team takeaways from a mixed recording,
+// stripping confidential executive quotes, personnel/HR items, and private remarks.
+type QuarantineSanitizer interface {
+	SanitizeQuarantineTranscript(ctx context.Context, title, transcript string) (string, error)
+}
+
 type DMReplyRequest struct {
 	UserName         string
 	Honorific        string

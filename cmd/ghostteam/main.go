@@ -35,6 +35,16 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
+	case "watch-audio":
+		if err := app.RunWatchAudioCLI(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+	case "upload-audio":
+		if err := app.RunUploadAudioCLI(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		usage()
 		os.Exit(2)
@@ -42,5 +52,5 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: ghostteam <serve|validate-config|seed-gaps|version> [flags]")
+	fmt.Fprintln(os.Stderr, "Usage: ghostteam <serve|watch-audio|upload-audio|validate-config|seed-gaps|version> [flags]")
 }

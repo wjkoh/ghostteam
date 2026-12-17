@@ -124,6 +124,19 @@ type MeetingArtifact struct {
 	UpdatedAt          time.Time
 }
 
+type AudioIngest struct {
+	SHA256      string
+	MeetingUID  string
+	Mode        string // "meeting" | "quarantine"
+	Status      string // "pending" | "approved" | "uploaded" | "purged" | "ignored" | "rejected"
+	ApprovalID  string
+	Device      string
+	DurationSec int
+	Reason      string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
 type PrivateNote struct {
 	ID          string
 	OwnerUserID int64
@@ -379,6 +392,20 @@ CREATE TABLE IF NOT EXISTS processed_emails (
 	email_id TEXT PRIMARY KEY,
 	processed_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS audio_ingests (
+	sha256 TEXT PRIMARY KEY,
+	meeting_uid TEXT NOT NULL DEFAULT '',
+	mode TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'pending',
+	approval_id TEXT NOT NULL DEFAULT '',
+	device TEXT NOT NULL DEFAULT '',
+	duration_sec INTEGER NOT NULL DEFAULT 0,
+	reason TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audio_ingests_status ON audio_ingests(status, updated_at DESC);
 `
 
 func Open(path string) (*Store, error) {

@@ -1,0 +1,994 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wjkoh/ghostteam/internal/audiowatch"
+	"github.com/wjkoh/ghostteam/internal/calendar"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/store"
+)
+
+const (
+	audioMatchBuffer      = 15 * time.Minute
+	audioMinOverlap       = 5 * time.Minute
+	audioMinOverlapRatio  = 0.30
+	audioApprovalTTL      = 24 * time.Hour
+	audioRetryPendingSecs = 300
+)
+
+var scheduleOnlyOptOutMarkers = []string{
+	"schedule awareness only",
+	"#schedule-only",
+	"#no-record",
+	"#no-audio",
+	"no audio",
+	"no action or master book update needed",
+	"time schedule info",
+}
+
+// LocalAudioUploadInput bundles a validated local MP3 file saved on disk for meeting or quarantine processing.
+type LocalAudioUploadInput struct {
+	SHA256      string
+	Mode        string // "meeting" | "quarantine"
+	MeetingUID  string
+	Device      string
+	Title       string
+	DurationSec int
+	AudioPath   string
+	AudioBytes  int64
+	Manual      bool
+}
+
+type audioUploadApprovalMeta struct {
+	SHA256      string `json:"sha256"`
+	MeetingUID  string `json:"meeting_uid,omitempty"`
+	Mode        string `json:"mode"`
+	Device      string `json:"device,omitempty"`
+	DurationSec int    `json:"duration_sec,omitempty"`
+	Title       string `json:"title,omitempty"`
+}
+
+type quarantineBriefApprovalMeta struct {
+	SHA256      string                `json:"sha256"`
+	Title       string                `json:"title,omitempty"`
+	Device      string                `json:"device,omitempty"`
+	DurationSec int                   `json:"duration_sec,omitempty"`
+	Scores      AudioQuarantineScores `json:"scores"`
+}
+
+type matchedCalendarCandidate struct {
+	Meeting       store.Meeting
+	ParsedEvent   calendar.Event
+	RawOverlap    time.Duration
+	PaddedOverlap time.Duration
+	OptOut        bool
+	Sensitive     bool
+	SensitiveWhy  string
+}
+
+// CheckLocalAudio evaluates a dumb local watcher's metadata-only check request against GhostTeam's
+// calendar schedule, Recall.ai deduplication state, OPT-PARTICIPANT/opt-out markers, and whitelist policy.
+func (o *Orchestrator) CheckLocalAudio(ctx context.Context, req audiowatch.CheckRequest) (audiowatch.CheckResponse, error) {
+	sha := strings.ToLower(strings.TrimSpace(req.SHA256))
+	if sha == "" || len(sha) < 16 {
+		return audiowatch.CheckResponse{}, errors.New("valid sha256 is required")
+	}
+	if req.EndUTC.IsZero() || req.StartUTC.IsZero() || !req.EndUTC.After(req.StartUTC) {
+		return audiowatch.CheckResponse{}, errors.New("valid start_utc and end_utc window is required")
+	}
+
+	// 1. Deduplication & prior approval state check.
+	if existing, err := o.store.GetAudioIngest(ctx, sha); err == nil {
+		switch existing.Status {
+		case "uploaded", "purged", "ignored", "rejected":
+			return audiowatch.CheckResponse{
+				Decision: audiowatch.DecisionIgnore,
+				Reason:   "already_" + existing.Status,
+			}, nil
+		case "approved":
+			mode := existing.Mode
+			if mode == "" {
+				mode = audiowatch.ModeMeeting
+			}
+			return audiowatch.CheckResponse{
+				Decision:   audiowatch.DecisionUpload,
+				Mode:       mode,
+				MeetingUID: existing.MeetingUID,
+				Reason:     "admin_approved",
+			}, nil
+		case "pending":
+			if !existing.CreatedAt.IsZero() && time.Since(existing.CreatedAt) > audioApprovalTTL {
+				_ = o.store.UpdateAudioIngestStatus(ctx, sha, "ignored", "approval_expired")
+				return audiowatch.CheckResponse{
+					Decision: audiowatch.DecisionIgnore,
+					Reason:   "approval_expired",
+				}, nil
+			}
+			return audiowatch.CheckResponse{
+				Decision:      audiowatch.DecisionPending,
+				Mode:          existing.Mode,
+				MeetingUID:    existing.MeetingUID,
+				Reason:        "awaiting_admin_approval",
+				RetryAfterSec: audioRetryPendingSecs,
+			}, nil
+		}
+	}
+
+	// 2. Global pause check.
+	if paused, err := o.store.IsPaused(ctx); err != nil {
+		return audiowatch.CheckResponse{}, err
+	} else if paused {
+		return audiowatch.CheckResponse{
+			Decision: audiowatch.DecisionIgnore,
+			Reason:   "paused",
+		}, nil
+	}
+
+	// 3. Calendar overlap match with +-15-minute grace buffer & exact-overlap-first ranking.
+	candidates, err := o.findOverlappingMeetings(ctx, req.StartUTC.UTC(), req.EndUTC.UTC())
+	if err != nil {
+		return audiowatch.CheckResponse{}, err
+	}
+
+	if len(candidates) > 0 {
+		// Multi-meeting bleed guardrail: if one recording spans >= 5m exact overlap across multiple
+		// distinct meetings where at least one is opt-out or sensitive, fail closed to quarantine.
+		if spansMixedMeetings(candidates) {
+			return o.routeUnscheduledAudio(ctx, sha, req, "multi_meeting_bleed_quarantine")
+		}
+
+		best := candidates[0]
+
+		// 4. Recall.ai or prior upload deduplication.
+		if captured, cErr := o.isMeetingAlreadyCaptured(ctx, best.Meeting); cErr == nil && captured {
+			_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+				SHA256:      sha,
+				MeetingUID:  best.Meeting.UID,
+				Mode:        audiowatch.ModeMeeting,
+				Status:      "ignored",
+				Device:      req.Device,
+				DurationSec: req.DurationSec,
+				Reason:      "already_captured_by_recall",
+			})
+			return audiowatch.CheckResponse{
+				Decision:   audiowatch.DecisionIgnore,
+				MeetingUID: best.Meeting.UID,
+				Reason:     "already_captured_by_recall",
+			}, nil
+		}
+
+		// 5. Schedule-only / OPT-PARTICIPANT opt-out.
+		if best.OptOut {
+			_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+				SHA256:      sha,
+				MeetingUID:  best.Meeting.UID,
+				Mode:        audiowatch.ModeMeeting,
+				Status:      "ignored",
+				Device:      req.Device,
+				DurationSec: req.DurationSec,
+				Reason:      "schedule_only_opt_out",
+			})
+			return audiowatch.CheckResponse{
+				Decision:   audiowatch.DecisionIgnore,
+				MeetingUID: best.Meeting.UID,
+				Reason:     "schedule_only_opt_out",
+			}, nil
+		}
+
+		// 6. Scheduled external / restricted sensitivity gate.
+		if best.Sensitive {
+			return o.queueAudioUploadApproval(ctx, sha, req, best.Meeting.UID, audiowatch.ModeMeeting, best.Meeting.Summary, best.SensitiveWhy)
+		}
+
+		// 7. Clean whitelisted scheduled in-person meeting -> auto-upload!
+		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+			SHA256:      sha,
+			MeetingUID:  best.Meeting.UID,
+			Mode:        audiowatch.ModeMeeting,
+			Status:      "approved",
+			Device:      req.Device,
+			DurationSec: req.DurationSec,
+			Reason:      "matched_whitelisted_in_person_meeting",
+		})
+		return audiowatch.CheckResponse{
+			Decision:   audiowatch.DecisionUpload,
+			Mode:       audiowatch.ModeMeeting,
+			MeetingUID: best.Meeting.UID,
+			Reason:     "matched_whitelisted_in_person_meeting",
+		}, nil
+	}
+
+	// 8. Unscheduled spontaneous recording routing (Design A default: ephemeral /tmp quarantine).
+	return o.routeUnscheduledAudio(ctx, sha, req, "unscheduled_spontaneous_recording")
+}
+
+func (o *Orchestrator) routeUnscheduledAudio(ctx context.Context, sha string, req audiowatch.CheckRequest, reason string) (audiowatch.CheckResponse, error) {
+	mode := strings.ToLower(strings.TrimSpace(o.wl.UnscheduledAudioMode))
+	if mode == "" {
+		mode = config.UnscheduledAudioQuarantine
+	}
+	switch mode {
+	case config.UnscheduledAudioIgnore:
+		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+			SHA256:      sha,
+			Mode:        audiowatch.ModeQuarantine,
+			Status:      "ignored",
+			Device:      req.Device,
+			DurationSec: req.DurationSec,
+			Reason:      "unscheduled_ignored_by_policy",
+		})
+		return audiowatch.CheckResponse{
+			Decision: audiowatch.DecisionIgnore,
+			Reason:   "unscheduled_ignored_by_policy",
+		}, nil
+	case config.UnscheduledAudioAskAdmin:
+		title := fmt.Sprintf("Unscheduled recording (%d min, %s)", (req.DurationSec+30)/60, req.StartUTC.UTC().Format("2006-01-02 15:04 UTC"))
+		return o.queueAudioUploadApproval(ctx, sha, req, "", audiowatch.ModeQuarantine, title, "unscheduled recording requires admin approval")
+	default: // quarantine (Design A)
+		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+			SHA256:      sha,
+			Mode:        audiowatch.ModeQuarantine,
+			Status:      "approved",
+			Device:      req.Device,
+			DurationSec: req.DurationSec,
+			Reason:      reason,
+		})
+		return audiowatch.CheckResponse{
+			Decision: audiowatch.DecisionUpload,
+			Mode:     audiowatch.ModeQuarantine,
+			Reason:   reason,
+		}, nil
+	}
+}
+
+func (o *Orchestrator) queueAudioUploadApproval(ctx context.Context, sha string, req audiowatch.CheckRequest, meetingUID, mode, title, why string) (audiowatch.CheckResponse, error) {
+	metaBytes, _ := json.Marshal(audioUploadApprovalMeta{
+		SHA256:      sha,
+		MeetingUID:  meetingUID,
+		Mode:        mode,
+		Device:      req.Device,
+		DurationSec: req.DurationSec,
+		Title:       title,
+	})
+	label := strings.TrimSpace(title)
+	if label == "" {
+		label = "Local Audio Recording"
+	}
+	mins := (req.DurationSec + 30) / 60
+	body := fmt.Sprintf("Upload local recording to GhostTeam?\nMeeting: %s\nDuration: %d min · Device: %s\nGate: %s",
+		label, mins, strings.TrimSpace(req.Device), strings.TrimSpace(why))
+	aprID, err := o.store.CreateApproval(ctx, store.Approval{
+		Kind:         "audio_upload",
+		TicketID:     "audio:" + sha[:12],
+		Body:         body,
+		MetadataJSON: string(metaBytes),
+	})
+	if err != nil {
+		return audiowatch.CheckResponse{}, err
+	}
+	_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+		SHA256:      sha,
+		MeetingUID:  meetingUID,
+		Mode:        mode,
+		Status:      "pending",
+		ApprovalID:  aprID,
+		Device:      req.Device,
+		DurationSec: req.DurationSec,
+		Reason:      why,
+	})
+	o.notifyAdminsApproval(ctx, aprID, "Local Audio Upload", body)
+	return audiowatch.CheckResponse{
+		Decision:      audiowatch.DecisionPending,
+		Mode:          mode,
+		MeetingUID:    meetingUID,
+		Reason:        "awaiting_admin_approval",
+		RetryAfterSec: audioRetryPendingSecs,
+	}, nil
+}
+
+// ValidateLocalAudioUpload re-verifies server-side authorization before accepting streamed MP3 bytes.
+func (o *Orchestrator) ValidateLocalAudioUpload(ctx context.Context, sha256Hex, mode, meetingUID string, manual bool) (string, string, error) {
+	sha := strings.ToLower(strings.TrimSpace(sha256Hex))
+	if sha == "" || len(sha) < 16 {
+		return "", "", errors.New("valid sha256 is required")
+	}
+	if manual {
+		if mode != audiowatch.ModeMeeting && mode != audiowatch.ModeQuarantine {
+			mode = audiowatch.ModeQuarantine
+		}
+		return mode, strings.TrimSpace(meetingUID), nil
+	}
+	existing, err := o.store.GetAudioIngest(ctx, sha)
+	if err != nil {
+		return "", "", errors.New("audio sha256 not pre-authorized via /api/audio/check")
+	}
+	if existing.Status != "approved" {
+		return "", "", fmt.Errorf("audio sha256 status %q is not approved for upload", existing.Status)
+	}
+	resolvedMode := existing.Mode
+	if resolvedMode == "" {
+		resolvedMode = mode
+	}
+	if resolvedMode == "" {
+		resolvedMode = audiowatch.ModeQuarantine
+	}
+	resolvedUID := existing.MeetingUID
+	if resolvedUID == "" {
+		resolvedUID = strings.TrimSpace(meetingUID)
+	}
+	return resolvedMode, resolvedUID, nil
+}
+
+// IngestLocalAudio processes a streamed local MP3 recording in either scheduled meeting mode or
+// ephemeral /tmp quarantine mode with gemini-decision-2 calibrated triage and guaranteed raw purge.
+func (o *Orchestrator) IngestLocalAudio(ctx context.Context, in LocalAudioUploadInput) (audiowatch.UploadResponse, error) {
+	sha := strings.ToLower(strings.TrimSpace(in.SHA256))
+	if sha == "" || len(sha) < 16 {
+		return audiowatch.UploadResponse{}, errors.New("valid sha256 is required")
+	}
+	if in.Mode == audiowatch.ModeQuarantine {
+		return o.ingestQuarantineAudio(ctx, sha, in)
+	}
+	return o.ingestScheduledMeetingAudio(ctx, sha, in)
+}
+
+func (o *Orchestrator) ingestScheduledMeetingAudio(ctx context.Context, sha string, in LocalAudioUploadInput) (audiowatch.UploadResponse, error) {
+	botID := "local_" + sha[:16]
+	botLockAny, _ := o.botLocks.LoadOrStore(botID, &sync.Mutex{})
+	botLock := botLockAny.(*sync.Mutex)
+	botLock.Lock()
+	defer botLock.Unlock()
+
+	title := strings.TrimSpace(in.Title)
+	var participants []string
+	if in.MeetingUID != "" {
+		if m, err := o.store.GetMeeting(ctx, in.MeetingUID); err == nil {
+			if title == "" {
+				title = m.Summary
+			}
+			participants = o.resolveParticipantNames(ctx, m.Attendees)
+		}
+	}
+	if title == "" {
+		title = "In-Person Meeting (" + sha[:8] + ")"
+	}
+
+	// Move uploaded MP3 into persistent meeting media dir when configured.
+	finalPath := in.AudioPath
+	if o.mediaDir != "" && in.AudioPath != "" {
+		if err := os.MkdirAll(o.mediaDir, 0o700); err == nil {
+			dst := filepath.Join(o.mediaDir, sanitizeAudioFilename(botID)+".mp3")
+			if dst != in.AudioPath {
+				if raw, rErr := os.ReadFile(in.AudioPath); rErr == nil {
+					if wErr := os.WriteFile(dst, raw, 0o600); wErr == nil {
+						_ = os.Remove(in.AudioPath)
+						finalPath = dst
+					}
+				}
+			}
+		}
+	}
+
+	art, err := o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:        botID,
+		MeetingUID:   in.MeetingUID,
+		Title:        title,
+		Participants: participants,
+		AudioPath:    finalPath,
+		AudioBytes:   in.AudioBytes,
+		LastEvent:    "local_audio.uploaded",
+	})
+	if err != nil {
+		return audiowatch.UploadResponse{}, err
+	}
+
+	transcript, err := o.transcribeMP3File(ctx, botID, title, participants, finalPath)
+	if err != nil {
+		return audiowatch.UploadResponse{}, err
+	}
+	if strings.TrimSpace(transcript) != "" {
+		art, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+			BotID:              botID,
+			Transcript:         strings.TrimSpace(transcript),
+			AudioTranscribedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+
+	if err := o.finalizeMeetingArtifact(ctx, art); err != nil {
+		return audiowatch.UploadResponse{}, err
+	}
+
+	_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+		SHA256:      sha,
+		MeetingUID:  in.MeetingUID,
+		Mode:        audiowatch.ModeMeeting,
+		Status:      "uploaded",
+		Device:      in.Device,
+		DurationSec: in.DurationSec,
+		Reason:      "meeting_transcribed",
+	})
+	return audiowatch.UploadResponse{
+		Status:     "processed",
+		SHA256:     sha,
+		Mode:       audiowatch.ModeMeeting,
+		MeetingUID: in.MeetingUID,
+		Reason:     "meeting_transcribed",
+	}, nil
+}
+
+func (o *Orchestrator) ingestQuarantineAudio(ctx context.Context, sha string, in LocalAudioUploadInput) (audiowatch.UploadResponse, error) {
+	// Guarantee unconditional hard-deletion of the ephemeral /tmp MP3 on every exit path.
+	if in.AudioPath != "" {
+		defer func() {
+			_ = os.Remove(in.AudioPath)
+		}()
+	}
+
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = fmt.Sprintf("Spontaneous Recording (%s)", sha[:8])
+	}
+
+	transcript, err := o.transcribeMP3File(ctx, "quarantine_"+sha[:12], title, nil, in.AudioPath)
+	if err != nil {
+		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+			SHA256:      sha,
+			Mode:        audiowatch.ModeQuarantine,
+			Status:      "purged",
+			Device:      in.Device,
+			DurationSec: in.DurationSec,
+			Reason:      "quarantine_transcribe_failed",
+		})
+		o.notifyAdminsHTML(ctx, fmt.Sprintf("<b>Quarantine Audio Triage Failed</b>\n• Recording <code>%s</code> (%d min) was purged with zero data retained.", html.EscapeString(sha[:12]), (in.DurationSec+30)/60))
+		return audiowatch.UploadResponse{Status: "purged", SHA256: sha, Mode: audiowatch.ModeQuarantine, Reason: "quarantine_transcribe_failed"}, err
+	}
+
+	// Score via gemini-decision-2 calibrated probabilities (fail closed if unavailable or errored).
+	classifier, ok := o.gate.(AudioQuarantineClassifier)
+	if !ok {
+		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+			SHA256:      sha,
+			Mode:        audiowatch.ModeQuarantine,
+			Status:      "purged",
+			Device:      in.Device,
+			DurationSec: in.DurationSec,
+			Reason:      "classifier_unavailable_purged",
+		})
+		o.notifyAdminsHTML(ctx, fmt.Sprintf("<b>Quarantine Classifier Unavailable</b>\n• Recording <code>%s</code> was hard-deleted with zero data retained.", html.EscapeString(sha[:12])))
+		return audiowatch.UploadResponse{Status: "purged", SHA256: sha, Mode: audiowatch.ModeQuarantine, Reason: "classifier_unavailable_purged"}, nil
+	}
+
+	scores, cErr := classifier.ClassifyAudioQuarantine(ctx, transcript)
+	if cErr != nil {
+		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+			SHA256:      sha,
+			Mode:        audiowatch.ModeQuarantine,
+			Status:      "purged",
+			Device:      in.Device,
+			DurationSec: in.DurationSec,
+			Reason:      "classifier_error_purged",
+		})
+		o.notifyAdminsHTML(ctx, fmt.Sprintf("<b>Quarantine Triage Error</b>\n• Recording <code>%s</code> was hard-deleted with zero data retained.", html.EscapeString(sha[:12])))
+		return audiowatch.UploadResponse{Status: "purged", SHA256: sha, Mode: audiowatch.ModeQuarantine, Reason: "classifier_error_purged"}, cErr
+	}
+
+	// Bucket 1: Non-relevant or personal -> silent hard-delete with zero DB transcript retention.
+	if scores.ProjectRelevant < 0.35 || (scores.PersonalPrivate >= 0.40 && scores.ProjectRelevant < 0.70) {
+		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+			SHA256:      sha,
+			Mode:        audiowatch.ModeQuarantine,
+			Status:      "purged",
+			Device:      in.Device,
+			DurationSec: in.DurationSec,
+			Reason:      fmt.Sprintf("purged_non_project (rel=%.2f priv=%.2f)", scores.ProjectRelevant, scores.PersonalPrivate),
+		})
+		return audiowatch.UploadResponse{
+			Status: "purged",
+			SHA256: sha,
+			Mode:   audiowatch.ModeQuarantine,
+			Reason: "purged_non_project",
+		}, nil
+	}
+
+	// Bucket 2: Clean spontaneous project chat -> standard contradiction check, recap & Master Book approval flow.
+	if scores.ProjectRelevant >= 0.80 && scores.SafeForTeamBook >= 0.80 && scores.ConfidentialExec < 0.20 && scores.PersonalPrivate < 0.20 {
+		botID := "local_" + sha[:16]
+		art, _ := o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+			BotID:              botID,
+			Title:              title,
+			Transcript:         strings.TrimSpace(transcript),
+			AudioBytes:         in.AudioBytes,
+			LastEvent:          "local_quarantine.promoted",
+			AudioTranscribedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+		if err := o.finalizeMeetingArtifact(ctx, art); err != nil {
+			return audiowatch.UploadResponse{}, err
+		}
+		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+			SHA256:      sha,
+			Mode:        audiowatch.ModeQuarantine,
+			Status:      "uploaded",
+			Device:      in.Device,
+			DurationSec: in.DurationSec,
+			Reason:      fmt.Sprintf("quarantine_clean_promoted (rel=%.2f safe=%.2f)", scores.ProjectRelevant, scores.SafeForTeamBook),
+		})
+		return audiowatch.UploadResponse{
+			Status: "processed",
+			SHA256: sha,
+			Mode:   audiowatch.ModeQuarantine,
+			Reason: "quarantine_clean_promoted",
+		}, nil
+	}
+
+	// Bucket 3: Mixed project + sensitive executive/HR/personal remarks -> sanitize, drop raw audio/transcript,
+	// and queue a mandatory 1-tap approval card for pilot_admin before anything reaches Master Book or teammates.
+	sanitizer, hasSanitizer := o.synth.(QuarantineSanitizer)
+	if !hasSanitizer {
+		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+			SHA256:      sha,
+			Mode:        audiowatch.ModeQuarantine,
+			Status:      "purged",
+			Device:      in.Device,
+			DurationSec: in.DurationSec,
+			Reason:      "sanitizer_unavailable_purged",
+		})
+		return audiowatch.UploadResponse{Status: "purged", SHA256: sha, Mode: audiowatch.ModeQuarantine, Reason: "sanitizer_unavailable_purged"}, nil
+	}
+	sanitized, sErr := sanitizer.SanitizeQuarantineTranscript(ctx, title, transcript)
+	if sErr != nil || strings.TrimSpace(sanitized) == "" {
+		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+			SHA256:      sha,
+			Mode:        audiowatch.ModeQuarantine,
+			Status:      "purged",
+			Device:      in.Device,
+			DurationSec: in.DurationSec,
+			Reason:      "sanitized_empty_purged",
+		})
+		return audiowatch.UploadResponse{Status: "purged", SHA256: sha, Mode: audiowatch.ModeQuarantine, Reason: "sanitized_empty_purged"}, sErr
+	}
+
+	metaBytes, _ := json.Marshal(quarantineBriefApprovalMeta{
+		SHA256:      sha,
+		Title:       title,
+		Device:      in.Device,
+		DurationSec: in.DurationSec,
+		Scores:      scores,
+	})
+	aprID, err := o.store.CreateApproval(ctx, store.Approval{
+		Kind:         "quarantine_brief",
+		TicketID:     "qbrief:" + sha[:12],
+		Body:         strings.TrimSpace(sanitized),
+		MetadataJSON: string(metaBytes),
+	})
+	if err != nil {
+		return audiowatch.UploadResponse{}, err
+	}
+	_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+		SHA256:      sha,
+		Mode:        audiowatch.ModeQuarantine,
+		Status:      "purged",
+		ApprovalID:  aprID,
+		Device:      in.Device,
+		DurationSec: in.DurationSec,
+		Reason:      fmt.Sprintf("sanitized_pending_approval (rel=%.2f exec=%.2f priv=%.2f)", scores.ProjectRelevant, scores.ConfidentialExec, scores.PersonalPrivate),
+	})
+	preview := fmt.Sprintf("Raw audio purged. Review sanitized takeaways (%d min, rel=%.2f exec=%.2f):\n\n%s",
+		(in.DurationSec+30)/60, scores.ProjectRelevant, scores.ConfidentialExec, truncateRunes(sanitized, 900))
+	o.notifyAdminsApproval(ctx, aprID, "Sanitized Spontaneous Brief", preview)
+	return audiowatch.UploadResponse{
+		Status: "purged",
+		SHA256: sha,
+		Mode:   audiowatch.ModeQuarantine,
+		Reason: "sanitized_pending_approval",
+	}, nil
+}
+
+func (o *Orchestrator) completeAudioUploadApproval(ctx context.Context, apr store.Approval, status string) error {
+	var meta audioUploadApprovalMeta
+	if err := json.Unmarshal([]byte(apr.MetadataJSON), &meta); err != nil || strings.TrimSpace(meta.SHA256) == "" {
+		return nil
+	}
+	nextStatus := "rejected"
+	reason := "admin_rejected"
+	if status == "approved" {
+		nextStatus = "approved"
+		reason = "admin_approved"
+	}
+	return o.store.UpdateAudioIngestStatus(ctx, meta.SHA256, nextStatus, reason)
+}
+
+func (o *Orchestrator) executeQuarantineBriefApproval(ctx context.Context, apr store.Approval) error {
+	var meta quarantineBriefApprovalMeta
+	_ = json.Unmarshal([]byte(apr.MetadataJSON), &meta)
+	title := strings.TrimSpace(meta.Title)
+	if title == "" {
+		title = "Sanitized Spontaneous Debrief"
+	}
+	body := strings.TrimSpace(apr.Body)
+	if body == "" {
+		return nil
+	}
+	if o.compiler == nil {
+		return nil
+	}
+	res, err := o.CompileAndApplyWithMeta(ctx, CompileMeta{
+		SourceKind: "quarantine_brief",
+		SourceRef:  apr.ID,
+		Title:      title,
+		EventTime:  time.Now().UTC(),
+		RawContent: body,
+	})
+	if err != nil {
+		return err
+	}
+	if len(res.UpdatedChapters) > 0 || res.QueuedPatches > 0 || res.AutoPatched > 0 {
+		o.notifyAdminsHTML(ctx, fmt.Sprintf("<b>Sanitized Brief Compiled</b>\n• %s\n• Auto-patched: %d · Queued patches: %d",
+			html.EscapeString(title), res.AutoPatched, res.QueuedPatches))
+	}
+	return nil
+}
+
+func (o *Orchestrator) transcribeMP3File(ctx context.Context, botID, title string, participants []string, audioPath string) (string, error) {
+	if strings.TrimSpace(audioPath) == "" {
+		return "", errors.New("audio path is empty")
+	}
+	mp3Bytes, err := os.ReadFile(audioPath)
+	if err != nil {
+		return "", fmt.Errorf("read local mp3: %w", err)
+	}
+	if len(mp3Bytes) == 0 {
+		return "", errors.New("uploaded mp3 is empty")
+	}
+	audioLLM, ok := o.synth.(MeetingAudioTranscriber)
+	if !ok {
+		if o.synth == nil {
+			return "", errors.New("audio synthesizer unavailable")
+		}
+		return o.synth.TranscribeVoice(ctx, mp3Bytes, "audio/mpeg")
+	}
+	var toc string
+	if o.book != nil {
+		if t, tErr := o.book.TableOfContents(ctx); tErr == nil {
+			toc = truncateRunes(strings.TrimSpace(t), 2000)
+		}
+	}
+	req := MeetingAudioRequest{
+		BotID:        botID,
+		Title:        title,
+		Participants: participants,
+		BookTOC:      toc,
+		AudioPath:    audioPath,
+		AudioBytes:   mp3Bytes,
+		MimeType:     "audio/mpeg",
+	}
+	const autoSliceThresholdBytes = 64 << 20
+	if len(mp3Bytes) > autoSliceThresholdBytes {
+		if sliced, sErr := o.transcribeViaCloudRunSlices(ctx, audioLLM, req); sErr == nil && strings.TrimSpace(sliced) != "" {
+			return sliced, nil
+		}
+	}
+	refined, err := audioLLM.TranscribeMeetingAudio(ctx, req)
+	if err != nil {
+		if sliced, sErr := o.transcribeViaCloudRunSlices(ctx, audioLLM, req); sErr == nil && strings.TrimSpace(sliced) != "" {
+			return sliced, nil
+		}
+		return "", err
+	}
+	return refined, nil
+}
+
+func (o *Orchestrator) finalizeMeetingArtifact(ctx context.Context, art store.MeetingArtifact) error {
+	combinedText := buildArtifactGateText(art)
+	if combinedText != "" && !art.ConflictChecked {
+		check, err := o.gate.CheckContradiction(ctx, "", combinedText)
+		if err != nil {
+			return err
+		}
+		art, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+			BotID:           art.BotID,
+			ConflictChecked: true,
+		})
+		if check.Conflict {
+			label := art.Title
+			if label == "" {
+				label = "Meeting Transcript (" + art.BotID + ")"
+			}
+			return o.escalateConflict(ctx, config.User{DisplayName: label}, "", combinedText, check.Reason)
+		}
+	}
+
+	if art.NotifiedAt == "" && strings.TrimSpace(art.Transcript) != "" {
+		recap, sErr := o.synth.SummarizeMeeting(ctx, MeetingSummaryRequest{
+			Title:        art.Title,
+			BotID:        art.BotID,
+			Participants: art.Participants,
+			Transcript:   art.Transcript,
+			AudioSaved:   art.AudioPath != "",
+			AudioBytes:   art.AudioBytes,
+			GhostbookURL: o.wl.GhostbookURL,
+		}, o.directReplyLimit())
+		if sErr != nil || strings.TrimSpace(recap) == "" {
+			recap, _ = (TemplateSynthesizer{BookURL: o.wl.GhostbookURL}).SummarizeMeeting(ctx, MeetingSummaryRequest{
+				Title:        art.Title,
+				BotID:        art.BotID,
+				Participants: art.Participants,
+				Transcript:   art.Transcript,
+				AudioSaved:   art.AudioPath != "",
+				AudioBytes:   art.AudioBytes,
+				GhostbookURL: o.wl.GhostbookURL,
+			}, o.directReplyLimit())
+		}
+		_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+			BotID:      art.BotID,
+			Summary:    recap,
+			NotifiedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+		o.notifyAdminsHTML(ctx, recap)
+
+		if art.CompiledAt == "" && combinedText != "" && o.compiler != nil {
+			eventTime := art.CreatedAt
+			if eventTime.IsZero() {
+				eventTime = time.Now().UTC()
+			}
+			var updatedChapters, updatedLinks []string
+			if cRes, cErr := o.CompileAndApplyWithMeta(ctx, CompileMeta{
+				SourceKind:   "meeting",
+				SourceRef:    art.BotID,
+				Title:        art.Title,
+				EventTime:    eventTime,
+				Participants: art.Participants,
+				RawContent:   combinedText,
+			}); cErr == nil {
+				updatedChapters = cRes.UpdatedChapters
+				updatedLinks = cRes.UpdatedLinks
+				_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+					BotID:      art.BotID,
+					CompiledAt: time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+			shareLink := ""
+			if len(updatedLinks) > 0 {
+				shareLink = updatedLinks[0]
+			} else if len(updatedChapters) > 0 {
+				shareLink = o.chapterURL(updatedChapters[0])
+			}
+			o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+art.BotID,
+				art.Title, art.Participants, truncateRunes(recap+"\n"+art.Transcript, 3000), shareLink)
+		}
+	}
+	return nil
+}
+
+func (o *Orchestrator) findOverlappingMeetings(ctx context.Context, recStart, recEnd time.Time) ([]matchedCalendarCandidate, error) {
+	all, err := o.store.ListMeetings(ctx, "scheduled")
+	if err != nil {
+		return nil, err
+	}
+	recDur := recEnd.Sub(recStart)
+	winStart := recStart.Add(-audioMatchBuffer)
+	winEnd := recEnd.Add(audioMatchBuffer)
+
+	var expanded []store.Meeting
+	seenKey := make(map[string]struct{})
+	for _, m := range all {
+		if m.RRule != "" && strings.TrimSpace(m.RawICS) != "" {
+			if ev, pErr := calendar.ParseICS(m.RawICS); pErr == nil {
+				for _, occ := range ev.ExpandOccurrences(winStart.Add(-24*time.Hour), winEnd.Add(24*time.Hour)) {
+					key := occ.InstanceKey()
+					if _, dup := seenKey[key]; dup {
+						continue
+					}
+					seenKey[key] = struct{}{}
+					expanded = append(expanded, store.Meeting{
+						UID:            key,
+						Summary:        occ.Summary,
+						OrganizerEmail: m.OrganizerEmail,
+						Attendees:      m.Attendees,
+						Location:       m.Location,
+						MeetingURL:     m.MeetingURL,
+						StartUTC:       occ.StartUTC,
+						EndUTC:         occ.EndUTC,
+						Status:         "scheduled",
+						BotID:          m.BotID,
+						RawICS:         m.RawICS,
+					})
+				}
+				continue
+			}
+		}
+		if m.StartUTC.IsZero() || m.EndUTC.IsZero() {
+			continue
+		}
+		if _, dup := seenKey[m.UID]; dup {
+			continue
+		}
+		seenKey[m.UID] = struct{}{}
+		expanded = append(expanded, m)
+	}
+
+	var out []matchedCalendarCandidate
+	for _, m := range expanded {
+		rawOv := intervalOverlap(recStart, recEnd, m.StartUTC, m.EndUTC)
+		padOv := intervalOverlap(recStart, recEnd, m.StartUTC.Add(-audioMatchBuffer), m.EndUTC.Add(audioMatchBuffer))
+		if padOv <= 0 {
+			continue
+		}
+		mtgDur := m.EndUTC.Sub(m.StartUTC)
+		shorter := recDur
+		if mtgDur > 0 && mtgDur < shorter {
+			shorter = mtgDur
+		}
+		meetsThreshold := padOv >= audioMinOverlap || (shorter > 0 && float64(padOv)/float64(shorter) >= audioMinOverlapRatio)
+		if !meetsThreshold {
+			continue
+		}
+		var parsed calendar.Event
+		if strings.TrimSpace(m.RawICS) != "" {
+			parsed, _ = calendar.ParseICS(m.RawICS)
+		}
+		optOut := isScheduleOnlyOptOut(parsed, o.wl.EmailAddress)
+		sensitive, why := o.classifyMeetingSensitivity(m)
+		out = append(out, matchedCalendarCandidate{
+			Meeting:       m,
+			ParsedEvent:   parsed,
+			RawOverlap:    rawOv,
+			PaddedOverlap: padOv,
+			OptOut:        optOut,
+			Sensitive:     sensitive,
+			SensitiveWhy:  why,
+		})
+	}
+
+	// Rank by exact unpadded overlap first so back-to-back meetings never bleed into adjacent slots.
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RawOverlap != out[j].RawOverlap {
+			return out[i].RawOverlap > out[j].RawOverlap
+		}
+		if out[i].PaddedOverlap != out[j].PaddedOverlap {
+			return out[i].PaddedOverlap > out[j].PaddedOverlap
+		}
+		return out[i].Meeting.StartUTC.Before(out[j].Meeting.StartUTC)
+	})
+	return out, nil
+}
+
+func spansMixedMeetings(candidates []matchedCalendarCandidate) bool {
+	if len(candidates) < 2 {
+		return false
+	}
+	var strong []matchedCalendarCandidate
+	for _, c := range candidates {
+		if c.RawOverlap >= audioMinOverlap {
+			strong = append(strong, c)
+		}
+	}
+	if len(strong) < 2 {
+		return false
+	}
+	hasRestricted := false
+	hasClean := false
+	for _, c := range strong {
+		if c.OptOut || c.Sensitive {
+			hasRestricted = true
+		} else {
+			hasClean = true
+		}
+	}
+	return hasRestricted && hasClean
+}
+
+func (o *Orchestrator) isMeetingAlreadyCaptured(ctx context.Context, m store.Meeting) (bool, error) {
+	if has, err := o.store.HasCapturedMeetingArtifact(ctx, m.UID); err == nil && has {
+		return true, nil
+	}
+	if strings.TrimSpace(m.BotID) != "" {
+		if art, err := o.store.GetMeetingArtifact(ctx, m.BotID); err == nil {
+			if art.AudioTranscribedAt != "" || strings.TrimSpace(art.Transcript) != "" || art.AudioPath != "" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func isScheduleOnlyOptOut(ev calendar.Event, botEmail string) bool {
+	if ev.IsOptionalAttendee(botEmail) {
+		return true
+	}
+	descLower := strings.ToLower(ev.Description)
+	for _, marker := range scheduleOnlyOptOutMarkers {
+		if strings.Contains(descLower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) classifyMeetingSensitivity(m store.Meeting) (bool, string) {
+	botEmail := strings.ToLower(strings.TrimSpace(o.wl.EmailAddress))
+	allEmails := make([]string, 0, len(m.Attendees)+1)
+	if strings.TrimSpace(m.OrganizerEmail) != "" {
+		allEmails = append(allEmails, m.OrganizerEmail)
+	}
+	allEmails = append(allEmails, m.Attendees...)
+
+	for _, raw := range allEmails {
+		addr := strings.ToLower(strings.TrimSpace(raw))
+		if addr == "" || addr == botEmail {
+			continue
+		}
+		if u, ok := o.wl.LookupEmail(addr); ok {
+			if u.Tier == config.TierNeverDM || u.Tier == config.TierSponsorOnly {
+				return true, fmt.Sprintf("restricted attendee tier (%s: %s)", u.DisplayName, u.Tier)
+			}
+			continue
+		}
+		if !o.wl.IsAllowedEmailDomain(addr) {
+			return true, fmt.Sprintf("external attendee (%s)", addr)
+		}
+	}
+	return false, ""
+}
+
+func (o *Orchestrator) resolveParticipantNames(_ context.Context, emails []string) []string {
+	botEmail := strings.ToLower(strings.TrimSpace(o.wl.EmailAddress))
+	var out []string
+	seen := make(map[string]struct{})
+	for _, raw := range emails {
+		addr := strings.ToLower(strings.TrimSpace(raw))
+		if addr == "" || addr == botEmail {
+			continue
+		}
+		label := addr
+		if u, ok := o.wl.LookupEmail(addr); ok && strings.TrimSpace(u.DisplayName) != "" {
+			label = u.DisplayName
+		}
+		if _, dup := seen[label]; dup {
+			continue
+		}
+		seen[label] = struct{}{}
+		out = append(out, label)
+	}
+	return out
+}
+
+func intervalOverlap(aStart, aEnd, bStart, bEnd time.Time) time.Duration {
+	start := aStart
+	if bStart.After(start) {
+		start = bStart
+	}
+	end := aEnd
+	if bEnd.Before(end) {
+		end = bEnd
+	}
+	if !end.After(start) {
+		return 0
+	}
+	return end.Sub(start)
+}
+
+func sanitizeAudioFilename(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "local_audio"
+	}
+	return b.String()
+}

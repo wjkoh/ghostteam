@@ -296,6 +296,14 @@ func (o *Orchestrator) ReviewOutreachApprovalWithMention(ctx context.Context, ap
 		if err := o.executeSelfImproveApproval(ctx, apr, actorID); err != nil {
 			return rollbackPending(err)
 		}
+	case apr.Kind == "audio_upload":
+		if err := o.completeAudioUploadApproval(ctx, apr, status); err != nil {
+			return apr, err
+		}
+	case status == "approved" && apr.Kind == "quarantine_brief":
+		if err := o.executeQuarantineBriefApproval(ctx, apr); err != nil {
+			return rollbackPending(err)
+		}
 	}
 	return apr, nil
 }

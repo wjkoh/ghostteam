@@ -28,22 +28,23 @@ var (
 
 // Event represents a normalized VEVENT parsed from an iMIP .ics calendar payload.
 type Event struct {
-	UID            string      `json:"uid"`
-	RecurrenceID   string      `json:"recurrence_id,omitempty"`
-	RRule          string      `json:"rrule,omitempty"`
-	TZID           string      `json:"tzid,omitempty"`
-	ExDates        []time.Time `json:"exdates,omitempty"`
-	Sequence       int         `json:"sequence"`
-	Method         string      `json:"method"`
-	Summary        string      `json:"summary"`
-	Description    string      `json:"description,omitempty"`
-	Location       string      `json:"location,omitempty"`
-	MeetingURL     string      `json:"meeting_url,omitempty"`
-	OrganizerEmail string      `json:"organizer_email"`
-	Attendees      []string    `json:"attendees,omitempty"`
-	StartUTC       time.Time   `json:"start_utc"`
-	EndUTC         time.Time   `json:"end_utc"`
-	RawICS         string      `json:"raw_ics,omitempty"`
+	UID            string            `json:"uid"`
+	RecurrenceID   string            `json:"recurrence_id,omitempty"`
+	RRule          string            `json:"rrule,omitempty"`
+	TZID           string            `json:"tzid,omitempty"`
+	ExDates        []time.Time       `json:"exdates,omitempty"`
+	Sequence       int               `json:"sequence"`
+	Method         string            `json:"method"`
+	Summary        string            `json:"summary"`
+	Description    string            `json:"description,omitempty"`
+	Location       string            `json:"location,omitempty"`
+	MeetingURL     string            `json:"meeting_url,omitempty"`
+	OrganizerEmail string            `json:"organizer_email"`
+	Attendees      []string          `json:"attendees,omitempty"`
+	AttendeeRoles  map[string]string `json:"attendee_roles,omitempty"`
+	StartUTC       time.Time         `json:"start_utc"`
+	EndUTC         time.Time         `json:"end_utc"`
+	RawICS         string            `json:"raw_ics,omitempty"`
 }
 
 // InstanceKey uniquely identifies a single event or a specific recurring-series exception.
@@ -52,6 +53,15 @@ func (e Event) InstanceKey() string {
 		return strings.TrimSpace(e.UID) + "#" + strings.TrimSpace(e.RecurrenceID)
 	}
 	return strings.TrimSpace(e.UID)
+}
+
+// IsOptionalAttendee reports whether email is listed with ROLE=OPT-PARTICIPANT on this VEVENT.
+func (e Event) IsOptionalAttendee(email string) bool {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" || len(e.AttendeeRoles) == 0 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(e.AttendeeRoles[norm]), "OPT-PARTICIPANT")
 }
 
 // ParseICS extracts the primary VEVENT and calendar METHOD from an RFC 5545 / RFC 6047 .ics string.
@@ -140,6 +150,12 @@ func ParseICS(raw string) (Event, error) {
 				if _, dup := seenAtt[addr]; !dup {
 					seenAtt[addr] = struct{}{}
 					ev.Attendees = append(ev.Attendees, addr)
+				}
+				if role := strings.ToUpper(strings.TrimSpace(params["ROLE"])); role != "" {
+					if ev.AttendeeRoles == nil {
+						ev.AttendeeRoles = make(map[string]string)
+					}
+					ev.AttendeeRoles[addr] = role
 				}
 			}
 		case "DTSTART":
