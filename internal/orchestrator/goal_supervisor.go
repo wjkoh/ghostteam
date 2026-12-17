@@ -17,13 +17,15 @@ import (
 )
 
 type SupervisorResult struct {
-	GoalsWorked     int
-	PromptedForGoal bool
-	QueuedApprovals int
-	CompiledPatches int
-	BookCommits     int
-	PromotedGoals   int
-	GroupDigests    int
+	GoalsWorked       int
+	PromptedForGoal   bool
+	QueuedApprovals   int
+	CompiledPatches   int
+	BookCommits       int
+	PromotedGoals     int
+	GroupDigests      int
+	AutonomousPRs     int
+	DecisionProposals int
 }
 
 // RunSupervisorTick executes one 24/7 autonomous goal-seeking cycle across bounded parallel role workers
@@ -56,6 +58,16 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		res.CompiledPatches += compiled
 	} else if !errors.Is(dErr, policy.ErrSystemPaused) {
 		o.log.Warn("passive group digest sweep error", "err", dErr)
+	}
+
+	// Step 0c: Change-triggered Autonomous Multi-Persona Self-Improvement Loop (default 4h cadence, max 2 PRs/day).
+	// Skips immediately at $0 LLM spend when no new Master Book commits, runtime errors, or team notes exist.
+	if sRes, sErr := o.RunAutonomousSelfImprovement(ctx, now); sErr == nil {
+		res.AutonomousPRs = sRes.DispatchedPRs
+		res.DecisionProposals = sRes.DecisionCards
+		res.QueuedApprovals += sRes.DecisionCards
+	} else if !errors.Is(sErr, policy.ErrSystemPaused) {
+		o.log.Warn("autonomous self-improvement loop error", "err", sErr)
 	}
 
 	// Ensure open /board gap tickets are represented in the persistent goal queue.

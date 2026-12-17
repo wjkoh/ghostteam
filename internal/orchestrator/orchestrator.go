@@ -44,6 +44,7 @@ type Orchestrator struct {
 	gate          DecisionGate
 	synth         Synthesizer
 	compiler      KnowledgeCompiler
+	selfImprove   SelfImprovementPanel
 	agentLoop     AgentLoopRunner
 	mcp           *mcp.Registry
 	telemetry     *telemetry.Collector
@@ -70,6 +71,7 @@ type Dependencies struct {
 	Gate            DecisionGate
 	Synthesizer     Synthesizer
 	Compiler        KnowledgeCompiler
+	SelfImprove     SelfImprovementPanel
 	AgentLoop       AgentLoopRunner
 	MCPRegistry     *mcp.Registry
 	Telemetry       *telemetry.Collector
@@ -126,6 +128,7 @@ func New(deps Dependencies) *Orchestrator {
 		gate:          gate,
 		synth:         synth,
 		compiler:      compiler,
+		selfImprove:   deps.SelfImprove,
 		agentLoop:     deps.AgentLoop,
 		mcp:           deps.MCPRegistry,
 		telemetry:     deps.Telemetry,

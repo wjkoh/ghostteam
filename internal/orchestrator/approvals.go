@@ -292,6 +292,10 @@ func (o *Orchestrator) ReviewOutreachApprovalWithMention(ctx context.Context, ap
 		if err := o.executeBookPatchApproval(ctx, apr, actorID); err != nil {
 			return apr, err
 		}
+	case status == "approved" && apr.Kind == "self_improve_pr":
+		if err := o.executeSelfImproveApproval(ctx, apr, actorID); err != nil {
+			return rollbackPending(err)
+		}
 	}
 	return apr, nil
 }

@@ -226,6 +226,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	var gate orchestrator.DecisionGate
 	var synth orchestrator.Synthesizer
 	var compiler orchestrator.KnowledgeCompiler
+	var selfImprove orchestrator.SelfImprovementPanel
 	var agentLoop orchestrator.AgentLoopRunner
 	vCfg := vertex.ConfigFromEnv()
 	if vCfg.Enabled() {
@@ -233,7 +234,9 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		vClient.SetTelemetry(col, logger)
 		gate = vertex.NewDecisionGate(vClient)
 		synth = vertex.NewSynthesizer(vClient, wl.GhostbookURL)
-		compiler = vertex.NewCompiler(vClient)
+		comp := vertex.NewCompiler(vClient)
+		compiler = comp
+		selfImprove = comp
 		agentLoop = vertex.NewAgentRunner(vClient)
 		logger.Info("vertex ai adapters enabled",
 			"vertex_project", vCfg.VertexProject,
@@ -312,6 +315,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		Gate:            gate,
 		Synthesizer:     synth,
 		Compiler:        compiler,
+		SelfImprove:     selfImprove,
 		AgentLoop:       agentLoop,
 		MCPRegistry:     mcpRegistry,
 		Telemetry:       col,
@@ -649,9 +653,9 @@ func runGoalSupervisor(stopCtx, workCtx context.Context, orch *orchestrator.Orch
 				log.Warn("goal supervisor tick error", "err", err)
 			}
 		} else {
-			summary := fmt.Sprintf("goals=%d patches=%d digests=%d commits=%d", res.GoalsWorked, res.CompiledPatches, res.GroupDigests, res.BookCommits)
+			summary := fmt.Sprintf("goals=%d patches=%d digests=%d commits=%d auto_prs=%d decisions=%d", res.GoalsWorked, res.CompiledPatches, res.GroupDigests, res.BookCommits, res.AutonomousPRs, res.DecisionProposals)
 			col.RecordSupervisorTick(summary)
-			if res.GoalsWorked > 0 || res.PromptedForGoal || res.QueuedApprovals > 0 || res.CompiledPatches > 0 || res.BookCommits > 0 || res.PromotedGoals > 0 || res.GroupDigests > 0 {
+			if res.GoalsWorked > 0 || res.PromptedForGoal || res.QueuedApprovals > 0 || res.CompiledPatches > 0 || res.BookCommits > 0 || res.PromotedGoals > 0 || res.GroupDigests > 0 || res.AutonomousPRs > 0 || res.DecisionProposals > 0 {
 				log.Info("goal supervisor tick complete",
 					"goals_worked", res.GoalsWorked,
 					"prompted_for_goal", res.PromptedForGoal,
@@ -660,6 +664,8 @@ func runGoalSupervisor(stopCtx, workCtx context.Context, orch *orchestrator.Orch
 					"book_commits", res.BookCommits,
 					"promoted_goals", res.PromotedGoals,
 					"group_digests", res.GroupDigests,
+					"autonomous_prs", res.AutonomousPRs,
+					"decision_proposals", res.DecisionProposals,
 				)
 			}
 		}

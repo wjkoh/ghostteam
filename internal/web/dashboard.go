@@ -491,6 +491,8 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		kindLabel = "Group Recap"
 	case "book_patch":
 		kindLabel = "Master Book Patch"
+	case "self_improve_pr":
+		kindLabel = "Self-Improve PR Proposal"
 	case "conflict_escalation":
 		kindLabel = "Conflict Halt"
 	case "opinion_reconciliation":
@@ -534,6 +536,22 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 			}
 		}
 	}
+	if a.Kind == "self_improve_pr" && a.MetadataJSON != "" {
+		var meta struct {
+			Repo      string  `json:"repo"`
+			AvgScore  float64 `json:"avg_score"`
+			Rationale string  `json:"rationale"`
+		}
+		if json.Unmarshal([]byte(a.MetadataJSON), &meta) == nil {
+			if meta.Repo != "" {
+				recipient = "Repo: " + meta.Repo
+			}
+			rationale = strings.TrimSpace(meta.Rationale)
+			if meta.AvgScore > 0 {
+				relLabel = fmt.Sprintf("panel avg=%.2f", meta.AvgScore)
+			}
+		}
+	}
 	var recTopic, recChap, posA, srcA, posB, srcB string
 	if a.Kind == "opinion_reconciliation" {
 		var meta orchestrator.OpinionReconciliationMeta
@@ -565,7 +583,7 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 		DecisionReason: a.DecisionReason,
 		CreatedLabel:   a.CreatedAt.In(loc).Format("Jan 02, 3:04 PM MST"),
 		DecidedLabel:   decidedLabel,
-		Editable:       a.Kind == "proactive_dm" || a.Kind == "group_post" || a.Kind == "opinion_reconciliation",
+		Editable:       a.Kind == "proactive_dm" || a.Kind == "group_post" || a.Kind == "opinion_reconciliation" || a.Kind == "self_improve_pr",
 		ShowOptions:    a.Kind == "proactive_dm",
 		IsGroupPost:    a.Kind == "group_post",
 		IsReconcile:    a.Kind == "opinion_reconciliation",

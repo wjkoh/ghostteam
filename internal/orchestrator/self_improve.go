@@ -1,0 +1,572 @@
+package orchestrator
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/wjkoh/ghostteam/internal/cloudrun"
+	"github.com/wjkoh/ghostteam/internal/ghostbook"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/store"
+)
+
+const (
+	selfImproveLastRunKey         = "self_improve_last_run_at"
+	selfImproveLastFingerprintKey = "self_improve_last_fingerprint"
+	selfImproveDailyCountPrefix   = "self_improve_prs_day:"
+)
+
+// SelfImproveResult summarizes one autonomous multi-persona self-improvement evaluation cycle.
+type SelfImproveResult struct {
+	SkippedIdle        bool
+	ProposalsEvaluated int
+	DispatchedPRs      int
+	DecisionCards      int
+	DroppedSilent      int
+}
+
+func (o *Orchestrator) selfImprovePanel() SelfImprovementPanel {
+	if o.selfImprove != nil {
+		return o.selfImprove
+	}
+	if p, ok := o.compiler.(SelfImprovementPanel); ok {
+		return p
+	}
+	return nil
+}
+
+// RunAutonomousSelfImprovement runs on a bounded cadence (default 4h) inside the 24/7 supervisor.
+// It is strictly change-triggered: if no new Master Book commits, no new runtime errors, and no new
+// substantive meeting/group updates occurred since the last cycle, it exits immediately with $0 LLM spend
+// and zero PRs (even for multiple days). Candidate proposals are critiqued by four personas and routed
+// strictly by calibrated threshold (autonomous PR, team decision card, or silent drop).
+func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now time.Time) (SelfImproveResult, error) {
+	var res SelfImproveResult
+	if paused, err := o.store.IsPaused(ctx); err != nil {
+		return res, err
+	} else if paused {
+		return res, policy.ErrSystemPaused
+	}
+	if len(o.wl.SelfImproveRepos) == 0 {
+		return res, nil
+	}
+	panel := o.selfImprovePanel()
+	if panel == nil {
+		return res, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	intervalHours := o.wl.SelfImproveIntervalHours
+	if intervalHours <= 0 {
+		intervalHours = 4
+	}
+	if rawLast, ok, err := o.store.GetRuntimeValue(ctx, selfImproveLastRunKey); err == nil && ok && rawLast != "" {
+		if lastRun, pErr := time.Parse(time.RFC3339, rawLast); pErr == nil {
+			if now.Sub(lastRun) < time.Duration(intervalHours)*time.Hour {
+				res.SkippedIdle = true
+				return res, nil
+			}
+		}
+	}
+
+	// Build deterministic change-triggered signal fingerprint BEFORE making any LLM calls.
+	fingerprint, recentBookDiffs, bookTOC, recentErrors, recentNotes, openTickets := o.collectSelfImproveSignals(ctx)
+	if prevFP, ok, err := o.store.GetRuntimeValue(ctx, selfImproveLastFingerprintKey); err == nil && ok && prevFP == fingerprint {
+		_ = o.store.SetRuntimeValue(ctx, selfImproveLastRunKey, now.UTC().Format(time.RFC3339))
+		res.SkippedIdle = true
+		return res, nil
+	}
+
+	// Mark run timestamp and fingerprint once we actually inspect fresh signals so we never loop on stale state.
+	_ = o.store.SetRuntimeValue(ctx, selfImproveLastRunKey, now.UTC().Format(time.RFC3339))
+	_ = o.store.SetRuntimeValue(ctx, selfImproveLastFingerprintKey, fingerprint)
+
+	// Require at least one concrete fresh signal (Master Book update, runtime error, or recent working-memory note).
+	if strings.TrimSpace(recentBookDiffs) == "" && strings.TrimSpace(recentErrors) == "" && strings.TrimSpace(recentNotes) == "" {
+		res.SkippedIdle = true
+		return res, nil
+	}
+
+	previousProposals := o.recentSelfImproveHistory(ctx)
+	proposals, err := panel.DiscoverImprovements(ctx, SelfImproveDiscoveryRequest{
+		AllowedRepos:     append([]string(nil), o.wl.SelfImproveRepos...),
+		RecentBookDiffs:  recentBookDiffs,
+		BookTOC:          bookTOC,
+		RecentErrors:     recentErrors,
+		RecentNotes:      recentNotes,
+		OpenTickets:      openTickets,
+		PreviousProposal: previousProposals,
+	})
+	if err != nil {
+		return res, err
+	}
+	if len(proposals) == 0 {
+		return res, nil
+	}
+	if len(proposals) > 3 {
+		proposals = proposals[:3]
+	}
+
+	minScore := o.wl.SelfImproveMinScore
+	if minScore <= 0 || minScore > 1 {
+		minScore = 0.85
+	}
+	maxPRsPerDay := o.wl.SelfImproveMaxPRsPerDay
+	if maxPRsPerDay <= 0 {
+		maxPRsPerDay = 2
+	}
+	dayKey := selfImproveDailyCountPrefix + now.UTC().Format("2006-01-02")
+	prsToday := 0
+	if rawCount, ok, _ := o.store.GetRuntimeValue(ctx, dayKey); ok {
+		prsToday, _ = strconv.Atoi(strings.TrimSpace(rawCount))
+	}
+
+	var primaryAdminID int64
+	if admins := o.wl.AdminUsers(); len(admins) > 0 {
+		primaryAdminID = admins[0].TelegramID
+	}
+
+	for _, prop := range proposals {
+		repo := strings.TrimSpace(prop.Repo)
+		title := strings.TrimSpace(prop.Title)
+		if repo == "" || title == "" || !o.isAllowedSelfImproveRepo(repo) {
+			continue
+		}
+		propHash := selfImproveProposalKey(repo, title)
+		if seen, ok, _ := o.store.GetRuntimeValue(ctx, propHash); ok && seen != "" {
+			continue
+		}
+
+		eval, eErr := panel.EvaluateProposal(ctx, prop, bookTOC)
+		if eErr != nil {
+			o.log.Warn("self-improve persona evaluation failed", "repo", repo, "title", title, "err", eErr)
+			continue
+		}
+		eval = normalizePersonaEvaluation(eval, prop)
+		res.ProposalsEvaluated++
+		scorecard := formatPersonaScorecard(eval)
+
+		// 1. Vetoed or low-value proposal -> drop silently into private working memory so it is never repeated.
+		productScore := personaScore(eval.Reviews, "product_value", eval.AvgScore)
+		if eval.Vetoed || (eval.MinScore < 0.80 && !(productScore >= minScore && eval.NeedsHumanDecision)) {
+			_ = o.store.SetRuntimeValue(ctx, propHash, "dropped:"+now.UTC().Format(time.RFC3339))
+			if _, nErr := o.store.CreatePrivateNote(ctx, store.PrivateNote{
+				OwnerUserID: primaryAdminID,
+				SourceKind:  "self_improve_rejected",
+				SourceRef:   repo + ":" + truncateRunes(title, 60),
+				Sensitivity: "working_draft",
+				Content:     fmt.Sprintf("[Dropped %s] %s (min=%.2f avg=%.2f veto=%v %s)\n%s", repo, title, eval.MinScore, eval.AvgScore, eval.Vetoed, eval.VetoReason, scorecard),
+			}); nErr != nil {
+				o.log.Warn("failed to save rejected self-improve note", "err", nErr)
+			}
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				ActorID:    primaryAdminID,
+				EventType:  "self_improve_dropped",
+				BeforeText: fmt.Sprintf("%s: %s", repo, title),
+				AfterText:  scorecard,
+				Decision:   fmt.Sprintf("dropped:min=%.2f,veto=%v", eval.MinScore, eval.Vetoed),
+			})
+			res.DroppedSilent++
+			continue
+		}
+
+		// 2. High product value with strategic ambiguity or persona split -> ask team decision via Approval Inbox.
+		if eval.NeedsHumanDecision || eval.MinScore < minScore {
+			question := strings.TrimSpace(eval.DecisionQuestion)
+			if question == "" {
+				question = fmt.Sprintf("[%s] %s 제안을 진행할지 방향 확인이 필요합니다.\n\n배경: %s\n\n검토 요약: %s", repo, title, truncateRunes(prop.ProblemEvidence, 160), truncateRunes(eval.Summary, 160))
+			}
+			opts := sanitizeOptions(eval.DecisionOptions)
+			if len(opts) < 2 {
+				opts = []string{"PR 진행 승인", "보류 후 추후 논의", "진행하지 않음"}
+			}
+			metaBytes, _ := json.Marshal(ProactiveDMMeta{
+				Options:        opts,
+				Rationale:      fmt.Sprintf("Multi-persona panel split or strategic call on %s (min=%.2f avg=%.2f). %s", repo, eval.MinScore, eval.AvgScore, truncateRunes(eval.Summary, 180)),
+				RelevanceScore: eval.AvgScore,
+				SourceKind:     "self_improve_decision",
+				ShareTitle:     fmt.Sprintf("[%s] %s", repo, title),
+			})
+			aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
+				Kind:         "proactive_dm",
+				TargetUserID: primaryAdminID,
+				TicketID:     "improve:" + repo,
+				Body:         question,
+				MetadataJSON: string(metaBytes),
+			})
+			if aErr == nil {
+				_ = o.store.SetRuntimeValue(ctx, propHash, "decision:"+aprID)
+				o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Self-Improve Decision (%s)", repo), truncateRunes(title, 100))
+				_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+					ActorID:    primaryAdminID,
+					EventType:  "self_improve_decision_queued",
+					BeforeText: fmt.Sprintf("%s: %s", repo, title),
+					AfterText:  scorecard,
+					Decision:   "queued:" + aprID,
+				})
+				res.DecisionCards++
+			}
+			continue
+		}
+
+		// 3. Unanimous high-confidence consensus (>= minScore across all 4 personas, zero vetoes, no ambiguity):
+		// In early approval-gated mode (self_improve_require_approval: true), queue a reviewable PR proposal card
+		// on the Approval Inbox first; otherwise dispatch Cloud Run worker autonomously (bounded by daily PR cap).
+		if prsToday >= maxPRsPerDay || o.cloudrun == nil {
+			o.log.Info("self-improve PR deferred by daily cap or worker availability",
+				"repo", repo, "title", title, "prs_today", prsToday, "cap", maxPRsPerDay)
+			continue
+		}
+		if o.wl.SelfImproveRequireApproval {
+			prMeta, _ := json.Marshal(selfImprovePRMeta{
+				Repo:          repo,
+				Title:         title,
+				TriggerSource: prop.TriggerSource,
+				MinScore:      eval.MinScore,
+				AvgScore:      eval.AvgScore,
+				Scorecard:     scorecard,
+				Rationale:     fmt.Sprintf("4-persona consensus (min %.2f, avg %.2f) on %s triggered by %s.\n%s", eval.MinScore, eval.AvgScore, repo, prop.TriggerSource, scorecard),
+			})
+			draftSpec := fmt.Sprintf("Repo: %s\nTitle: %s\nTrigger: %s\n\nEvidence:\n%s\n\nProposed Change:\n%s\n\n4-Persona Scorecard (min %.2f, avg %.2f):\n%s",
+				repo, title, prop.TriggerSource, prop.ProblemEvidence, prop.ProposedChange, eval.MinScore, eval.AvgScore, scorecard)
+			aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
+				Kind:         "self_improve_pr",
+				TargetUserID: primaryAdminID,
+				TicketID:     "improve:" + repo,
+				Body:         draftSpec,
+				MetadataJSON: string(prMeta),
+			})
+			if aErr == nil {
+				_ = o.store.SetRuntimeValue(ctx, propHash, "queued_pr:"+aprID)
+				o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("PR Proposal (%s)", repo), truncateRunes(title, 100))
+				_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+					ActorID:    primaryAdminID,
+					EventType:  "self_improve_pr_queued",
+					BeforeText: fmt.Sprintf("%s: %s", repo, title),
+					AfterText:  scorecard,
+					Decision:   "queued:" + aprID,
+				})
+				res.DecisionCards++
+			}
+			continue
+		}
+		exec, dErr := o.dispatchAutonomousImprovePR(ctx, repo, prop, eval, scorecard)
+		if dErr != nil {
+			o.log.Warn("autonomous self-improve cloudrun dispatch failed", "repo", repo, "title", title, "err", dErr)
+			continue
+		}
+		prsToday++
+		_ = o.store.SetRuntimeValue(ctx, dayKey, strconv.Itoa(prsToday))
+		_ = o.store.SetRuntimeValue(ctx, propHash, "dispatched:"+exec.TaskID)
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			ActorID:    primaryAdminID,
+			EventType:  "self_improve_pr_dispatched",
+			BeforeText: fmt.Sprintf("%s: %s", repo, title),
+			AfterText:  fmt.Sprintf("task=%s exec=%s\n%s", exec.TaskID, exec.Name, scorecard),
+			Decision:   fmt.Sprintf("dispatched:min=%.2f,avg=%.2f", eval.MinScore, eval.AvgScore),
+		})
+		o.notifyAdminsHTML(ctx, fmt.Sprintf(
+			"<b>Autonomous PR Dispatched</b>\n<i>Trigger: %s</i>\n\n<code>%s</code>\n• <b>%s</b>\n• Panel consensus: min %.2f, avg %.2f\n• Worker execution: <code>%s</code>",
+			html.EscapeString(prop.TriggerSource),
+			html.EscapeString(repo),
+			html.EscapeString(title),
+			eval.MinScore,
+			eval.AvgScore,
+			html.EscapeString(exec.TaskID),
+		))
+		res.DispatchedPRs++
+	}
+
+	return res, nil
+}
+
+func (o *Orchestrator) collectSelfImproveSignals(ctx context.Context) (fingerprint, recentBookDiffs, bookTOC, recentErrors, recentNotes, openTickets string) {
+	var fpParts []string
+
+	// 1. Master Book latest commit SHA and recent diffs.
+	if o.book != nil {
+		if toc, err := o.book.TableOfContents(ctx); err == nil {
+			bookTOC = truncateRunes(strings.TrimSpace(toc), 3500)
+		}
+		if watcher, ok := o.book.(ghostbook.BookWatcher); ok {
+			if commits, err := watcher.ListRecentChanges(ctx, 5); err == nil && len(commits) > 0 {
+				fpParts = append(fpParts, "book:"+commits[0].CommitSHA)
+				var b strings.Builder
+				for i, c := range commits {
+					if i >= 3 {
+						break
+					}
+					fmt.Fprintf(&b, "- [%s] %s (%s)\n", c.CommitSHA, c.CommitMessage, strings.Join(c.FilesChanged, ", "))
+				}
+				recentBookDiffs = b.String()
+			}
+		}
+	}
+
+	// 2. Runtime telemetry errors since startup.
+	if o.telemetry != nil {
+		snap := o.telemetry.Snapshot()
+		totalErrs := snap.Counters.LLMErrors + snap.Counters.ToolErrors + snap.Counters.HTTPErrors
+		if totalErrs > 0 || len(snap.RecentErrors) > 0 {
+			lastErrTS := ""
+			if len(snap.RecentErrors) > 0 {
+				lastErrTS = snap.RecentErrors[0].Time
+			}
+			fpParts = append(fpParts, fmt.Sprintf("err:%d:%s", totalErrs, lastErrTS))
+			var eb strings.Builder
+			for i, e := range snap.RecentErrors {
+				if i >= 8 {
+					break
+				}
+				fmt.Fprintf(&eb, "- [%s] %s: %s\n", e.Level, e.Time, truncateRunes(e.Msg, 180))
+			}
+			recentErrors = eb.String()
+		}
+	}
+
+	// 3. Recent substantive working notes (group digests, meeting notes, rejection feedback).
+	var adminID int64
+	if admins := o.wl.AdminUsers(); len(admins) > 0 {
+		adminID = admins[0].TelegramID
+	}
+	if notes, err := o.store.ListPrivateNotesForUser(ctx, adminID, true, 8); err == nil && len(notes) > 0 {
+		var nb strings.Builder
+		var latestNoteTS string
+		for _, n := range notes {
+			if n.SourceKind == "self_improve_rejected" {
+				continue
+			}
+			if latestNoteTS == "" {
+				latestNoteTS = n.UpdatedAt.UTC().Format(time.RFC3339)
+			}
+			fmt.Fprintf(&nb, "- [%s] %s\n", n.SourceKind, truncateRunes(n.Content, 240))
+		}
+		if latestNoteTS != "" {
+			fpParts = append(fpParts, "note:"+latestNoteTS)
+		}
+		recentNotes = nb.String()
+	}
+
+	// 4. Open /board gap tickets.
+	if tickets, err := o.store.ListAllTickets(ctx); err == nil {
+		var tb strings.Builder
+		for _, t := range tickets {
+			if t.Status == "resolved" {
+				continue
+			}
+			fmt.Fprintf(&tb, "- [%s] (%s): %s\n", t.ID, t.Chapter, t.Title)
+		}
+		openTickets = tb.String()
+	}
+
+	if len(fpParts) == 0 {
+		fingerprint = "idle:empty"
+	} else {
+		sum := sha256.Sum256([]byte(strings.Join(fpParts, "|")))
+		fingerprint = hex.EncodeToString(sum[:12])
+	}
+	return fingerprint, recentBookDiffs, bookTOC, recentErrors, recentNotes, openTickets
+}
+
+func (o *Orchestrator) recentSelfImproveHistory(ctx context.Context) string {
+	var adminID int64
+	if admins := o.wl.AdminUsers(); len(admins) > 0 {
+		adminID = admins[0].TelegramID
+	}
+	notes, err := o.store.ListPrivateNotesForUser(ctx, adminID, true, 20)
+	if err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, n := range notes {
+		if n.SourceKind == "self_improve_rejected" {
+			fmt.Fprintf(&b, "- %s\n", truncateRunes(n.Content, 160))
+		}
+	}
+	return b.String()
+}
+
+func (o *Orchestrator) isAllowedSelfImproveRepo(repo string) bool {
+	for _, allowed := range o.wl.SelfImproveRepos {
+		if strings.EqualFold(strings.TrimSpace(allowed), strings.TrimSpace(repo)) {
+			return true
+		}
+	}
+	return false
+}
+
+func selfImproveProposalKey(repo, title string) string {
+	norm := strings.ToLower(strings.TrimSpace(repo) + "|" + strings.TrimSpace(title))
+	sum := sha256.Sum256([]byte(norm))
+	return "self_improve_seen:" + hex.EncodeToString(sum[:8])
+}
+
+func normalizePersonaEvaluation(eval PersonaPanelEvaluation, prop ImprovementProposal) PersonaPanelEvaluation {
+	if len(eval.Reviews) == 0 {
+		eval.Vetoed = true
+		eval.VetoReason = "missing persona reviews"
+		return eval
+	}
+	minS := 1.0
+	var sum float64
+	vetoed := eval.Vetoed
+	vetoReason := strings.TrimSpace(eval.VetoReason)
+	needsHuman := eval.NeedsHumanDecision || prop.NeedsHumanDecision
+	for i := range eval.Reviews {
+		r := &eval.Reviews[i]
+		if r.Score < 0 {
+			r.Score = 0
+		}
+		if r.Score > 1 {
+			r.Score = 1
+		}
+		if r.Score < minS {
+			minS = r.Score
+		}
+		sum += r.Score
+		if r.Veto {
+			vetoed = true
+			if vetoReason == "" {
+				vetoReason = fmt.Sprintf("%s vetoed: %s", r.Persona, truncateRunes(r.Critique, 120))
+			}
+		}
+		if r.NeedsHumanDecision {
+			needsHuman = true
+		}
+	}
+	eval.MinScore = minS
+	eval.AvgScore = sum / float64(len(eval.Reviews))
+	eval.Vetoed = vetoed
+	eval.VetoReason = vetoReason
+	eval.NeedsHumanDecision = needsHuman
+	return eval
+}
+
+func personaScore(reviews []PersonaReview, name string, fallback float64) float64 {
+	for _, r := range reviews {
+		if strings.EqualFold(strings.TrimSpace(r.Persona), name) {
+			return r.Score
+		}
+	}
+	return fallback
+}
+
+func formatPersonaScorecard(eval PersonaPanelEvaluation) string {
+	var b strings.Builder
+	for _, r := range eval.Reviews {
+		flag := ""
+		if r.Veto {
+			flag = " [VETO]"
+		} else if r.NeedsHumanDecision {
+			flag = " [NEEDS_HUMAN]"
+		}
+		fmt.Fprintf(&b, "- %s: %.2f%s — %s\n", r.Persona, r.Score, flag, truncateRunes(strings.TrimSpace(r.Critique), 140))
+	}
+	return strings.TrimSpace(b.String())
+}
+
+type selfImprovePRMeta struct {
+	Repo          string  `json:"repo"`
+	Title         string  `json:"title"`
+	TriggerSource string  `json:"trigger_source"`
+	MinScore      float64 `json:"min_score"`
+	AvgScore      float64 `json:"avg_score"`
+	Scorecard     string  `json:"scorecard"`
+	Rationale     string  `json:"rationale"`
+}
+
+func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store.Approval, adminID int64) error {
+	if o.cloudrun == nil {
+		return fmt.Errorf("cloudrun worker not configured")
+	}
+	var meta selfImprovePRMeta
+	_ = json.Unmarshal([]byte(apr.MetadataJSON), &meta)
+	repo := strings.TrimSpace(meta.Repo)
+	if repo == "" || !o.isAllowedSelfImproveRepo(repo) {
+		return fmt.Errorf("repository %q is not in self_improve_repos", repo)
+	}
+	branchName := fmt.Sprintf("agent/approved-%d", time.Now().UTC().Unix())
+	taskPrompt := fmt.Sprintf(
+		"Admin-approved self-improvement PR for repository https://github.com/%s.git.\n\n%s\n\n"+
+			"STRICT RULES:\n"+
+			"1) Shallow-clone https://x-access-token:${GITHUB_TOKEN}@github.com/%s.git into /workspace/repo.\n"+
+			"2) Create feature branch %s (NEVER commit or push to main).\n"+
+			"3) Implement the approved change cleanly with full unit tests and zero real PII, emails, tokens, or organization names.\n"+
+			"4) Run full repository verification and verify green.\n"+
+			"5) Push branch %s and open a GitHub Pull Request including the scorecard and test output in the PR body.",
+		repo, strings.TrimSpace(apr.Body), repo, branchName, branchName,
+	)
+	payload, _ := json.Marshal(map[string]any{
+		"repo":      repo,
+		"branch":    branchName,
+		"task":      taskPrompt,
+		"max_turns": 24,
+	})
+	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+		Kind:        "agent_task",
+		PayloadJSON: string(payload),
+	})
+	if err != nil {
+		return err
+	}
+	dayKey := selfImproveDailyCountPrefix + time.Now().UTC().Format("2006-01-02")
+	prsToday := 0
+	if rawCount, ok, _ := o.store.GetRuntimeValue(ctx, dayKey); ok {
+		prsToday, _ = strconv.Atoi(strings.TrimSpace(rawCount))
+	}
+	_ = o.store.SetRuntimeValue(ctx, dayKey, strconv.Itoa(prsToday+1))
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:    adminID,
+		EventType:  "self_improve_pr_dispatched",
+		BeforeText: fmt.Sprintf("%s: %s", repo, meta.Title),
+		AfterText:  fmt.Sprintf("approved=%s task=%s exec=%s", apr.ID, exec.TaskID, exec.Name),
+		Decision:   "approved_and_dispatched",
+	})
+	o.notifyAdminsHTML(ctx, fmt.Sprintf(
+		"<b>Approved PR Worker Dispatched</b>\n<i>Trigger: %s</i>\n\n<code>%s</code>\n• <b>%s</b>\n• Worker execution: <code>%s</code>",
+		html.EscapeString(meta.TriggerSource),
+		html.EscapeString(repo),
+		html.EscapeString(meta.Title),
+		html.EscapeString(exec.TaskID),
+	))
+	return nil
+}
+
+func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo string, prop ImprovementProposal, eval PersonaPanelEvaluation, scorecard string) (cloudrun.Execution, error) {
+	branchName := fmt.Sprintf("agent/auto-%d", time.Now().UTC().Unix())
+	taskPrompt := fmt.Sprintf(
+		"Autonomous multi-persona self-improvement PR for repository https://github.com/%s.git.\n"+
+			"Title: %s\n"+
+			"Trigger source: %s\n"+
+			"Evidence: %s\n"+
+			"Proposed change: %s\n\n"+
+			"Multi-Persona Panel Scorecard (min=%.2f, avg=%.2f):\n%s\n\n"+
+			"STRICT RULES:\n"+
+			"1) Shallow-clone https://x-access-token:${GITHUB_TOKEN}@github.com/%s.git into /workspace/repo.\n"+
+			"2) Create feature branch %s (NEVER commit or push to main).\n"+
+			"3) Implement the change cleanly with full unit tests and zero real PII, emails, tokens, or organization names.\n"+
+			"4) Run full repository verification (go vet, go test -race, static build or repo verify scripts) and verify green.\n"+
+			"5) Push branch %s and open a GitHub Pull Request including the multi-persona scorecard and test output in the PR body.",
+		repo, prop.Title, prop.TriggerSource, prop.ProblemEvidence, prop.ProposedChange,
+		eval.MinScore, eval.AvgScore, scorecard, repo, branchName, branchName,
+	)
+	payload, _ := json.Marshal(map[string]any{
+		"repo":      repo,
+		"branch":    branchName,
+		"task":      taskPrompt,
+		"max_turns": 24,
+	})
+	return o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+		Kind:        "agent_task",
+		PayloadJSON: string(payload),
+	})
+}

@@ -440,3 +440,53 @@ type CompileMeta struct {
 	Participants []string
 	RawContent   string
 }
+
+// SelfImproveDiscoveryRequest provides fresh, change-triggered evidence to the autonomous discovery loop.
+type SelfImproveDiscoveryRequest struct {
+	AllowedRepos     []string
+	RecentBookDiffs  string
+	BookTOC          string
+	RecentErrors     string
+	RecentNotes      string
+	OpenTickets      string
+	PreviousProposal string
+}
+
+// ImprovementProposal is a concrete code, UX, or reliability improvement candidate for one allowlisted repo.
+type ImprovementProposal struct {
+	Repo               string `json:"repo"`
+	Title              string `json:"title"`
+	ProblemEvidence    string `json:"problem_evidence"`
+	ProposedChange     string `json:"proposed_change"`
+	TriggerSource      string `json:"trigger_source"`
+	Risk               string `json:"risk"` // "low" | "medium" | "high"
+	NeedsHumanDecision bool   `json:"needs_human_decision,omitempty"`
+}
+
+// PersonaReview captures one independent persona's score, critique, and veto judgment.
+type PersonaReview struct {
+	Persona            string  `json:"persona"` // "product_value" | "architect_security" | "simplicity_roi" | "strategic_alignment"
+	Score              float64 `json:"score"`
+	Veto               bool    `json:"veto"`
+	NeedsHumanDecision bool    `json:"needs_human_decision,omitempty"`
+	Critique           string  `json:"critique"`
+}
+
+// PersonaPanelEvaluation aggregates all four persona critiques for deterministic threshold routing.
+type PersonaPanelEvaluation struct {
+	Reviews            []PersonaReview `json:"reviews"`
+	MinScore           float64         `json:"min_score"`
+	AvgScore           float64         `json:"avg_score"`
+	Vetoed             bool            `json:"vetoed"`
+	VetoReason         string          `json:"veto_reason,omitempty"`
+	NeedsHumanDecision bool            `json:"needs_human_decision"`
+	DecisionQuestion   string          `json:"decision_question,omitempty"`
+	DecisionOptions    []string        `json:"decision_options,omitempty"`
+	Summary            string          `json:"summary"`
+}
+
+// SelfImprovementPanel discovers candidate improvements from concrete evidence and scores them across four personas.
+type SelfImprovementPanel interface {
+	DiscoverImprovements(ctx context.Context, req SelfImproveDiscoveryRequest) ([]ImprovementProposal, error)
+	EvaluateProposal(ctx context.Context, proposal ImprovementProposal, bookTOC string) (PersonaPanelEvaluation, error)
+}

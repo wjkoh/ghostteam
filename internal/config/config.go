@@ -41,6 +41,11 @@ type Whitelist struct {
 	AutoPatchMasterBook         bool               `json:"auto_patch_master_book,omitempty"`
 	AutoSendWorkingLevelDMs     bool               `json:"auto_send_working_level_dms,omitempty"`
 	GroupOnlyOutreach           bool               `json:"group_only_outreach,omitempty"`
+	SelfImproveRepos            []string           `json:"self_improve_repos,omitempty"`
+	SelfImproveIntervalHours    int                `json:"self_improve_interval_hours,omitempty"`
+	SelfImproveMaxPRsPerDay     int                `json:"self_improve_max_prs_per_day,omitempty"`
+	SelfImproveMinScore         float64            `json:"self_improve_min_score,omitempty"`
+	SelfImproveRequireApproval  bool               `json:"self_improve_require_approval,omitempty"`
 	SilentGroupChats            []SilentGroupChat  `json:"silent_group_chats"`
 	ApprovalGatedGroups         []GroupChat        `json:"approval_gated_groups,omitempty"`
 	MCPServers                  []mcp.ServerConfig `json:"mcp_servers,omitempty"`
