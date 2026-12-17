@@ -2842,3 +2842,88 @@ func TestCallbackInstantFeedbackOrderingButtonClearAndDedup(t *testing.T) {
 		t.Fatalf("expected duplicate click deduplicated (1 total compile), got %d", compileCalls)
 	}
 }
+
+type movedOrMissingBook struct {
+	fakeBookClient
+	failMissing bool
+}
+
+func (m *movedOrMissingBook) ReadChapter(_ context.Context, slug string) (string, error) {
+	if slug == "appendix-old" {
+		return `{"lifecycle_status":"moved","moved_to_slug":"appendix-live","revision_sha":"old123"}`, nil
+	}
+	if slug == "appendix-live" {
+		return `{"lifecycle_status":"current","revision_sha":"live456","content_markdown":"Old link"}`, nil
+	}
+	return "", errors.New("chapter or revision not found: " + slug)
+}
+
+func (m *movedOrMissingBook) PatchChapter(_ context.Context, slug, msg, content string) error {
+	if m.failMissing && slug == "appendix-missing" {
+		return errors.New("chapter or revision not found: appendix-missing")
+	}
+	return m.fakeBookClient.PatchChapter(context.Background(), slug, msg, content)
+}
+
+func TestAutoPatchFollowsMovedSlugAndSuppressesBrokenApprovalFallback(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.AutoPatchMasterBook = true
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "moved_slug.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	book := &movedOrMissingBook{failMissing: true}
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	comp := &fakeCompiler{
+		res: CompilationResult{
+			BookPatches: []ChapterPatchProposal{
+				{
+					Chapter:  "appendix-old",
+					Risk:     "low",
+					OldText:  "Old link",
+					NewText:  "Fixed link",
+					Summary:  "Fix link via moved slug redirect",
+					Citation: "Link hygiene check",
+				},
+				{
+					Chapter:  "appendix-missing",
+					Risk:     "low",
+					NewText:  "Cannot patch nonexistent chapter",
+					Summary:  "Missing slug should not queue approval",
+					Citation: "Link hygiene check",
+				},
+			},
+		},
+	}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, GhostBook: book, Compiler: comp})
+	ctx := context.Background()
+
+	out, err := orch.CompileAndApply(ctx, "goal", "goal_1", 10001, "Link check", "Check links")
+	if err != nil {
+		t.Fatalf("CompileAndApply: %v", err)
+	}
+	if out.AutoPatched != 1 || out.QueuedPatches != 0 {
+		t.Fatalf("expected 1 auto-patch (redirected) and 0 queued approvals, got %+v", out)
+	}
+	if got := book.patches["appendix-live"]; !strings.Contains(got, "Fixed link") {
+		t.Fatalf("expected moved chapter redirect to patch appendix-live, got %+v", book.patches)
+	}
+	pending, err := st.ListApprovals(ctx, "pending", 10)
+	if err != nil {
+		t.Fatalf("ListApprovals: %v", err)
+	}
+	for _, a := range pending {
+		if a.Kind == "book_patch" {
+			t.Fatalf("unexpected broken book_patch approval queued under AutoPatchMasterBook: %+v", a)
+		}
+	}
+}

@@ -410,9 +410,21 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		sectionURL := o.chapterSectionURL(chapter, newText)
 
 		// Hybrid policy: explicit risk="low" always auto-patches; when AutoPatchMasterBook is enabled in the
-		// team whitelist, non-contradictory high-risk patches also write directly and notify pilot_admin.
+		// team whitelist, non-contradictory patches write directly and notify pilot_admin without gating on approval.
+		// Only unresolved contradictions or opinion conflicts escalate to the Approval Inbox.
 		if o.wl.AutoPatchMasterBook || strings.EqualFold(strings.TrimSpace(patch.Risk), "low") {
 			if err := o.applyPatchToGhostbook(ctx, patch, citation); err != nil {
+				if o.wl.AutoPatchMasterBook {
+					o.log.Warn("compiler auto-patch failed; skipping approval queue under auto_patch_master_book", "chapter", chapter, "err", err)
+					_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+						TicketID:   patch.TicketID,
+						EventType:  "compiler_auto_patch_failed",
+						BeforeText: chapter,
+						AfterText:  truncateRunes(err.Error(), 300),
+						Decision:   "failed:" + chapter,
+					})
+					continue
+				}
 				o.log.Warn("compiler auto-patch failed, queueing approval fallback", "chapter", chapter, "err", err)
 				if qErr := o.queueBookPatchApproval(ctx, patch, citation); qErr == nil {
 					out.QueuedPatches++
@@ -517,14 +529,23 @@ func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterP
 	}
 	if o.book != nil {
 		patched := false
-		if strings.TrimSpace(patch.OldText) != "" {
+		var rawChap string
+		if rc, err := o.book.ReadChapter(ctx, chapter); err == nil {
+			rawChap = rc
+			if moved := extractMovedToSlug(rawChap); moved != "" && moved != chapter {
+				o.log.Info("following moved ghostbook chapter slug", "from", chapter, "to", moved)
+				chapter = moved
+				if rc2, err2 := o.book.ReadChapter(ctx, chapter); err2 == nil {
+					rawChap = rc2
+				}
+			}
+		}
+		if strings.TrimSpace(patch.OldText) != "" && rawChap != "" {
 			// Try surgical replacement when the chapter SHA can be read; otherwise fall back to PatchChapter.
-			if rawChap, err := o.book.ReadChapter(ctx, chapter); err == nil {
-				sha := extractRevisionSHA(rawChap)
-				if sha != "" {
-					if err := o.book.PatchChapterSurgical(ctx, chapter, commitMsg, sha, patch.OldText, citedNew); err == nil {
-						patched = true
-					}
+			sha := extractRevisionSHA(rawChap)
+			if sha != "" {
+				if err := o.book.PatchChapterSurgical(ctx, chapter, commitMsg, sha, patch.OldText, citedNew); err == nil {
+					patched = true
 				}
 			}
 		}
@@ -603,6 +624,19 @@ func extractRevisionSHA(raw string) string {
 		}
 		if strings.TrimSpace(parsed.SHA) != "" {
 			return strings.TrimSpace(parsed.SHA)
+		}
+	}
+	return ""
+}
+
+func extractMovedToSlug(raw string) string {
+	var parsed struct {
+		LifecycleStatus string `json:"lifecycle_status"`
+		MovedToSlug     string `json:"moved_to_slug"`
+	}
+	if json.Unmarshal([]byte(raw), &parsed) == nil {
+		if strings.EqualFold(strings.TrimSpace(parsed.LifecycleStatus), "moved") {
+			return strings.TrimSpace(parsed.MovedToSlug)
 		}
 	}
 	return ""
