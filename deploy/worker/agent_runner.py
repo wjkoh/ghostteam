@@ -169,7 +169,7 @@ def run_playwright_inspect(url: str, screenshot_name: str, result_gcs_uri: str, 
 const { chromium } = require('playwright');
 const fs = require('fs');
 (async () => {
-  const [url, shotPath] = process.argv.slice(2);
+  const [url, shotPath] = process.argv.slice(1);
   const browser = await chromium.launch({ headless: true });
   const errors = [];
   try {
