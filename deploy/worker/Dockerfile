@@ -10,6 +10,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
+RUN mkdir -p /opt/pw && cd /opt/pw && npm init -y >/dev/null 2>&1 && npm install --no-audit --no-fund playwright@1.52.0 >/dev/null 2>&1
+ENV NODE_PATH=/opt/pw/node_modules
+
 WORKDIR /workspace
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY agent_runner.py /usr/local/bin/agent_runner.py
