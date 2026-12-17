@@ -537,6 +537,56 @@ func (s *Synthesizer) ReplyDM(ctx context.Context, req orchestrator.DMReplyReque
 	return truncateRunes(strings.TrimSpace(out), maxChars), nil
 }
 
+// DraftOutreach writes a natural, polite, context-aware Telegram DM draft for a teammate
+// grounded in Master Book context, Scout findings, recent meetings, and prior admin feedback.
+func (s *Synthesizer) DraftOutreach(ctx context.Context, req orchestrator.OutreachDraftRequest, maxChars int) (string, error) {
+	if s.client == nil {
+		return "", ErrNotConfigured
+	}
+	if maxChars <= 0 {
+		maxChars = 200
+	}
+	sysPrompt := fmt.Sprintf(
+		"You are drafting a short, natural, polite Telegram DM from an internal AI project assistant to a teammate. "+
+			"Match the exact language of the question (natural Korean business etiquette with proper honorifics when Korean; crisp executive English when English). "+
+			"Rules: "+
+			"1) Open warmly with the recipient's honorific (e.g. '안녕하세요, OO 과장님/소장님.'). "+
+			"2) Give brief context showing we already reviewed existing project notes, then ask ONE crisp, concrete question. "+
+			"3) End with a light, low-friction invitation to reply briefly by text or voice note. "+
+			"4) NEVER include internal ticket codes like [T1-001], markdown asterisks, bullet lists, quotes, or robotic boilerplate. "+
+			"5) Honor any past admin feedback or extra guidance strictly. "+
+			"6) Keep the entire message strictly under %d characters (plain text, 2 to 3 natural sentences).",
+		maxChars,
+	)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Recipient: %s (Honorific: %s, Role: %s)\n", req.RecipientName, req.Honorific, req.SeniorityNote)
+	if strings.TrimSpace(req.TicketTitle) != "" {
+		fmt.Fprintf(&b, "Topic: %s (chapter %s)\n", strings.TrimSpace(req.TicketTitle), strings.TrimSpace(req.Chapter))
+	}
+	fmt.Fprintf(&b, "Core question to confirm: %s\n", strings.TrimSpace(req.TicketQuestion))
+	if strings.TrimSpace(req.GhostbookContext) != "" {
+		fmt.Fprintf(&b, "\nExisting Master Book context:\n%s\n", truncateRunes(req.GhostbookContext, 2000))
+	}
+	if strings.TrimSpace(req.ScoutFindings) != "" {
+		fmt.Fprintf(&b, "\nScout research findings:\n%s\n", truncateRunes(req.ScoutFindings, 1000))
+	}
+	if strings.TrimSpace(req.RecentMeetings) != "" {
+		fmt.Fprintf(&b, "\nRecent meeting notes:\n%s\n", truncateRunes(req.RecentMeetings, 800))
+	}
+	if strings.TrimSpace(req.AdminFeedback) != "" {
+		fmt.Fprintf(&b, "\nPast admin style feedback (follow strictly):\n%s\n", truncateRunes(req.AdminFeedback, 800))
+	}
+	if strings.TrimSpace(req.ExtraGuidance) != "" {
+		fmt.Fprintf(&b, "\nSpecific guidance for this draft:\n%s\n", strings.TrimSpace(req.ExtraGuidance))
+	}
+
+	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	if err != nil {
+		return "", err
+	}
+	return truncateRunes(strings.TrimSpace(out), maxChars), nil
+}
+
 // SummarizeMeeting generates a concise Telegram HTML recap of a completed meeting grounded in its
 // speaker-attributed transcript, in-meeting chat messages, participants, and saved audio status.
 func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.MeetingSummaryRequest, maxChars int) (string, error) {

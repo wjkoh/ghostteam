@@ -509,7 +509,7 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 			if user, ok := o.wl.LookupUser(targetID); ok && user.Tier != config.TierNeverDM && user.Tier != config.TierPilotAdmin {
 				hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "proactive_dm", t.ID)
 				if !hasPending {
-					prompt := formatQuestion(user, t, o.wl.MaxTelegramChars)
+					prompt := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
 					if aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
 						Kind:         "proactive_dm",
 						TargetUserID: targetID,

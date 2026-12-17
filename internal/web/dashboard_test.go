@@ -132,7 +132,23 @@ func TestDashboardAuthRenderApproveEditAndRejectWithReason(t *testing.T) {
 		t.Fatalf("expected 403 on bad csrf, got %d", recBadCSRF.Code)
 	}
 
-	// 5. Approve with edited body sends the polished text to recipient 10002.
+	// 5. Redraft with AI updates the pending body in place before approval.
+	redraftForm := url.Values{
+		"csrf":   {dash.csrfToken()},
+		"id":     {aprApproveID},
+		"action": {"redraft"},
+		"reason": {"Keep it warm"},
+	}
+	reqRedraft := httptest.NewRequest(http.MethodPost, "/approvals/decide", strings.NewReader(redraftForm.Encode()))
+	reqRedraft.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqRedraft.AddCookie(authCookie)
+	recRedraft := httptest.NewRecorder()
+	mux.ServeHTTP(recRedraft, reqRedraft)
+	if recRedraft.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303 after redraft, got %d", recRedraft.Code)
+	}
+
+	// 6. Approve with edited body sends the polished text to recipient 10002.
 	okForm := url.Values{
 		"csrf":   {dash.csrfToken()},
 		"id":     {aprApproveID},

@@ -248,8 +248,18 @@ func (d *Dashboard) handleDecide(w http.ResponseWriter, r *http.Request) {
 	action := strings.TrimSpace(r.FormValue("action"))
 	editedBody := strings.TrimSpace(r.FormValue("body"))
 	reason := strings.TrimSpace(r.FormValue("reason"))
-	if aprID == "" || (action != "approve" && action != "reject") {
+	if aprID == "" || (action != "approve" && action != "reject" && action != "redraft") {
 		http.Redirect(w, r, "/?err="+url.QueryEscape("Missing approval id or action"), http.StatusSeeOther)
+		return
+	}
+
+	if action == "redraft" {
+		updated, err := d.orch.RedraftApproval(r.Context(), aprID, reason)
+		if err != nil {
+			http.Redirect(w, r, "/?err="+url.QueryEscape(fmt.Sprintf("Redraft %s failed: %v", aprID, err)), http.StatusSeeOther)
+			return
+		}
+		http.Redirect(w, r, "/?msg="+url.QueryEscape(fmt.Sprintf("Regenerated draft for %s with Gemini 4 Neon.", updated.ID)), http.StatusSeeOther)
 		return
 	}
 
@@ -465,6 +475,7 @@ const dashboardHTML = `<!doctype html>
         <input type="text" name="reason" placeholder="Optional for approve; recommended when rejecting (e.g. soften Korean tone, wait until after meeting)">
         <div class="actions">
           <button type="submit" name="action" value="approve" class="btn-approve">Approve &amp; Execute</button>
+          {{if .Editable}}<button type="submit" name="action" value="redraft" class="btn-ghost">Regenerate with AI</button>{{end}}
           <button type="submit" name="action" value="reject" class="btn-reject">Reject with Reason</button>
         </div>
       </form>

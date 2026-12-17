@@ -226,6 +226,17 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 	if err != nil || len(cRes.BookPatches) != 1 || cRes.BookPatches[0].Risk != "low" || len(cRes.PrivateNotes) != 1 || len(cRes.NewGoals) != 1 {
 		t.Fatalf("CompileKnowledge failed: res=%+v err=%v", cRes, err)
 	}
+
+	// 10. DraftOutreach generates natural bounded message without ticket tags.
+	draft, err := synth.DraftOutreach(ctx, orchestrator.OutreachDraftRequest{
+		RecipientName:  "Bob Jones",
+		Honorific:      "Bob",
+		TicketTitle:    "Wire Rules",
+		TicketQuestion: "Can the bank wire directly?",
+	}, 200)
+	if err != nil || draft == "" || utf8.RuneCountInString(draft) > 200 {
+		t.Fatalf("DraftOutreach failed: %q err=%v", draft, err)
+	}
 }
 
 func TestUnconfiguredClientFailsClosed(t *testing.T) {

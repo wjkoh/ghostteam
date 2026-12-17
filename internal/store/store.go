@@ -631,6 +631,20 @@ func (s *Store) DecideApproval(ctx context.Context, id, status string, decidedBy
 	return s.DecideApprovalWithReason(ctx, id, status, decidedBy, "", "")
 }
 
+func (s *Store) UpdateApprovalBody(ctx context.Context, id, body string) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE approvals SET body=? WHERE id=? AND status='pending'
+	`, body, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) DecideApprovalWithReason(ctx context.Context, id, status string, decidedBy int64, editedBody, reason string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	var res sql.Result

@@ -62,9 +62,24 @@ type MeetingSummaryRequest struct {
 	GhostbookURL string
 }
 
+type OutreachDraftRequest struct {
+	RecipientName    string
+	Honorific        string
+	SeniorityNote    string
+	TicketTitle      string
+	TicketQuestion   string
+	Chapter          string
+	GhostbookContext string
+	ScoutFindings    string
+	RecentMeetings   string
+	AdminFeedback    string
+	ExtraGuidance    string
+}
+
 type Synthesizer interface {
 	SummarizeEmail(ctx context.Context, msg email.InboundEmail, maxChars int) (string, error)
 	SummarizeMeeting(ctx context.Context, req MeetingSummaryRequest, maxChars int) (string, error)
+	DraftOutreach(ctx context.Context, req OutreachDraftRequest, maxChars int) (string, error)
 	TranscribeVoice(ctx context.Context, audio []byte, mimeType string) (string, error)
 	ReplyDM(ctx context.Context, req DMReplyRequest, maxChars int) (string, error)
 }
@@ -117,6 +132,15 @@ func (s TemplateSynthesizer) ReplyDM(_ context.Context, req DMReplyRequest, maxC
 		url = s.BookURL
 	}
 	return truncateRunes(fmt.Sprintf("Recorded. Full context log: %s", url), maxChars), nil
+}
+
+func (s TemplateSynthesizer) DraftOutreach(_ context.Context, req OutreachDraftRequest, maxChars int) (string, error) {
+	prefix := strings.TrimSpace(req.Honorific)
+	if prefix == "" {
+		prefix = strings.TrimSpace(req.RecipientName)
+	}
+	msg := fmt.Sprintf("%s, %s", prefix, strings.TrimSpace(req.TicketQuestion))
+	return truncateRunes(strings.TrimSpace(msg), maxChars), nil
 }
 
 func (s TemplateSynthesizer) SummarizeMeeting(_ context.Context, req MeetingSummaryRequest, maxChars int) (string, error) {
@@ -568,13 +592,18 @@ func (o *Orchestrator) DispatchGapQuestion(ctx context.Context, ticketID string,
 	}
 
 	// Scout step: check Ghostbook first before asking a human.
+	var scoutText strings.Builder
 	if o.scout != nil {
-		_, _ = o.scout.PrecheckAndEnrich(ctx, t.Title, nil)
+		if dossier, sErr := o.scout.PrecheckAndEnrich(ctx, t.Title, nil); sErr == nil {
+			for _, f := range dossier.Findings {
+				fmt.Fprintf(&scoutText, "- [%s] %s\n", f.Provider, truncateRunes(f.Summary, 300))
+			}
+		}
 	} else if o.book != nil {
 		_, _ = o.book.Search(ctx, t.Title)
 	}
 
-	prompt := formatQuestion(user, t, o.wl.MaxTelegramChars)
+	prompt := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
 	markup := &telegram.InlineKeyboardMarkup{
 		InlineKeyboard: [][]telegram.InlineKeyboardButton{
 			{
@@ -831,6 +860,94 @@ func (o *Orchestrator) notifyAdminsApproval(ctx context.Context, aprID, subject,
 			Text:   text,
 		}, markup)
 	}
+}
+
+func (o *Orchestrator) draftGapOutreach(ctx context.Context, user config.User, t store.Ticket, scoutFindings, extraGuidance string) string {
+	var gb string
+	if o.book != nil {
+		if res, err := o.book.Search(ctx, t.Title); err == nil && strings.TrimSpace(res) != "" {
+			gb = truncateRunes(strings.TrimSpace(res), 2200)
+		}
+	}
+	var mtgCtx strings.Builder
+	if arts, err := o.store.ListRecentMeetingArtifacts(ctx, 2); err == nil {
+		for _, a := range arts {
+			if strings.TrimSpace(a.Transcript) != "" {
+				fmt.Fprintf(&mtgCtx, "- %s: %s\n", a.Title, truncateRunes(a.Transcript, 300))
+			}
+		}
+	}
+	var fbCtx strings.Builder
+	admins := o.wl.AdminUsers()
+	var adminID int64
+	if len(admins) > 0 {
+		adminID = admins[0].TelegramID
+	}
+	if notes, err := o.store.ListPrivateNotesForUser(ctx, adminID, true, 10); err == nil {
+		for _, n := range notes {
+			if n.SourceKind == "approval_rejection" {
+				fmt.Fprintf(&fbCtx, "- %s\n", truncateRunes(n.Content, 240))
+			}
+		}
+	}
+
+	seniority := "working-level colleague"
+	if user.RequireAdminApproval {
+		seniority = "senior executive (extra respectful, brief, high-level tone)"
+	}
+	draft, err := o.synth.DraftOutreach(ctx, OutreachDraftRequest{
+		RecipientName:    user.DisplayName,
+		Honorific:        user.Honorific,
+		SeniorityNote:    seniority,
+		TicketTitle:      t.Title,
+		TicketQuestion:   t.Question,
+		Chapter:          t.Chapter,
+		GhostbookContext: gb,
+		ScoutFindings:    strings.TrimSpace(scoutFindings),
+		RecentMeetings:   mtgCtx.String(),
+		AdminFeedback:    fbCtx.String(),
+		ExtraGuidance:    strings.TrimSpace(extraGuidance),
+	}, o.wl.MaxTelegramChars)
+	if err != nil || strings.TrimSpace(draft) == "" {
+		o.log.Warn("outreach draft synthesis fallback", "ticket", t.ID, "err", err)
+		return formatQuestion(user, t, o.wl.MaxTelegramChars)
+	}
+	return truncateRunes(strings.TrimSpace(draft), o.wl.MaxTelegramChars)
+}
+
+// RedraftApproval regenerates a pending proactive_dm approval draft using gemini-4-neon,
+// grounded in live Ghostbook context, recent meetings, and optional admin guidance.
+func (o *Orchestrator) RedraftApproval(ctx context.Context, aprID, extraGuidance string) (store.Approval, error) {
+	apr, err := o.store.GetApproval(ctx, aprID)
+	if err != nil {
+		return store.Approval{}, err
+	}
+	if apr.Status != "pending" {
+		return apr, errors.New("approval is no longer pending")
+	}
+	if apr.Kind != "proactive_dm" {
+		return apr, errors.New("only proactive_dm approvals can be redrafted")
+	}
+	user, ok := o.lookupUser(ctx, apr.TargetUserID)
+	if !ok {
+		return apr, policy.ErrUnknownRecipient
+	}
+	var ticket store.Ticket
+	if apr.TicketID != "" {
+		if t, tErr := o.store.GetTicket(ctx, apr.TicketID); tErr == nil {
+			ticket = t
+		}
+	}
+	if ticket.Question == "" {
+		ticket.Question = apr.Body
+		ticket.Title = apr.TicketID
+	}
+	draft := o.draftGapOutreach(ctx, user, ticket, "", extraGuidance)
+	if err := o.store.UpdateApprovalBody(ctx, apr.ID, draft); err != nil {
+		return apr, err
+	}
+	apr.Body = draft
+	return apr, nil
 }
 
 func formatQuestion(user config.User, t store.Ticket, maxChars int) string {
