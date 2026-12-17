@@ -95,8 +95,11 @@ func (e *Engine) CheckTelegramSend(ctx context.Context, req TelegramRequest) (De
 			return Decision{Reason: "group_approval_required"}, ErrGroupApprovalRequired
 		}
 		limit := e.wl.MaxDirectReplyChars
-		if limit <= 0 {
-			limit = 1200
+		if limit < 3500 {
+			limit = 3500
+		}
+		if limit > 4096 {
+			limit = 4096
 		}
 		if utf8.RuneCountInString(req.Text) > limit {
 			return Decision{Reason: "telegram_char_limit"}, ErrMessageTooLong

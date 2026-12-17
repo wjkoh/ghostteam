@@ -299,15 +299,23 @@ func TestApprovalGatedGroupPostEnforcesAdminPreApproveAndSilentLock(t *testing.T
 		t.Fatalf("expected ErrGroupApprovalRequired without AdminPreApprove, got %v", err)
 	}
 
-	// 3. Approval-gated group with KindGroupRecap + AdminPreApprove=true is allowed.
+	// 3. Approval-gated group with KindGroupRecap + AdminPreApprove=true is allowed (including rich HTML recaps >1200 chars up to 3500).
 	dec, err := eng.CheckTelegramSend(ctx, TelegramRequest{
 		ChatID:          -999002,
 		Kind:            KindGroupRecap,
-		Text:            "Approved meeting recap.",
+		Text:            strings.Repeat("a", 1600),
 		AdminPreApprove: true,
 	})
 	if err != nil || !dec.Allow {
-		t.Fatalf("expected admin-approved group recap allowed, got dec=%+v err=%v", dec, err)
+		t.Fatalf("expected admin-approved HTML group recap (1600 chars) allowed, got dec=%+v err=%v", dec, err)
+	}
+	if _, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:          -999002,
+		Kind:            KindGroupRecap,
+		Text:            strings.Repeat("a", 3501),
+		AdminPreApprove: true,
+	}); !errors.Is(err, ErrMessageTooLong) {
+		t.Fatalf("expected ErrMessageTooLong for group recap >3500 chars, got %v", err)
 	}
 
 	// 4. Global /pause blocks even admin-approved group recaps.
