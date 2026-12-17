@@ -1,0 +1,324 @@
+package orchestrator
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wjkoh/ghostteam/internal/builder"
+	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/store"
+)
+
+type fakePRGitHub struct {
+	snap              builder.PRSnapshot
+	requested         [][]string
+	comments          []string
+	closed            int
+	getPullRequestsOK bool
+}
+
+func (f *fakePRGitHub) GetPullRequest(_ context.Context, _, _ string, _ int) (builder.PRSnapshot, error) {
+	f.getPullRequestsOK = true
+	return f.snap, nil
+}
+
+func (f *fakePRGitHub) RequestReviewers(_ context.Context, _, _ string, _ int, author string, reviewers []string) ([]string, error) {
+	var out []string
+	for _, r := range reviewers {
+		c := strings.TrimPrefix(strings.TrimSpace(r), "@")
+		if c != "" && !strings.EqualFold(c, author) {
+			out = append(out, c)
+		}
+	}
+	f.requested = append(f.requested, out)
+	return out, nil
+}
+
+func (f *fakePRGitHub) PostIssueComment(_ context.Context, _, _ string, _ int, body string) error {
+	f.comments = append(f.comments, body)
+	return nil
+}
+
+func (f *fakePRGitHub) ClosePullRequest(_ context.Context, _, _ string, _ int) error {
+	f.closed++
+	f.snap.State = "closed"
+	return nil
+}
+
+type fakePRReviewPanel struct {
+	calls   int
+	lastReq PRDiffReviewRequest
+	results []PRDiffReviewResult
+}
+
+func (f *fakePRReviewPanel) ReviewPullRequestDiff(_ context.Context, req PRDiffReviewRequest) (PRDiffReviewResult, error) {
+	f.lastReq = req
+	idx := f.calls
+	f.calls++
+	if idx < len(f.results) {
+		return f.results[idx], nil
+	}
+	return f.results[len(f.results)-1], nil
+}
+
+func TestPRReviewGateWaitForCIGeminiAndRecommendApprove(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.PRCoAuthor = "Acme GhostTeam <agent@example.com>"
+	wl.PRReviewers = []string{"alice", "bob"}
+	wl.PRGeminiCodeAssist = true
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "pr_gate_approve.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	cr := &fakeCloudRunFeedbackAndBackup{results: make(map[string][]byte)}
+	gh := &fakePRGitHub{
+		snap: builder.PRSnapshot{
+			Owner:     "acme",
+			Repo:      "ghostteam",
+			Number:    11,
+			URL:       "https://github.com/acme/ghostteam/pull/11",
+			Title:     "Add telemetry counter",
+			Body:      "## 1. Why\nClose telemetry blind spot.",
+			State:     "open",
+			Draft:     false,
+			Author:    "alice",
+			HeadRef:   "agent/pr-11",
+			HeadSHA:   "sha_11",
+			Diff:      "+o.telemetry.RecordEvent(\"cloudrun_dispatch\", true)",
+			CIStatus:  "pending",
+			CISummary: "test: in_progress",
+		},
+	}
+	panel := &fakePRReviewPanel{
+		results: []PRDiffReviewResult{{
+			Reviews: []PRPersonaVerdict{
+				{Persona: "architect_security", Score: 0.92, Verdict: "approve", Findings: "Fail-closed and race-safe."},
+				{Persona: "simplicity_roi", Score: 0.90, Verdict: "approve", Findings: "12-line focused change."},
+				{Persona: "product_operator", Score: 0.91, Verdict: "approve", Findings: "All 5 PR sections present."},
+			},
+			Decision: "recommend_approve",
+			Summary:  "Clean, CI-green change verified against Gemini Code Assist feedback.",
+		}},
+	}
+
+	orch := New(Dependencies{
+		Whitelist:  wl,
+		Store:      st,
+		Policy:     pol,
+		Telegram:   tg,
+		CloudRun:   cr,
+		PRGitHub:   gh,
+		PRReviewer: panel,
+	})
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	// Reconcile finished Cloud Run worker -> enters PR review gate instead of creating an unvetted dashboard card.
+	exec, branch, err := orch.dispatchAutonomousImprovePR(ctx, "acme/ghostteam", ImprovementProposal{
+		Repo:            "acme/ghostteam",
+		Title:           "Add telemetry counter",
+		ProblemEvidence: "Missing counter",
+		ProposedChange:  "Record cloudrun_dispatch",
+		TriggerSource:   "Telemetry",
+	}, PersonaPanelEvaluation{MinScore: 0.88, AvgScore: 0.90}, "- ok")
+	if err != nil {
+		t.Fatalf("dispatchAutonomousImprovePR: %v", err)
+	}
+	if !strings.Contains(cr.dispatched[0].PayloadJSON, `\"draft\": false`) {
+		t.Fatalf("expected Ready-for-Review PR (draft: false), got %s", cr.dispatched[0].PayloadJSON)
+	}
+	orch.trackCloudRunPRJob(ctx, exec, "acme/ghostteam", "Add telemetry counter", branch, t0)
+	cr.results[exec.ResultGCSURI], _ = json.Marshal(map[string]any{
+		"status":  "ok",
+		"pr_url":  "https://github.com/acme/ghostteam/pull/11",
+		"summary": "Opened PR #11.",
+	})
+	if done := orch.ReconcileCloudRunPRJobs(ctx, t0); done != 1 {
+		t.Fatalf("expected 1 Cloud Run PR job reconciled, got %d", done)
+	}
+	// Reviewer assignment skipped author "alice" and requested "bob".
+	if len(gh.requested) != 1 || len(gh.requested[0]) != 1 || gh.requested[0][0] != "bob" {
+		t.Fatalf("expected bob requested as reviewer (alice skipped), got %+v", gh.requested)
+	}
+	if pending, _ := st.ListApprovals(ctx, "pending", 10); len(pending) != 0 {
+		t.Fatalf("expected 0 premature approval cards before PR review gate finishes, got %d", len(pending))
+	}
+	if !orch.hasActiveSelfImproveForRepo(ctx, "acme/ghostteam") {
+		t.Fatalf("expected hasActiveSelfImproveForRepo=true while PR is queued in review gate")
+	}
+
+	// Tick 1: CI pending -> waits with $0 LLM spend.
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(30*time.Second)); n != 0 || panel.calls != 0 {
+		t.Fatalf("expected wait while CI pending (0 processed, 0 LLM calls), got n=%d calls=%d", n, panel.calls)
+	}
+
+	// Tick 2: CI green at +90s, no Gemini comment yet -> posts /gemini review nudge once and waits.
+	gh.snap.CIStatus = "success"
+	gh.snap.CISummary = "test: success"
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(90*time.Second)); n != 0 || panel.calls != 0 {
+		t.Fatalf("expected Gemini wait after nudge, got n=%d calls=%d", n, panel.calls)
+	}
+	if len(gh.comments) != 1 || gh.comments[0] != "/gemini review" {
+		t.Fatalf("expected single /gemini review nudge comment, got %+v", gh.comments)
+	}
+
+	// Tick 3: Gemini Code Assist comments arrive -> 3-persona panel reviews diff, posts consolidated comment,
+	// and creates the pre-vetted PR Ready for Review card on the dashboard!
+	gh.snap.GeminiComments = []builder.PRComment{{
+		Author: "gemini-code-assist[bot]",
+		Path:   "agent_tools.go",
+		Line:   492,
+		Body:   "Looks clean; nil telemetry guard is properly checked.",
+	}}
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(2*time.Minute)); n != 1 || panel.calls != 1 {
+		t.Fatalf("expected 1 PR reviewed once Gemini arrived, got n=%d calls=%d", n, panel.calls)
+	}
+	if !strings.Contains(panel.lastReq.GeminiComments, "nil telemetry guard") {
+		t.Fatalf("expected Gemini comment forwarded to 3-persona panel, got %q", panel.lastReq.GeminiComments)
+	}
+	if len(gh.comments) != 2 || !strings.Contains(gh.comments[1], "Recommend Approve: Ready for Human Merge") {
+		t.Fatalf("expected consolidated GitHub review comment posted, got %+v", gh.comments)
+	}
+	pending, _ := st.ListApprovals(ctx, "pending", 10)
+	if len(pending) != 1 || pending[0].Kind != "draft_pr_review" || !strings.Contains(pending[0].Body, "Recommend Approve") {
+		t.Fatalf("expected 1 pre-vetted PR review card on dashboard, got %+v", pending)
+	}
+	if gh.closed != 0 {
+		t.Fatalf("expected approved PR to remain open, closed=%d", gh.closed)
+	}
+}
+
+func TestPRReviewGateAutoFixRoundThenSelfReject(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.PRCoAuthor = "Acme GhostTeam <agent@example.com>"
+	wl.PRGeminiCodeAssist = true
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "pr_gate_reject.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	cr := &fakeCloudRunFeedbackAndBackup{results: make(map[string][]byte)}
+	gh := &fakePRGitHub{
+		snap: builder.PRSnapshot{
+			Owner:     "acme",
+			Repo:      "ghostteam",
+			Number:    12,
+			URL:       "https://github.com/acme/ghostteam/pull/12",
+			Title:     "Broken change",
+			State:     "open",
+			Author:    "bot-user",
+			HeadRef:   "agent/pr-12",
+			HeadSHA:   "sha_bad_1",
+			Diff:      "+broken()",
+			CIStatus:  "failure",
+			CISummary: "test: failure",
+		},
+	}
+	// Even if LLM mistakenly says recommend_approve, server-side NormalizePRDiffReview MUST force request_fix on round 0
+	// and reject on round 1 when CI is failure!
+	panel := &fakePRReviewPanel{
+		results: []PRDiffReviewResult{
+			{
+				Reviews: []PRPersonaVerdict{
+					{Persona: "architect_security", Score: 0.85, Verdict: "approve", Findings: "Looks ok"},
+					{Persona: "simplicity_roi", Score: 0.85, Verdict: "approve", Findings: "Small"},
+					{Persona: "product_operator", Score: 0.85, Verdict: "approve", Findings: "Clear"},
+				},
+				Decision:        "recommend_approve",
+				Summary:         "Needs CI fix.",
+				FixInstructions: "Fix failing unit test in agent_tools_test.go.",
+			},
+			{
+				Reviews: []PRPersonaVerdict{
+					{Persona: "architect_security", Score: 0.60, Verdict: "request_changes", Findings: "CI still failing."},
+					{Persona: "simplicity_roi", Score: 0.80, Verdict: "approve", Findings: "Small"},
+					{Persona: "product_operator", Score: 0.70, Verdict: "request_changes", Findings: "Still red"},
+				},
+				Decision: "request_fix",
+				Summary:  "Still failing after auto-fix round 1.",
+			},
+		},
+	}
+
+	orch := New(Dependencies{
+		Whitelist:  wl,
+		Store:      st,
+		Policy:     pol,
+		Telegram:   tg,
+		CloudRun:   cr,
+		PRGitHub:   gh,
+		PRReviewer: panel,
+	})
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 17, 13, 0, 0, 0, time.UTC)
+
+	if !orch.EnqueuePRForReview(ctx, "acme/ghostteam", "Broken change", "agent/pr-12", gh.snap.URL, "task_12", "Opened", t0) {
+		t.Fatalf("EnqueuePRForReview failed")
+	}
+
+	// Past 4m Gemini grace timeout (no Gemini installed on repo) -> proceeds cleanly without deadlock!
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(5*time.Minute)); n != 1 {
+		t.Fatalf("expected round 1 review + auto-fix dispatch, got n=%d", n)
+	}
+	if len(cr.dispatched) != 1 || !strings.Contains(cr.dispatched[0].PayloadJSON, "AUTO-FIX ROUND 1") || !strings.Contains(cr.dispatched[0].PayloadJSON, "Co-authored-by: Acme GhostTeam") {
+		t.Fatalf("expected 1 auto-fix dispatch with co-author trailer, got %+v", cr.dispatched)
+	}
+	if gh.closed != 0 {
+		t.Fatalf("PR must remain open during fix round 1")
+	}
+
+	// While HeadSHA has not changed yet -> skips re-review with $0 LLM spend.
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(10*time.Minute)); n != 0 || panel.calls != 1 {
+		t.Fatalf("expected skip while awaiting new commit SHA, got n=%d calls=%d", n, panel.calls)
+	}
+
+	// Worker pushes fix commit (new SHA), wait past Gemini grace, CI still failing -> hard 1-round cap closes PR!
+	gh.snap.HeadSHA = "sha_bad_2"
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(15*time.Minute)); n != 1 || panel.calls != 2 {
+		t.Fatalf("expected final rejection after fix round 1, got n=%d calls=%d", n, panel.calls)
+	}
+	if gh.closed != 1 {
+		t.Fatalf("expected agent-rejected PR to be closed automatically, closed=%d", gh.closed)
+	}
+	if pending, _ := st.ListApprovals(ctx, "pending", 10); len(pending) != 0 {
+		t.Fatalf("expected ZERO noisy dashboard approval cards for rejected PR, got %+v", pending)
+	}
+	notes, _ := st.ListPrivateNotesForUser(ctx, 10001, true, 10)
+	foundNote := false
+	for _, note := range notes {
+		if note.SourceKind == "self_improve_rejected" && strings.Contains(note.Content, "acme/ghostteam#12") {
+			foundNote = true
+		}
+	}
+	if !foundNote {
+		t.Fatalf("expected self_improve_rejected private note saved for rejected PR, got %+v", notes)
+	}
+}

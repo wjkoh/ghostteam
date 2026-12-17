@@ -516,7 +516,7 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 	case "self_improve_pr":
 		kindLabel = "Self-Improve PR Proposal"
 	case "draft_pr_review":
-		kindLabel = "Draft PR Ready for Review"
+		kindLabel = "PR Ready for Review"
 	case "conflict_escalation":
 		kindLabel = "Conflict Halt"
 	case "opinion_reconciliation":
@@ -721,6 +721,14 @@ func toActivityView(tr store.Trajectory, loc *time.Location) activityView {
 		fromRole, toRole, badge = "Coordinator", "Cloud Run Builder", "approved"
 	case "self_improve_pr_completed":
 		fromRole, toRole, badge = "Cloud Run Builder", "Pilot Admin", "approved"
+	case "pr_opened_awaiting_review":
+		fromRole, toRole, badge = "Cloud Run Builder", "3-Persona PR Reviewers", "kind"
+	case "pr_review_fix_dispatched":
+		fromRole, toRole, badge = "3-Persona PR Reviewers", "Cloud Run Builder", "kind"
+	case "pr_review_recommended_approve":
+		fromRole, toRole, badge = "3-Persona PR Reviewers", "Pilot Admin", "approved"
+	case "pr_review_rejected":
+		fromRole, toRole, badge = "3-Persona PR Reviewers", "Agent-Rejected", "rejected"
 	case "self_improve_pr_timeout":
 		fromRole, toRole, badge = "Cloud Run Builder", "Timeout Alert", "rejected"
 	case "group_recap_skipped_low_importance", "interest_share_skipped":

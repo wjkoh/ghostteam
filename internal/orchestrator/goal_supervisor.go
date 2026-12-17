@@ -78,6 +78,10 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 	if prDone > 0 && o.telemetry != nil {
 		o.telemetry.RecordEvent("cloudrun_completed", true)
 	}
+	prReviewed := o.ReconcileOpenPRReviews(ctx, now)
+	if prReviewed > 0 {
+		prDone += prReviewed
+	}
 	if sRes, sErr := o.RunAutonomousSelfImprovement(ctx, now); sErr == nil {
 		res.AutonomousPRs = sRes.DispatchedPRs
 		res.DecisionProposals = sRes.DecisionCards

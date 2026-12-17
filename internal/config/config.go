@@ -47,6 +47,8 @@ type Whitelist struct {
 	SelfImproveMinScore         float64            `json:"self_improve_min_score,omitempty"`
 	SelfImproveRequireApproval  bool               `json:"self_improve_require_approval,omitempty"`
 	PRCoAuthor                  string             `json:"pr_co_author,omitempty"`
+	PRReviewers                 []string           `json:"pr_reviewers,omitempty"`
+	PRGeminiCodeAssist          bool               `json:"pr_gemini_code_assist,omitempty"`
 	SilentGroupChats            []SilentGroupChat  `json:"silent_group_chats"`
 	ApprovalGatedGroups         []GroupChat        `json:"approval_gated_groups,omitempty"`
 	MCPServers                  []mcp.ServerConfig `json:"mcp_servers,omitempty"`

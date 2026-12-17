@@ -234,6 +234,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	var synth orchestrator.Synthesizer
 	var compiler orchestrator.KnowledgeCompiler
 	var selfImprove orchestrator.SelfImprovementPanel
+	var prReviewer orchestrator.PRReviewPanel
 	var agentLoop orchestrator.AgentLoopRunner
 	vCfg := vertex.ConfigFromEnv()
 	if vCfg.Enabled() {
@@ -244,6 +245,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		comp := vertex.NewCompiler(vClient)
 		compiler = comp
 		selfImprove = comp
+		prReviewer = comp
 		agentLoop = vertex.NewAgentRunner(vClient)
 		logger.Info("vertex ai adapters enabled",
 			"vertex_project", vCfg.VertexProject,
@@ -300,6 +302,19 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		logger.Info("cloud run worker job dispatch enabled", "job", crCfg.JobName, "region", crCfg.Region)
 	}
 
+	var prGitHub orchestrator.PRGitHubClient
+	prToken := strings.TrimSpace(os.Getenv("GITHUB_PR_REVIEW_TOKEN"))
+	if prToken == "" {
+		prToken = strings.TrimSpace(os.Getenv("BUILDER_GITHUB_TOKEN"))
+	}
+	if prToken == "" {
+		prToken = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+	}
+	if prToken != "" {
+		prGitHub = builder.NewPRReviewClient(prToken, "")
+		logger.Info("github 3-persona PR review gate enabled", "gemini_code_assist", wl.PRGeminiCodeAssist, "reviewers", wl.PRReviewers)
+	}
+
 	mediaDir := strings.TrimSpace(os.Getenv("MEDIA_DIR"))
 	if mediaDir == "" {
 		mediaDir = filepath.Join(filepath.Dir(cfg.DBPath), "media")
@@ -323,6 +338,8 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		Synthesizer:     synth,
 		Compiler:        compiler,
 		SelfImprove:     selfImprove,
+		PRReviewer:      prReviewer,
+		PRGitHub:        prGitHub,
 		AgentLoop:       agentLoop,
 		MCPRegistry:     mcpRegistry,
 		Telemetry:       col,

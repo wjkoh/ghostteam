@@ -45,6 +45,8 @@ type Orchestrator struct {
 	synth         Synthesizer
 	compiler      KnowledgeCompiler
 	selfImprove   SelfImprovementPanel
+	prReviewer    PRReviewPanel
+	prGitHub      PRGitHubClient
 	agentLoop     AgentLoopRunner
 	mcp           *mcp.Registry
 	telemetry     *telemetry.Collector
@@ -75,6 +77,8 @@ type Dependencies struct {
 	Synthesizer     Synthesizer
 	Compiler        KnowledgeCompiler
 	SelfImprove     SelfImprovementPanel
+	PRReviewer      PRReviewPanel
+	PRGitHub        PRGitHubClient
 	AgentLoop       AgentLoopRunner
 	MCPRegistry     *mcp.Registry
 	Telemetry       *telemetry.Collector
@@ -132,6 +136,8 @@ func New(deps Dependencies) *Orchestrator {
 		synth:         synth,
 		compiler:      compiler,
 		selfImprove:   deps.SelfImprove,
+		prReviewer:    deps.PRReviewer,
+		prGitHub:      deps.PRGitHub,
 		agentLoop:     deps.AgentLoop,
 		mcp:           deps.MCPRegistry,
 		telemetry:     deps.Telemetry,

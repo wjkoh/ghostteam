@@ -1,0 +1,134 @@
+package builder
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestParsePRURL(t *testing.T) {
+	owner, repo, num, ok := ParsePRURL("https://github.com/acme/ghostteam/pull/42?w=1")
+	if !ok || owner != "acme" || repo != "ghostteam" || num != 42 {
+		t.Fatalf("unexpected ParsePRURL result: owner=%q repo=%q num=%d ok=%v", owner, repo, num, ok)
+	}
+	if _, _, _, ok := ParsePRURL("https://github.com/acme/ghostteam/issues/42"); ok {
+		t.Fatalf("expected issue URL to be rejected by ParsePRURL")
+	}
+	if _, _, _, ok := ParsePRURL("not-a-url"); ok {
+		t.Fatalf("expected invalid URL to fail ParsePRURL")
+	}
+}
+
+func TestPRReviewClientEndToEnd(t *testing.T) {
+	var requestedReviewers []string
+	var postedComment string
+	var closedState string
+	reviewerCalls := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer gh-test-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/ghostteam/pulls/7":
+			if strings.Contains(r.Header.Get("Accept"), "v3.diff") {
+				_, _ = w.Write([]byte("diff --git a/main.go b/main.go\n+func ok() {}\n"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":   7,
+				"html_url": "https://github.com/acme/ghostteam/pull/7",
+				"title":    "Tighten telemetry redaction",
+				"body":     "## 1. Why\nFix leak.",
+				"state":    "open",
+				"merged":   false,
+				"draft":    false,
+				"user":     map[string]any{"login": "alice"},
+				"head":     map[string]any{"ref": "agent/pr-7", "sha": "abc123"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/ghostteam/commits/abc123/check-runs":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"check_runs": []map[string]any{
+					{"name": "test", "status": "completed", "conclusion": "success"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/ghostteam/issues/7/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"body": "Summary looks clean.", "user": map[string]any{"login": "gemini-code-assist[bot]"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/ghostteam/pulls/7/reviews":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"body": "High-level review: good error checks.", "user": map[string]any{"login": "gemini-code-assist[bot]"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/ghostteam/pulls/7/comments":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"body": "Consider normalizing repoLabel.", "path": "agent_tools.go", "line": 495, "user": map[string]any{"login": "gemini-code-assist[bot]"}},
+				{"body": "Human note.", "path": "agent_tools.go", "line": 496, "user": map[string]any{"login": "bob"}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/ghostteam/pulls/7/requested_reviewers":
+			reviewerCalls++
+			var body struct {
+				Reviewers []string `json:"reviewers"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			requestedReviewers = body.Reviewers
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/ghostteam/issues/7/comments":
+			var body struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			postedComment = body.Body
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/ghostteam/pulls/7":
+			var body struct {
+				State string `json:"state"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			closedState = body.State
+			_, _ = w.Write([]byte(`{"state":"closed"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewPRReviewClient("gh-test-token", srv.URL)
+	ctx := context.Background()
+
+	snap, err := client.GetPullRequest(ctx, "acme", "ghostteam", 7)
+	if err != nil {
+		t.Fatalf("GetPullRequest: %v", err)
+	}
+	if snap.CIStatus != "success" || snap.HeadSHA != "abc123" || !strings.Contains(snap.Diff, "func ok()") {
+		t.Fatalf("unexpected PR snapshot: %+v", snap)
+	}
+	if len(snap.Comments) != 4 || len(snap.GeminiComments) != 3 {
+		t.Fatalf("expected 4 total comments and 3 Gemini Code Assist comments, got total=%d gemini=%d", len(snap.Comments), len(snap.GeminiComments))
+	}
+
+	// Filtering self-author skips HTTP call cleanly (prevents GitHub 422 on PAT-authored PRs).
+	skipped, err := client.RequestReviewers(ctx, "acme", "ghostteam", 7, "alice", []string{"@alice"})
+	if err != nil || len(skipped) != 0 || reviewerCalls != 0 {
+		t.Fatalf("expected self-author reviewer request to be skipped cleanly, got skipped=%v calls=%d err=%v", skipped, reviewerCalls, err)
+	}
+
+	// Non-author reviewers are requested cleanly with @ stripped.
+	reqd, err := client.RequestReviewers(ctx, "acme", "ghostteam", 7, "alice", []string{"@alice", "@bob", "bob"})
+	if err != nil || len(reqd) != 1 || reqd[0] != "bob" || len(requestedReviewers) != 1 || requestedReviewers[0] != "bob" {
+		t.Fatalf("unexpected reviewer request result: reqd=%v sent=%v err=%v", reqd, requestedReviewers, err)
+	}
+
+	if err := client.PostIssueComment(ctx, "acme", "ghostteam", 7, "3-Persona verdict"); err != nil || postedComment != "3-Persona verdict" {
+		t.Fatalf("PostIssueComment failed: comment=%q err=%v", postedComment, err)
+	}
+	if err := client.ClosePullRequest(ctx, "acme", "ghostteam", 7); err != nil || closedState != "closed" {
+		t.Fatalf("ClosePullRequest failed: state=%q err=%v", closedState, err)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wjkoh/ghostteam/internal/builder"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/email"
 	"github.com/wjkoh/ghostteam/internal/store"
@@ -500,4 +501,50 @@ type PersonaPanelEvaluation struct {
 type SelfImprovementPanel interface {
 	DiscoverImprovements(ctx context.Context, req SelfImproveDiscoveryRequest) ([]ImprovementProposal, error)
 	EvaluateProposal(ctx context.Context, proposal ImprovementProposal, bookTOC string) (PersonaPanelEvaluation, error)
+}
+
+// PRGitHubClient abstracts GitHub REST PR inspection, reviewer requests, consolidated comments, and closing rejected PRs.
+type PRGitHubClient interface {
+	GetPullRequest(ctx context.Context, owner, repo string, number int) (builder.PRSnapshot, error)
+	RequestReviewers(ctx context.Context, owner, repo string, number int, author string, reviewers []string) ([]string, error)
+	PostIssueComment(ctx context.Context, owner, repo string, number int, body string) error
+	ClosePullRequest(ctx context.Context, owner, repo string, number int) error
+}
+
+// PRDiffReviewRequest provides a live pull request diff, 5-section body, CI checks, and Gemini Code Assist comments
+// to the 3-persona post-PR review panel.
+type PRDiffReviewRequest struct {
+	Repo           string
+	PRNumber       int
+	PRURL          string
+	Title          string
+	Body           string
+	Diff           string
+	CIStatus       string // "success" | "failure" | "pending" | "none"
+	CISummary      string
+	GeminiComments string
+	PriorFixRound  int
+}
+
+// PRPersonaVerdict captures one post-PR reviewer persona's score and verdict on the actual git diff.
+type PRPersonaVerdict struct {
+	Persona  string  `json:"persona"` // "architect_security" | "simplicity_roi" | "product_operator"
+	Score    float64 `json:"score"`
+	Verdict  string  `json:"verdict"` // "approve" | "request_changes" | "reject"
+	Findings string  `json:"findings"`
+}
+
+// PRDiffReviewResult aggregates the 3-persona post-PR diff audit and deterministic escalation verdict.
+type PRDiffReviewResult struct {
+	Reviews         []PRPersonaVerdict `json:"reviews"`
+	MinScore        float64            `json:"min_score"`
+	AvgScore        float64            `json:"avg_score"`
+	Decision        string             `json:"decision"` // "recommend_approve" | "request_fix" | "reject"
+	Summary         string             `json:"summary"`
+	FixInstructions string             `json:"fix_instructions,omitempty"`
+}
+
+// PRReviewPanel evaluates an opened pull request diff, CI status, and Gemini Code Assist feedback across three personas.
+type PRReviewPanel interface {
+	ReviewPullRequestDiff(ctx context.Context, req PRDiffReviewRequest) (PRDiffReviewResult, error)
 }

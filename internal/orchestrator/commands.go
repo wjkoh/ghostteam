@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"strings"
+	"time"
 
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
@@ -123,7 +124,7 @@ func (o *Orchestrator) handleSelfImproveCommand(ctx context.Context, admin confi
 			"3. Run `gofmt -l .`, `go vet ./...`, and `go test -race -count=1 ./...` and confirm 100%% pass.\n"+
 			"4. ZERO PII OR SECRETS: Verify no real private organization names, personal emails, Telegram IDs, or credentials exist in git diff.\n"+
 			"5. NEVER weaken internal/policy or secret-handling guardrails.\n"+
-			"6. If GITHUB_TOKEN is set in the environment, push the feature branch and open a GitHub DRAFT Pull Request (\"draft\": true) via the GitHub REST API; otherwise save the verified `git diff` summary in the final report for human review.\n\n%s",
+			"6. If GITHUB_TOKEN is set in the environment, push the feature branch and open a Ready-for-Review GitHub Pull Request (\"draft\": false) via the GitHub REST API (NEVER merge); otherwise save the verified `git diff` summary in the final report for human review.\n\n%s",
 		repo, taskDesc, repo, o.prAuthorshipAndBodyRules(),
 	)
 	payloadBytes, _ := json.Marshal(map[string]any{
@@ -144,6 +145,7 @@ func (o *Orchestrator) handleSelfImproveCommand(ctx context.Context, admin confi
 		}, nil)
 		return sErr
 	}
+	o.trackCloudRunPRJob(ctx, exec, repo, truncateRunes(taskDesc, 100), "", time.Now().UTC())
 	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 		ActorID:   admin.TelegramID,
 		EventType: "self_improve_dispatched",

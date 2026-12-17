@@ -1,0 +1,416 @@
+package builder
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var githubPRLinkRE = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([0-9]+)(?:[/?#].*)?$`)
+
+// ParsePRURL extracts owner, repo, and pull request number from a GitHub pull request URL.
+func ParsePRURL(rawURL string) (owner, repo string, number int, ok bool) {
+	m := githubPRLinkRE.FindStringSubmatch(strings.TrimSpace(rawURL))
+	if len(m) != 4 {
+		return "", "", 0, false
+	}
+	num, err := strconv.Atoi(m[3])
+	if err != nil || num <= 0 {
+		return "", "", 0, false
+	}
+	return m[1], m[2], num, true
+}
+
+// PRComment represents a GitHub issue comment, review body, or inline review comment on a PR.
+type PRComment struct {
+	Author    string
+	Body      string
+	Path      string
+	Line      int
+	CreatedAt time.Time
+}
+
+// PRSnapshot captures the live GitHub state of a pull request for multi-persona diff review.
+type PRSnapshot struct {
+	Owner          string
+	Repo           string
+	Number         int
+	URL            string
+	Title          string
+	Body           string
+	State          string // "open" | "closed"
+	Merged         bool
+	Draft          bool
+	Author         string
+	HeadRef        string
+	HeadSHA        string
+	Diff           string
+	CIStatus       string // "success" | "failure" | "pending" | "none"
+	CISummary      string
+	Comments       []PRComment
+	GeminiComments []PRComment
+}
+
+// PRReviewClient interacts with the GitHub REST API across any allowlisted owner/repo to inspect PR diffs,
+// CI check runs, Gemini Code Assist comments, request reviewers, post consolidated reviews, and close rejected PRs.
+type PRReviewClient struct {
+	token   string
+	apiBase string
+	http    *http.Client
+}
+
+// NewPRReviewClient constructs a GitHub REST client for multi-repo PR inspection and review posting.
+func NewPRReviewClient(token, apiBase string) *PRReviewClient {
+	base := strings.TrimRight(strings.TrimSpace(apiBase), "/")
+	if base == "" {
+		base = defaultGitHubAPIBase
+	}
+	return &PRReviewClient{
+		token:   strings.TrimSpace(token),
+		apiBase: base,
+		http:    &http.Client{Timeout: 25 * time.Second},
+	}
+}
+
+// SetHTTPClient overrides the underlying HTTP client for hermetic testing.
+func (c *PRReviewClient) SetHTTPClient(hc *http.Client) {
+	if hc != nil {
+		c.http = hc
+	}
+}
+
+// Enabled reports whether a GitHub bearer token is configured.
+func (c *PRReviewClient) Enabled() bool {
+	return c != nil && strings.TrimSpace(c.token) != ""
+}
+
+// GetPullRequest fetches metadata, unified diff (capped at 60 KiB), check runs, issue comments, and review comments.
+func (c *PRReviewClient) GetPullRequest(ctx context.Context, owner, repo string, number int) (PRSnapshot, error) {
+	var snap PRSnapshot
+	if !c.Enabled() {
+		return snap, ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" || number <= 0 {
+		return snap, fmt.Errorf("invalid pull request reference %s/%s#%d", owner, repo, number)
+	}
+
+	prURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.apiBase, owner, repo, number)
+	status, raw, err := c.do(ctx, http.MethodGet, prURL, "application/vnd.github+json", nil, 256<<10)
+	if err != nil {
+		return snap, err
+	}
+	if status < 200 || status >= 300 {
+		return snap, fmt.Errorf("github get PR %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
+	}
+	var prResp struct {
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+		Title   string `json:"title"`
+		Body    string `json:"body"`
+		State   string `json:"state"`
+		Merged  bool   `json:"merged"`
+		Draft   bool   `json:"draft"`
+		User    struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Head struct {
+			Ref string `json:"ref"`
+			SHA string `json:"sha"`
+		} `json:"head"`
+	}
+	if err := json.Unmarshal(raw, &prResp); err != nil {
+		return snap, fmt.Errorf("decode PR %s/%s#%d: %w", owner, repo, number, err)
+	}
+	snap = PRSnapshot{
+		Owner:   owner,
+		Repo:    repo,
+		Number:  prResp.Number,
+		URL:     strings.TrimSpace(prResp.HTMLURL),
+		Title:   strings.TrimSpace(prResp.Title),
+		Body:    prResp.Body,
+		State:   strings.ToLower(strings.TrimSpace(prResp.State)),
+		Merged:  prResp.Merged,
+		Draft:   prResp.Draft,
+		Author:  strings.TrimSpace(prResp.User.Login),
+		HeadRef: strings.TrimSpace(prResp.Head.Ref),
+		HeadSHA: strings.TrimSpace(prResp.Head.SHA),
+	}
+	if snap.URL == "" {
+		snap.URL = fmt.Sprintf("https://github.com/%s/%s/pull/%d", owner, repo, number)
+	}
+
+	// Fetch unified diff (capped at 60 KiB).
+	if dStatus, dRaw, dErr := c.do(ctx, http.MethodGet, prURL, "application/vnd.github.v3.diff", nil, 60<<10); dErr == nil && dStatus >= 200 && dStatus < 300 {
+		snap.Diff = string(dRaw)
+	}
+
+	// Fetch GitHub Actions check runs for HeadSHA.
+	snap.CIStatus, snap.CISummary = c.fetchCIStatus(ctx, owner, repo, snap.HeadSHA)
+
+	// Fetch issue comments, review summaries, and inline PR review comments.
+	snap.Comments = c.fetchAllComments(ctx, owner, repo, number)
+	for _, cm := range snap.Comments {
+		if isGeminiReviewerLogin(cm.Author) {
+			snap.GeminiComments = append(snap.GeminiComments, cm)
+		}
+	}
+	return snap, nil
+}
+
+// RequestReviewers requests GitHub PR reviews while filtering out the PR author so PAT-authored PRs never 422.
+func (c *PRReviewClient) RequestReviewers(ctx context.Context, owner, repo string, number int, author string, reviewers []string) ([]string, error) {
+	if !c.Enabled() {
+		return nil, ErrNotConfigured
+	}
+	var filtered []string
+	seen := make(map[string]struct{}, len(reviewers))
+	authorNorm := strings.ToLower(strings.TrimSpace(author))
+	for _, r := range reviewers {
+		clean := strings.TrimPrefix(strings.TrimSpace(r), "@")
+		if clean == "" {
+			continue
+		}
+		low := strings.ToLower(clean)
+		if low == authorNorm {
+			continue
+		}
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		filtered = append(filtered, clean)
+	}
+	if len(filtered) == 0 {
+		return nil, nil
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/requested_reviewers", c.apiBase, owner, repo, number)
+	status, raw, err := c.do(ctx, http.MethodPost, endpoint, "application/vnd.github+json", map[string]any{
+		"reviewers": filtered,
+	}, 64<<10)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("github request reviewers %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
+	}
+	return filtered, nil
+}
+
+// PostIssueComment adds a consolidated review or status comment to a GitHub pull request.
+func (c *PRReviewClient) PostIssueComment(ctx context.Context, owner, repo string, number int, body string) error {
+	if !c.Enabled() {
+		return ErrNotConfigured
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return fmt.Errorf("comment body is required")
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", c.apiBase, owner, repo, number)
+	status, raw, err := c.do(ctx, http.MethodPost, endpoint, "application/vnd.github+json", map[string]any{
+		"body": body,
+	}, 64<<10)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("github post PR comment %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
+// ClosePullRequest transitions an agent-rejected pull request to closed without deleting its branch.
+func (c *PRReviewClient) ClosePullRequest(ctx context.Context, owner, repo string, number int) error {
+	if !c.Enabled() {
+		return ErrNotConfigured
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.apiBase, owner, repo, number)
+	status, raw, err := c.do(ctx, http.MethodPatch, endpoint, "application/vnd.github+json", map[string]any{
+		"state": "closed",
+	}, 64<<10)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("github close PR %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
+func (c *PRReviewClient) fetchCIStatus(ctx context.Context, owner, repo, sha string) (string, string) {
+	if strings.TrimSpace(sha) == "" {
+		return "none", "no head sha"
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/commits/%s/check-runs", c.apiBase, owner, repo, sha)
+	status, raw, err := c.do(ctx, http.MethodGet, endpoint, "application/vnd.github+json", nil, 256<<10)
+	if err != nil || status < 200 || status >= 300 {
+		return "none", "check runs unavailable"
+	}
+	var resp struct {
+		CheckRuns []struct {
+			Name       string `json:"name"`
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+		} `json:"check_runs"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil || len(resp.CheckRuns) == 0 {
+		return "none", "no CI check runs reported"
+	}
+	pending := 0
+	failed := 0
+	passed := 0
+	var parts []string
+	for _, run := range resp.CheckRuns {
+		st := strings.ToLower(strings.TrimSpace(run.Status))
+		conc := strings.ToLower(strings.TrimSpace(run.Conclusion))
+		if st != "completed" {
+			pending++
+			parts = append(parts, fmt.Sprintf("%s: %s", run.Name, st))
+			continue
+		}
+		switch conc {
+		case "success", "neutral", "skipped":
+			passed++
+		default:
+			failed++
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", run.Name, conc))
+	}
+	summary := strings.Join(parts, "; ")
+	if failed > 0 {
+		return "failure", summary
+	}
+	if pending > 0 {
+		return "pending", summary
+	}
+	if passed > 0 {
+		return "success", summary
+	}
+	return "none", summary
+}
+
+func (c *PRReviewClient) fetchAllComments(ctx context.Context, owner, repo string, number int) []PRComment {
+	var out []PRComment
+
+	// 1. Issue comments (general conversation comments).
+	issueURL := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=30", c.apiBase, owner, repo, number)
+	if st, raw, err := c.do(ctx, http.MethodGet, issueURL, "application/vnd.github+json", nil, 256<<10); err == nil && st >= 200 && st < 300 {
+		var items []struct {
+			Body      string    `json:"body"`
+			CreatedAt time.Time `json:"created_at"`
+			User      struct {
+				Login string `json:"login"`
+			} `json:"user"`
+		}
+		if json.Unmarshal(raw, &items) == nil {
+			for _, it := range items {
+				if strings.TrimSpace(it.Body) != "" {
+					out = append(out, PRComment{
+						Author:    strings.TrimSpace(it.User.Login),
+						Body:      strings.TrimSpace(it.Body),
+						CreatedAt: it.CreatedAt,
+					})
+				}
+			}
+		}
+	}
+
+	// 2. Pull request reviews (top-level review bodies, e.g., Gemini Code Assist summary).
+	revURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews?per_page=30", c.apiBase, owner, repo, number)
+	if st, raw, err := c.do(ctx, http.MethodGet, revURL, "application/vnd.github+json", nil, 256<<10); err == nil && st >= 200 && st < 300 {
+		var items []struct {
+			Body        string    `json:"body"`
+			SubmittedAt time.Time `json:"submitted_at"`
+			User        struct {
+				Login string `json:"login"`
+			} `json:"user"`
+		}
+		if json.Unmarshal(raw, &items) == nil {
+			for _, it := range items {
+				if strings.TrimSpace(it.Body) != "" {
+					out = append(out, PRComment{
+						Author:    strings.TrimSpace(it.User.Login),
+						Body:      strings.TrimSpace(it.Body),
+						CreatedAt: it.SubmittedAt,
+					})
+				}
+			}
+		}
+	}
+
+	// 3. Inline pull request review comments (line-level suggestions from Gemini Code Assist or humans).
+	inlineURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments?per_page=30", c.apiBase, owner, repo, number)
+	if st, raw, err := c.do(ctx, http.MethodGet, inlineURL, "application/vnd.github+json", nil, 256<<10); err == nil && st >= 200 && st < 300 {
+		var items []struct {
+			Body      string    `json:"body"`
+			Path      string    `json:"path"`
+			Line      int       `json:"line"`
+			CreatedAt time.Time `json:"created_at"`
+			User      struct {
+				Login string `json:"login"`
+			} `json:"user"`
+		}
+		if json.Unmarshal(raw, &items) == nil {
+			for _, it := range items {
+				if strings.TrimSpace(it.Body) != "" {
+					out = append(out, PRComment{
+						Author:    strings.TrimSpace(it.User.Login),
+						Body:      strings.TrimSpace(it.Body),
+						Path:      strings.TrimSpace(it.Path),
+						Line:      it.Line,
+						CreatedAt: it.CreatedAt,
+					})
+				}
+			}
+		}
+	}
+
+	return out
+}
+
+func isGeminiReviewerLogin(login string) bool {
+	low := strings.ToLower(strings.TrimSpace(login))
+	return strings.Contains(low, "gemini-code-assist") || strings.Contains(low, "google-code-assist")
+}
+
+func (c *PRReviewClient) do(ctx context.Context, method, endpoint, accept string, body any, maxBytes int64) (int, []byte, error) {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Accept", accept)
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, raw, nil
+}

@@ -293,7 +293,7 @@ func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now tim
 			Decision:   fmt.Sprintf("draft_pr_dispatched:min=%.2f,avg=%.2f", eval.MinScore, eval.AvgScore),
 		})
 		o.notifyAdminsHTML(ctx, fmt.Sprintf(
-			"<b>Draft PR Worker Dispatched</b>\n<i>Trigger: %s</i>\n\n<code>%s</code>\n• <b>%s</b>\n• Branch: <code>%s</code>\n• Panel consensus: min %.2f, avg %.2f\n• Worker execution: <code>%s</code>",
+			"<b>PR Worker Dispatched</b>\n<i>Trigger: %s</i>\n\n<code>%s</code>\n• <b>%s</b>\n• Branch: <code>%s</code>\n• Panel consensus: min %.2f, avg %.2f\n• Mode: Ready-for-Review PR (1-round 3-persona diff review before merge)\n• Worker execution: <code>%s</code>",
 			html.EscapeString(prop.TriggerSource),
 			html.EscapeString(repo),
 			html.EscapeString(title),
@@ -530,13 +530,13 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 	}
 	branchName := fmt.Sprintf("agent/approved-%d", time.Now().UTC().Unix())
 	taskPrompt := fmt.Sprintf(
-		"Admin-approved self-improvement DRAFT PR for repository https://github.com/%s.git.\n\n%s\n\n"+
+		"Admin-approved self-improvement READY-FOR-REVIEW PR for repository https://github.com/%s.git.\n\n%s\n\n"+
 			"STRICT RULES:\n"+
 			"1) Shallow-clone https://x-access-token:${GITHUB_TOKEN}@github.com/%s.git into /workspace/repo.\n"+
-			"2) Create feature branch %s (NEVER commit or push to main).\n"+
+			"2) Create feature branch %s (NEVER commit or push to main, NEVER merge).\n"+
 			"3) Implement the approved change cleanly with full unit tests and zero real PII, emails, tokens, or organization names.\n"+
 			"4) Run full repository verification and verify green.\n"+
-			"5) Push branch %s and open a GitHub DRAFT Pull Request (\"draft\": true via GitHub REST API POST https://api.github.com/repos/%s/pulls using Authorization: Bearer ${GITHUB_TOKEN}).\n"+
+			"5) Push branch %s and open a Ready-for-Review GitHub Pull Request (\"draft\": false via GitHub REST API POST https://api.github.com/repos/%s/pulls using Authorization: Bearer ${GITHUB_TOKEN}) so GitHub Actions CI and Gemini Code Assist run immediately.\n"+
 			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.\n\n%s",
 		repo, strings.TrimSpace(apr.Body), repo, branchName, branchName, repo, repo, o.prAuthorshipAndBodyRules(),
 	)
@@ -601,13 +601,16 @@ func (o *Orchestrator) hasActiveSelfImproveForRepo(ctx context.Context, repo str
 			}
 		}
 	}
+	if o.hasQueuedPRReviewForRepo(ctx, repo) {
+		return true
+	}
 	return false
 }
 
 func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo string, prop ImprovementProposal, eval PersonaPanelEvaluation, scorecard string) (cloudrun.Execution, string, error) {
-	branchName := fmt.Sprintf("agent/draft-%d", time.Now().UTC().Unix())
+	branchName := fmt.Sprintf("agent/pr-%d", time.Now().UTC().Unix())
 	taskPrompt := fmt.Sprintf(
-		"Autonomous multi-persona self-improvement DRAFT PR for repository https://github.com/%s.git.\n"+
+		"Autonomous multi-persona self-improvement READY-FOR-REVIEW PR for repository https://github.com/%s.git.\n"+
 			"Title: %s\n"+
 			"Trigger source: %s\n"+
 			"Evidence: %s\n"+
@@ -615,10 +618,10 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 			"Multi-Persona Panel Scorecard (min=%.2f, avg=%.2f):\n%s\n\n"+
 			"STRICT RULES:\n"+
 			"1) Shallow-clone https://x-access-token:${GITHUB_TOKEN}@github.com/%s.git into /workspace/repo.\n"+
-			"2) Create feature branch %s (NEVER commit or push to main).\n"+
+			"2) Create feature branch %s (NEVER commit or push to main, NEVER merge).\n"+
 			"3) Implement the change cleanly with full unit tests and zero real PII, emails, tokens, or organization names.\n"+
 			"4) Run full repository verification (go vet, go test -race, static build or repo verify scripts) and verify green.\n"+
-			"5) Push branch %s and open a GitHub DRAFT Pull Request (\"draft\": true via GitHub REST API POST https://api.github.com/repos/%s/pulls using Bearer ${GITHUB_TOKEN}).\n"+
+			"5) Push branch %s and open a Ready-for-Review GitHub Pull Request (\"draft\": false via GitHub REST API POST https://api.github.com/repos/%s/pulls using Bearer ${GITHUB_TOKEN}) so GitHub Actions CI and Gemini Code Assist run immediately.\n"+
 			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.\n\n%s",
 		repo, prop.Title, prop.TriggerSource, prop.ProblemEvidence, prop.ProposedChange,
 		eval.MinScore, eval.AvgScore, scorecard, repo, branchName, branchName, repo, repo, o.prAuthorshipAndBodyRules(),
@@ -773,24 +776,29 @@ func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Tim
 			fmt.Fprintf(&msg, "\n• %s", html.EscapeString(truncateRunes(summary, 280)))
 		}
 		if prURL != "" {
-			fmt.Fprintf(&msg, "\n\n<a href=\"%s\">Open Pull Request on GitHub</a>", html.EscapeString(prURL))
-			reviewMeta, _ := json.Marshal(map[string]any{
-				"repo":      job.Repo,
-				"title":     job.Title,
-				"branch":    job.Branch,
-				"pr_url":    prURL,
-				"status":    status,
-				"rationale": fmt.Sprintf("Autonomous Draft PR opened on %s (branch %s). Inspect diff, CI status, and net-positive trade-offs on GitHub before merging.", job.Repo, job.Branch),
-			})
-			reviewTicket := "pr:" + job.Repo + ":" + job.TaskID
-			if hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "draft_pr_review", reviewTicket); !hasPending {
-				_, _ = o.store.CreateApproval(ctx, store.Approval{
-					Kind:         "draft_pr_review",
-					TargetUserID: primaryAdminID,
-					TicketID:     reviewTicket,
-					Body:         fmt.Sprintf("Repo: %s\nTitle: %s\nBranch: %s\nPR: %s\n\n%s", job.Repo, job.Title, job.Branch, prURL, truncateRunes(summary, 900)),
-					MetadataJSON: string(reviewMeta),
+			if o.prGitHub != nil && o.prReviewPanel() != nil && o.EnqueuePRForReview(ctx, job.Repo, job.Title, job.Branch, prURL, job.TaskID, summary, now) {
+				fmt.Fprintf(&msg, "\n• Entered 1-round 3-persona PR review gate (waiting for CI + Gemini Code Assist)")
+				fmt.Fprintf(&msg, "\n\n<a href=\"%s\">View Pull Request on GitHub</a>", html.EscapeString(prURL))
+			} else {
+				fmt.Fprintf(&msg, "\n\n<a href=\"%s\">Open Pull Request on GitHub</a>", html.EscapeString(prURL))
+				reviewMeta, _ := json.Marshal(map[string]any{
+					"repo":      job.Repo,
+					"title":     job.Title,
+					"branch":    job.Branch,
+					"pr_url":    prURL,
+					"status":    status,
+					"rationale": fmt.Sprintf("Autonomous Ready-for-Review PR opened on %s (branch %s). Inspect diff, CI status, and net-positive trade-offs on GitHub before merging.", job.Repo, job.Branch),
 				})
+				reviewTicket := "pr:" + job.Repo + ":" + job.TaskID
+				if hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "draft_pr_review", reviewTicket); !hasPending {
+					_, _ = o.store.CreateApproval(ctx, store.Approval{
+						Kind:         "draft_pr_review",
+						TargetUserID: primaryAdminID,
+						TicketID:     reviewTicket,
+						Body:         fmt.Sprintf("Repo: %s\nTitle: %s\nBranch: %s\nPR: %s\n\n%s", job.Repo, job.Title, job.Branch, prURL, truncateRunes(summary, 900)),
+						MetadataJSON: string(reviewMeta),
+					})
+				}
 			}
 		}
 		o.notifyAdminsHTML(ctx, msg.String())
