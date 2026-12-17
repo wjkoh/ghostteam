@@ -40,6 +40,7 @@ type Whitelist struct {
 	OutreachImportanceThreshold float64            `json:"outreach_importance_threshold,omitempty"`
 	AutoPatchMasterBook         bool               `json:"auto_patch_master_book,omitempty"`
 	AutoSendWorkingLevelDMs     bool               `json:"auto_send_working_level_dms,omitempty"`
+	GroupOnlyOutreach           bool               `json:"group_only_outreach,omitempty"`
 	SilentGroupChats            []SilentGroupChat  `json:"silent_group_chats"`
 	ApprovalGatedGroups         []GroupChat        `json:"approval_gated_groups,omitempty"`
 	MCPServers                  []mcp.ServerConfig `json:"mcp_servers,omitempty"`

@@ -176,23 +176,24 @@ type goalView struct {
 }
 
 type dashboardData struct {
-	TeamID         string
-	GhostbookURL   string
-	Paused         bool
-	Metrics        store.Metrics
-	Pending        []approvalView
-	ApprovalGroups []config.GroupChat
-	Goals          []goalView
-	Recent         []approvalView
-	Meetings       []meetingView
-	Notes          []noteView
-	CSRFToken      string
-	Flash          string
-	FlashError     string
-	TimezoneLabel  string
-	Telemetry      *telemetry.Snapshot
-	RecentErrors   []telemetry.LogEntry
-	RecentLLMCalls []telemetry.LLMCallTrace
+	TeamID            string
+	GhostbookURL      string
+	Paused            bool
+	Metrics           store.Metrics
+	Pending           []approvalView
+	ApprovalGroups    []config.GroupChat
+	GroupOnlyOutreach bool
+	Goals             []goalView
+	Recent            []approvalView
+	Meetings          []meetingView
+	Notes             []noteView
+	CSRFToken         string
+	Flash             string
+	FlashError        string
+	TimezoneLabel     string
+	Telemetry         *telemetry.Snapshot
+	RecentErrors      []telemetry.LogEntry
+	RecentLLMCalls    []telemetry.LLMCallTrace
 }
 
 func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -294,23 +295,24 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := dashboardData{
-		TeamID:         d.wl.TeamID,
-		GhostbookURL:   d.wl.GhostbookURL,
-		Paused:         metrics.Paused,
-		Metrics:        metrics,
-		Pending:        pending,
-		ApprovalGroups: d.wl.ApprovalGroups(),
-		Goals:          goals,
-		Recent:         recent,
-		Meetings:       meetings,
-		Notes:          notes,
-		CSRFToken:      d.csrfToken(),
-		Flash:          strings.TrimSpace(r.URL.Query().Get("msg")),
-		FlashError:     strings.TrimSpace(r.URL.Query().Get("err")),
-		TimezoneLabel:  loc.String(),
-		Telemetry:      snapPtr,
-		RecentErrors:   recentErrs,
-		RecentLLMCalls: recentLLM,
+		TeamID:            d.wl.TeamID,
+		GhostbookURL:      d.wl.GhostbookURL,
+		Paused:            metrics.Paused,
+		Metrics:           metrics,
+		Pending:           pending,
+		ApprovalGroups:    d.wl.ApprovalGroups(),
+		GroupOnlyOutreach: d.wl.GroupOnlyOutreach,
+		Goals:             goals,
+		Recent:            recent,
+		Meetings:          meetings,
+		Notes:             notes,
+		CSRFToken:         d.csrfToken(),
+		Flash:             strings.TrimSpace(r.URL.Query().Get("msg")),
+		FlashError:        strings.TrimSpace(r.URL.Query().Get("err")),
+		TimezoneLabel:     loc.String(),
+		Telemetry:         snapPtr,
+		RecentErrors:      recentErrs,
+		RecentLLMCalls:    recentLLM,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -389,7 +391,11 @@ func (d *Dashboard) handleDecide(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/?err="+url.QueryEscape("Invalid delivery channel ID"), http.StatusSeeOther)
 			return
 		}
-		decided, err = d.orch.ReviewOutreachApproval(r.Context(), aprID, action, editedBody, editedOpts, deliveryChatID, reason, adminID)
+		includeMention := true
+		if r.FormValue("mention_control") == "1" {
+			includeMention = r.FormValue("include_mention") == "1"
+		}
+		decided, err = d.orch.ReviewOutreachApprovalWithMention(r.Context(), aprID, action, editedBody, editedOpts, deliveryChatID, includeMention, reason, adminID)
 	} else {
 		decided, err = d.orch.ReviewApprovalWithOptions(r.Context(), aprID, action, editedBody, editedOpts, reason, adminID)
 	}
@@ -476,7 +482,11 @@ func (d *Dashboard) toApprovalView(a store.Approval, loc *time.Location) approva
 	kindLabel := a.Kind
 	switch a.Kind {
 	case "proactive_dm":
-		kindLabel = "Proactive DM"
+		if d.wl.GroupOnlyOutreach {
+			kindLabel = "Group Outreach"
+		} else {
+			kindLabel = "Proactive DM"
+		}
 	case "group_post":
 		kindLabel = "Group Recap"
 	case "book_patch":

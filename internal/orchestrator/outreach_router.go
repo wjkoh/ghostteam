@@ -20,7 +20,7 @@ func (o *Orchestrator) NotifyInterestedTeammates(ctx context.Context, sourceKind
 // NotifyInterestedTeammatesExcluding matches interested teammates while skipping anyone who already
 // attended the meeting (preventing redundant 1:1 meeting summary DMs to live attendees).
 func (o *Orchestrator) NotifyInterestedTeammatesExcluding(ctx context.Context, sourceKind, sourceRef, title, summary, linkURL string, excludeParticipants []string) int {
-	if strings.TrimSpace(summary) == "" {
+	if strings.TrimSpace(summary) == "" || o.wl.GroupOnlyOutreach {
 		return 0
 	}
 	if paused, err := o.store.IsPaused(ctx); err != nil || paused {

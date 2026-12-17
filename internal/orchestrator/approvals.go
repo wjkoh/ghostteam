@@ -107,6 +107,12 @@ func (o *Orchestrator) ReviewApprovalWithOptions(ctx context.Context, aprID, act
 // approval-gated Telegram group chat with @mention and inline one-tap buttons (preserving apr.TargetUserID
 // as the authoritative owner for hybrid callback attribution) and rolling back to pending if Telegram send fails.
 func (o *Orchestrator) ReviewOutreachApproval(ctx context.Context, aprID, action, editedBody string, editedOptions []string, deliveryChatID int64, reason string, actorID int64) (store.Approval, error) {
+	return o.ReviewOutreachApprovalWithMention(ctx, aprID, action, editedBody, editedOptions, deliveryChatID, true, reason, actorID)
+}
+
+// ReviewOutreachApprovalWithMention approves or rejects a pending approval with explicit control over whether
+// to prepend the target teammate's @handle when delivering to an approval-gated Telegram group chat.
+func (o *Orchestrator) ReviewOutreachApprovalWithMention(ctx context.Context, aprID, action, editedBody string, editedOptions []string, deliveryChatID int64, includeMention bool, reason string, actorID int64) (store.Approval, error) {
 	apr, err := o.store.GetApproval(ctx, aprID)
 	if err != nil {
 		return store.Approval{}, err
@@ -182,13 +188,15 @@ func (o *Orchestrator) ReviewOutreachApproval(ctx context.Context, aprID, action
 				return rollbackPending(policy.ErrSilentGroupWriteBlocked)
 			}
 			sendText := apr.Body
-			if targetUser, ok := o.lookupUser(ctx, apr.TargetUserID); ok && strings.TrimSpace(targetUser.Handle) != "" {
-				handle := strings.TrimSpace(targetUser.Handle)
-				if !strings.HasPrefix(handle, "@") {
-					handle = "@" + handle
-				}
-				if !strings.Contains(strings.ToLower(sendText), strings.ToLower(handle)) {
-					sendText = handle + " " + sendText
+			if includeMention {
+				if targetUser, ok := o.lookupUser(ctx, apr.TargetUserID); ok && strings.TrimSpace(targetUser.Handle) != "" {
+					handle := strings.TrimSpace(targetUser.Handle)
+					if !strings.HasPrefix(handle, "@") {
+						handle = "@" + handle
+					}
+					if !strings.Contains(strings.ToLower(sendText), strings.ToLower(handle)) {
+						sendText = handle + " " + sendText
+					}
 				}
 			}
 			markup := buildGroupOutreachMarkup(apr.ID, opts)
@@ -205,6 +213,9 @@ func (o *Orchestrator) ReviewOutreachApproval(ctx context.Context, aprID, action
 				return rollbackPending(fmt.Errorf("blocked by policy: %s", dec.Reason))
 			}
 		} else {
+			if o.wl.GroupOnlyOutreach {
+				return rollbackPending(errors.New("1:1 DM delivery disabled in group_only_outreach mode; select an approval-gated group"))
+			}
 			markup := buildOutreachMarkup(apr.ID, opts)
 			dec, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 				ChatID:          apr.TargetUserID,

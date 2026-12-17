@@ -2642,3 +2642,59 @@ func FuzzExtractOOXMLText(f *testing.F) {
 		_ = extractOOXMLText(data)
 	})
 }
+
+func TestGroupOnlyOutreachBlocksOneToOneAndSupportsOptionalMention(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.GroupOnlyOutreach = true
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -99050, Name: "Sandbox Group", Mode: config.ModeApprovalGatedPost},
+	}
+	for i := range wl.Users {
+		if wl.Users[i].TelegramID == 10002 {
+			wl.Users[i].Handle = "@bob_exec"
+			wl.Users[i].Interests = []string{"rails"}
+		}
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "group_only.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg})
+	ctx := context.Background()
+
+	// 1. GroupOnlyOutreach suppresses 1:1 interest_share DM proposals.
+	if n := orch.NotifyInterestedTeammates(ctx, "meeting_recap", "mtg:1", "Rails Update", "Important rails custody update", "https://book.example.com/chapters/04-rails"); n != 0 {
+		t.Fatalf("expected 0 1:1 interest DMs when GroupOnlyOutreach=true, got %d", n)
+	}
+
+	// 2. Approving without a group target (deliveryChatID=0) fails closed and stays pending.
+	aprID, err := st.CreateApproval(ctx, store.Approval{
+		Kind:         "proactive_dm",
+		TargetUserID: 10002,
+		Body:         "Confirm custody rail?",
+		MetadataJSON: `{"options":["Confirmed","Need check"]}`,
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+	if _, err := orch.ReviewOutreachApprovalWithMention(ctx, aprID, "approve", "", nil, 0, true, "", 10001); err == nil {
+		t.Fatal("expected error blocking 1:1 DM when GroupOnlyOutreach=true")
+	}
+
+	// 3. Approving to approval-gated group with includeMention=false sends without prepending @bob_exec.
+	if _, err := orch.ReviewOutreachApprovalWithMention(ctx, aprID, "approve", "", nil, -99050, false, "", 10001); err != nil {
+		t.Fatalf("group send without mention failed: %v", err)
+	}
+	if len(tg.sent) != 1 || tg.sent[0].ChatID != -99050 || strings.Contains(tg.sent[0].Text, "@bob_exec") {
+		t.Fatalf("expected group send without @bob_exec mention, got %+v", tg.sent)
+	}
+}

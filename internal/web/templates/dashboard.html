@@ -107,13 +107,18 @@
         </select>
         {{end}}
         {{if and .ShowOptions $.ApprovalGroups}}
-        <label>Delivery Channel (1:1 DM or Group with @mention and one-tap buttons)</label>
+        <label>{{if $.GroupOnlyOutreach}}Target Group Chat (one-tap buttons + optional @mention){{else}}Delivery Channel (1:1 DM or Group with @mention and one-tap buttons){{end}}</label>
         <select name="delivery_chat_id" style="width:100%;padding:9px 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px;background:#fff;margin-bottom:8px">
-          <option value="0" selected>1:1 Direct Message to {{.Recipient}}</option>
+          {{if not $.GroupOnlyOutreach}}<option value="0" selected>1:1 Direct Message to {{.Recipient}}</option>{{end}}
           {{range $.ApprovalGroups}}
-          <option value="{{.ChatID}}">Group: {{.Name}} (@mention + buttons)</option>
+          <option value="{{.ChatID}}">Group: {{.Name}}</option>
           {{end}}
         </select>
+        <input type="hidden" name="mention_control" value="1">
+        <label style="display:flex;align-items:center;gap:8px;text-transform:none;font-size:13px;font-weight:500;color:var(--ink);margin:2px 0 10px">
+          <input type="checkbox" name="include_mention" value="1" checked style="width:auto;margin:0">
+          Mention {{.Recipient}} in group message
+        </label>
         {{end}}
         {{if .IsReconcile}}
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin-bottom:10px">
@@ -136,11 +141,11 @@
           <label>{{if .IsReconcile}}Recommended Synthesis (editable before committing){{else}}Draft Source (editable before sending){{end}}</label>
           <textarea name="body">{{.Body}}</textarea>
           {{if .ShowOptions}}
-          <label>One-Tap Telegram Reply Buttons (one option per line; "7일 알림 끄기" added automatically)</label>
+          <label>{{if $.GroupOnlyOutreach}}One-Tap Group Reply Buttons (one option per line){{else}}One-Tap Telegram Reply Buttons (one option per line; "7일 알림 끄기" added automatically){{end}}</label>
           {{if .Options}}
           <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">
             {{range .Options}}<span class="pill kind">{{.}}</span>{{end}}
-            <span class="pill" style="background:#f1f5f9;color:#475569">7일 알림 끄기</span>
+            {{if not $.GroupOnlyOutreach}}<span class="pill" style="background:#f1f5f9;color:#475569">7일 알림 끄기</span>{{end}}
           </div>
           {{end}}
           <textarea name="options" style="min-height:76px;font-size:14px" placeholder="Option 1&#10;Option 2&#10;Option 3">{{.OptionsText}}</textarea>
