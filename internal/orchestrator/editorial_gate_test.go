@@ -69,15 +69,15 @@ func (b *fakeBookWriter) Search(context.Context, string) (string, error) { retur
 func (b *fakeBookWriter) ReadChapter(_ context.Context, slug string) (string, error) {
 	return "# " + slug + "\n\nExisting content.", nil
 }
-func (b *fakeBookWriter) PatchChapter(_ context.Context, slug, newText, _ string) error {
+func (b *fakeBookWriter) PatchChapter(_ context.Context, slug, _, content string) error {
 	b.patchedSlugs = append(b.patchedSlugs, slug)
 	if b.patchedBody == nil {
 		b.patchedBody = make(map[string]string)
 	}
-	b.patchedBody[slug] = newText
+	b.patchedBody[slug] = content
 	return nil
 }
-func (b *fakeBookWriter) PatchChapterSurgical(_ context.Context, slug, _, newText, _, _ string) error {
+func (b *fakeBookWriter) PatchChapterSurgical(_ context.Context, slug, _, _, _, newText string) error {
 	b.patchedSlugs = append(b.patchedSlugs, slug)
 	if b.patchedBody == nil {
 		b.patchedBody = make(map[string]string)

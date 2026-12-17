@@ -175,7 +175,7 @@ func (o *Orchestrator) RunPassiveGroupDigestSweep(ctx context.Context, now time.
 		if len(b.lines) == 0 || (b.totalRunes < 25 && len(b.lines) < 2) {
 			continue
 		}
-		transcript := truncateRunes(strings.Join(b.lines, "\n"), 12000)
+		transcript := truncateRunes(strings.Join(b.lines, "\n"), 40000)
 		sourceRef := fmt.Sprintf("chat:%d:rowid:%d", chatID, maxRowID)
 		eventTime := b.latestAt
 		if eventTime.IsZero() {
@@ -186,7 +186,7 @@ func (o *Orchestrator) RunPassiveGroupDigestSweep(ctx context.Context, now time.
 			SourceKind:  "telegram_group_digest",
 			SourceRef:   sourceRef,
 			Sensitivity: "working_draft",
-			Content:     fmt.Sprintf("[%s] %s", b.roomName, truncateRunes(transcript, 4000)),
+			Content:     fmt.Sprintf("[%s] %s", b.roomName, truncateRunes(transcript, 24000)),
 		}); nErr != nil {
 			o.log.Warn("failed to save passive group digest note", "chat_id", chatID, "err", nErr)
 		}
@@ -358,7 +358,7 @@ func (o *Orchestrator) ingestGroupAttachment(ctx context.Context, msg telegram.M
 		strings.Contains(lowerMime, "presentationml") ||
 		strings.Contains(lowerMime, "spreadsheetml") {
 		if txt := extractOOXMLText(data); txt != "" {
-			return fmt.Sprintf("Office file (%s): %s", fileName, truncateRunes(txt, 3200))
+			return fmt.Sprintf("Office file (%s): %s", fileName, truncateRunes(txt, 12000))
 		}
 	}
 
@@ -366,7 +366,11 @@ func (o *Orchestrator) ingestGroupAttachment(ctx context.Context, msg telegram.M
 	if ext == ".pdf" || lowerMime == "application/pdf" || ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || strings.HasPrefix(lowerMime, "image/") {
 		if analyzer, ok := o.synth.(AttachmentAnalyzer); ok {
 			if summary, aErr := analyzer.AnalyzeAttachment(ctx, data, mimeType, fileName, caption); aErr == nil && strings.TrimSpace(summary) != "" {
-				return fmt.Sprintf("File (%s): %s", fileName, truncateRunes(strings.TrimSpace(summary), 2500))
+				limit := 3000
+				if ext == ".pdf" || lowerMime == "application/pdf" {
+					limit = 12000
+				}
+				return fmt.Sprintf("File (%s): %s", fileName, truncateRunes(strings.TrimSpace(summary), limit))
 			} else if aErr != nil {
 				o.log.Warn("multimodal attachment analysis failed", "file", fileName, "err", aErr)
 			}
@@ -421,14 +425,14 @@ func extractOOXMLText(data []byte) string {
 						out.WriteByte(' ')
 					}
 					out.WriteString(chunk)
-					if out.Len() >= 8000 {
+					if out.Len() >= 16000 {
 						break
 					}
 				}
 			}
 		}
 		_ = rc.Close()
-		if out.Len() >= 8000 {
+		if out.Len() >= 16000 {
 			break
 		}
 	}

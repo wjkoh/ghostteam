@@ -119,10 +119,11 @@ func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.Ed
 			"ZERO inline parentheses (...), ZERO em dashes (—), ZERO scare quotes, ZERO inline backticks around prose, numbers, percentages, currencies, dates, or names, and ZERO body horizontal rules (---). " +
 			"Escape literal dollar signs in prose and tables as \\$ (for example \\$2M, \\$0.01) so KaTeX math rendering never triggers. " +
 			"Structure cleanly with: # Title, ONE single-line metadata header directly under the title (format: 'Weekday, Month DD, YYYY · Participants: Name 1, Name 2 · Author: " + authorLabel + "'; NEVER use a Call Overview metadata table), ## 1. Executive Summary, structured analytical sections with Markdown tables, outbound relative Markdown links (/chapters/<slug>) to relevant Master Book chapters from the TOC, explicit connection to the most recent briefing where relevant, and a closing section containing a Markdown Action Items table with columns | Action Item | Owner | Timing & Scope |. " +
-			"Ground EVERY number, name, and claim strictly in the provided source transcript. Output ONLY the finished Markdown with no code fence wrapper."
+			"Ground EVERY number, name, and claim strictly in the provided source transcript, anchoring relative timing phrases (such as 'this year' or Korean '연내') to explicit calendar years or quarters. Output ONLY the finished Markdown with no code fence wrapper."
 	} else {
 		sysPrompt = "You are writing a concise, publication-grade Markdown section to append cleanly to an existing Master Book chapter. " +
-			"Read the existing chapter excerpt carefully so your heading level, tone, numbering, and cross-links match seamlessly without duplicating existing content. " +
+			"Read the existing chapter excerpt carefully so your heading level, tone, numbering, established proper-noun casing, and cross-links match seamlessly without duplicating existing content. " +
+			"Anchor any relative timing phrases (such as 'this year' or Korean '연내') to explicit calendar years or quarters. " +
 			"Strictly obey the provided Master Book STYLE_GUIDE and Strunk & White prose standards: " +
 			"active voice, crisp 12-20 word sentences, Markdown tables over nested bullet walls, " +
 			"bold lead-ins for bullets and first-column table labels only, " +
@@ -186,6 +187,7 @@ func (c *Compiler) DraftSurgicalPatch(ctx context.Context, req orchestrator.Edit
 		"PREFER surgical in-place integration over stacking a new subsection at the bottom: locate the exact existing table, bullet list, or narrative paragraph in ExistingChapter where the new evidence belongs, copy that verbatim contiguous block into old_text, and write the cleanly updated block (preserving existing verified facts while adding the new signal and relative /chapters/... cross-link) in new_text. " +
 		"Only leave old_text empty (appending a concise new ### section) if no existing section in the chapter fits the update. " +
 		"REFERENCE STUB SAFETY: When the editorial intent is a Reference Stub or placeholder for an out-of-scope or third-party confidential benchmark, NEVER copy confidential third-party client financials, personal advisor names, or private PII from the raw source into new_text; keep new_text to a concise sanitized stub explaining what the benchmark covers, why full detail is withheld for now, and noting that the AI agent holds the breakdown in working memory and can expand it on request. " +
+		"ENTITY CASING & DATE ANCHORING: Preserve exact established proper-noun spelling and capitalization already used in ExistingChapter unless the source explicitly announces a rename. Always anchor relative timing phrases (such as 'this year' or Korean '연내') to an explicit calendar year or quarter supported by the source. " +
 		"Strictly obey STYLE_GUIDE: Strunk & White active voice, 12-20 word sentences, bold lead-ins only, zero inline parentheses, zero em dashes, zero scare quotes, zero inline backticks around prose/numbers/names, escape literal dollar signs as \\$ (e.g. \\$2M), and no duplicate Source: footer. " +
 		"Respond ONLY with JSON: {\"old_text\":\"verbatim excerpt from ExistingChapter or empty string\",\"new_text\":\"updated Markdown replacement\"}."
 

@@ -537,3 +537,205 @@ func TestCompilerReferenceStubPromptsInPass1AndPass2(t *testing.T) {
 		t.Fatalf("Pass-2 Reference Stub safety check failed: seen=%v patch=%+v err=%v", seenPass2Stub, patch, err)
 	}
 }
+
+func TestAnalyzeAttachmentPDFWideBudgetAndFullDeckPrompt(t *testing.T) {
+	pdfBody := strings.Repeat("Slide summary detail. ", 430) + "SLIDE_28_TRACK_B_MODULAR_CORE"
+	overLimitPDF := strings.Repeat("X", 13500)
+	imgBody := strings.Repeat("Y", 3200)
+
+	var seenPDFPrompt, seenImgPrompt bool
+	callIdx := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rawBody, _ := json.Marshal(body)
+		s := string(rawBody)
+		w.Header().Set("Content-Type", "application/json")
+		callIdx++
+		switch callIdx {
+		case 1:
+			if strings.Contains(s, "10000 characters") &&
+				strings.Contains(s, "FINAL page or slide") &&
+				strings.Contains(s, "confidentiality markings") &&
+				strings.Contains(s, "slide column heading") {
+				seenPDFPrompt = true
+			}
+			resp, _ := json.Marshal(map[string]any{
+				"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": pdfBody}}}}},
+			})
+			_, _ = w.Write(resp)
+		case 2:
+			resp, _ := json.Marshal(map[string]any{
+				"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": overLimitPDF}}}}},
+			})
+			_, _ = w.Write(resp)
+		case 3:
+			if strings.Contains(s, "2400 characters") {
+				seenImgPrompt = true
+			}
+			resp, _ := json.Marshal(map[string]any{
+				"candidates": []any{map[string]any{"content": map[string]any{"parts": []any{map[string]any{"text": imgBody}}}}},
+			})
+			_, _ = w.Write(resp)
+		default:
+			http.Error(w, "unexpected call", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL})
+	cli.SetHTTPClient(srv.Client())
+	synth := NewSynthesizer(cli, "https://book.example.com")
+	ctx := context.Background()
+
+	// 1. Multi-page PDF must keep late slides well beyond the old 2500-rune cap.
+	gotPDF, err := synth.AnalyzeAttachment(ctx, []byte("%PDF-1.7 deck"), "application/pdf", "partner_29slides.pdf", "Partner deck")
+	if err != nil {
+		t.Fatalf("AnalyzeAttachment PDF: %v", err)
+	}
+	if !seenPDFPrompt {
+		t.Fatalf("expected PDF prompt to require 10000-char full-deck extraction with date anchoring and confidentiality markings")
+	}
+	if !strings.Contains(gotPDF, "SLIDE_28_TRACK_B_MODULAR_CORE") || len([]rune(gotPDF)) < 9000 {
+		t.Fatalf("multi-page PDF extraction was prematurely truncated: len=%d", len([]rune(gotPDF)))
+	}
+
+	// 2. Hard ceiling still caps runaway PDF extraction at 12000 runes.
+	gotCapped, err := synth.AnalyzeAttachment(ctx, []byte("%PDF-1.7 huge"), "application/pdf", "huge.pdf", "")
+	if err != nil {
+		t.Fatalf("AnalyzeAttachment huge PDF: %v", err)
+	}
+	if len([]rune(gotCapped)) > 12000 {
+		t.Fatalf("expected PDF cap <= 12000 runes, got %d", len([]rune(gotCapped)))
+	}
+
+	// 3. Single-image attachments stay compact (<= 2500 runes).
+	gotImg, err := synth.AnalyzeAttachment(ctx, []byte("\x89PNG\r\n\x1a\n"), "image/png", "chart.png", "")
+	if err != nil {
+		t.Fatalf("AnalyzeAttachment PNG: %v", err)
+	}
+	if !seenImgPrompt || len([]rune(gotImg)) > 2500 {
+		t.Fatalf("expected PNG cap <= 2500 runes with 2400-char prompt, seen=%v len=%d", seenImgPrompt, len([]rune(gotImg)))
+	}
+}
+
+func TestDecisionGateThirdPartyCustodyScopingPrompt(t *testing.T) {
+	var seenDecisionScope, seenFallbackScope bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rawBody, _ := json.Marshal(body)
+		s := string(rawBody)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/decisions") {
+			if strings.Contains(s, "OUR OWN platform") && strings.Contains(s, "third-party partner bank") {
+				seenDecisionScope = true
+			}
+			// Simulate model respecting scope: third-party bank briefing -> 0.08, own platform custody -> 0.91.
+			p := 0.08
+			if strings.Contains(s, "Our platform must hold client deposits") {
+				p = 0.91
+			}
+			resp, _ := json.Marshal(map[string]any{
+				"answers": map[string]any{
+					"custody_conflict":  map[string]any{"type": "noul", "noul": p, "confidence": 0.95},
+					"advisory_conflict": map[string]any{"type": "noul", "noul": 0.05, "confidence": 0.95},
+				},
+			})
+			_, _ = w.Write(resp)
+			return
+		}
+		if strings.Contains(s, "OUR OWN platform") && strings.Contains(s, "third-party partner bank") {
+			seenFallbackScope = true
+		}
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"conflict\":false,\"reason\":\"\"}"}]}}]}`))
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+
+	// 1. Native gemini-decision-2 path.
+	decCli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL, DecisionModel: "gemini-decision-2"})
+	decCli.SetHTTPClient(srv.Client())
+	decGate := NewDecisionGate(decCli)
+
+	partnerCheck, err := decGate.CheckContradiction(ctx, "briefing-2026-12-17-partner-bank", "Acme Bank runs a licensed digital asset platform where Fireblocks provides custody for Acme Bank retail accounts.")
+	if err != nil || partnerCheck.Conflict || !seenDecisionScope {
+		t.Fatalf("third-party partner bank briefing must not trip zero-custody conflict: seen=%v check=%+v err=%v", seenDecisionScope, partnerCheck, err)
+	}
+	ownCheck, err := decGate.CheckContradiction(ctx, "04-rails", "Our platform must hold client deposits in an omnibus account before wiring.")
+	if err != nil || !ownCheck.Conflict {
+		t.Fatalf("own-platform custody proposal must still halt fail-closed: check=%+v err=%v", ownCheck, err)
+	}
+
+	// 2. Non-decision JSON fallback path.
+	fbCli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL, DecisionModel: "gemini-4-neon"})
+	fbCli.SetHTTPClient(srv.Client())
+	fbGate := NewDecisionGate(fbCli)
+	fbCheck, err := fbGate.CheckContradiction(ctx, "briefing-2026-12-17-partner-bank", "Acme Bank uses licensed custody.")
+	if err != nil || fbCheck.Conflict || !seenFallbackScope {
+		t.Fatalf("fallback gate must scope third-party partner bank descriptions: seen=%v check=%+v err=%v", seenFallbackScope, fbCheck, err)
+	}
+}
+
+func TestCompilerEntityCasingAndDateAnchoringPrompts(t *testing.T) {
+	var seenSurgicalRules, seenChapterRules, seenFactDateRule, seenEditorCasingRule bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		rawBody, _ := json.Marshal(body)
+		s := string(rawBody)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(s, "Preserve exact established proper-noun spelling"):
+			seenSurgicalRules = true
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"old_text\":\"Old\",\"new_text\":\"Alpha Nex plans 2027 launch.\"}"}]}}]}`))
+		case strings.Contains(s, "established proper-noun casing") && strings.Contains(s, "explicit calendar years or quarters"):
+			seenChapterRules = true
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"## Update\nAlpha Nex plans 2027 launch."}]}}]}`))
+		case strings.Contains(s, "Fact and Confidentiality Auditor"):
+			if strings.Contains(s, "flagging ambiguous relative timing phrases") {
+				seenFactDateRule = true
+			}
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"score\":0.92,\"verdict\":\"approve\",\"findings\":\"Dates anchored cleanly.\",\"fix_suggestions\":\"\"}"}]}}]}`))
+		case strings.Contains(s, "Editor and Continuity Critic"):
+			if strings.Contains(s, "consistent proper-noun spelling and casing") {
+				seenEditorCasingRule = true
+			}
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"score\":0.94,\"verdict\":\"approve\",\"findings\":\"Casing matches existing chapter.\",\"fix_suggestions\":\"\"}"}]}}]}`))
+		default:
+			http.Error(w, "missing expected rules", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL})
+	cli.SetHTTPClient(srv.Client())
+	comp := NewCompiler(cli)
+	ctx := context.Background()
+
+	if _, err := comp.DraftSurgicalPatch(ctx, orchestrator.EditorialDraftRequest{
+		Slug:            "briefing-2026-12-17-partner",
+		ExistingChapter: "## 5. Roadmap\nAlpha Nex operates the retail hub.",
+		RawContent:      "Slide 4 under 2027 column: regulator to announce rules this year; alphaNEX hub.",
+	}); err != nil || !seenSurgicalRules {
+		t.Fatalf("DraftSurgicalPatch missing casing/date anchoring rules: seen=%v err=%v", seenSurgicalRules, err)
+	}
+	if _, err := comp.DraftChapterMarkdown(ctx, orchestrator.EditorialDraftRequest{
+		Mode:            "patch",
+		Slug:            "briefing-2026-12-17-partner",
+		ExistingChapter: "## 5. Roadmap\nAlpha Nex operates the retail hub.",
+		RawContent:      "Slide 4 under 2027 column: regulator to announce rules this year.",
+	}); err != nil || !seenChapterRules {
+		t.Fatalf("DraftChapterMarkdown missing casing/date anchoring rules: seen=%v err=%v", seenChapterRules, err)
+	}
+	if _, err := comp.AuditBookDraft(ctx, orchestrator.BookAuditRequest{
+		Mode:            "patch",
+		Slug:            "briefing-2026-12-17-partner",
+		ExistingChapter: "Alpha Nex operates the retail hub.",
+		DraftMarkdown:   "Alpha Nex expects regulator rules in 2027.",
+		RawContent:      "Slide 4 under 2027 column: regulator rules.",
+	}); err != nil || !seenFactDateRule || !seenEditorCasingRule {
+		t.Fatalf("AuditBookDraft missing date/casing audit rules: fact=%v editor=%v err=%v", seenFactDateRule, seenEditorCasingRule, err)
+	}
+}

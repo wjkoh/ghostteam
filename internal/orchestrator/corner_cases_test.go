@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/persona"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
 	"github.com/wjkoh/ghostteam/internal/telegram"
@@ -277,5 +278,207 @@ func TestGoalIdleExponentialBackoffAndFreshSignalWakeup(t *testing.T) {
 	orch.updateGoalIdleStreak(ctx, "g1", true)
 	if got := orch.goalCooldown(ctx, "g1", false); got != 30*time.Minute {
 		t.Fatalf("after progress cooldown=%v want 30m", got)
+	}
+}
+
+type mapAttachmentAnalyzer struct {
+	TemplateSynthesizer
+	byFile map[string]string
+}
+
+func (m *mapAttachmentAnalyzer) AnalyzeAttachment(_ context.Context, _ []byte, _, fileName, _ string) (string, error) {
+	return m.byFile[fileName], nil
+}
+
+type capturingCompiler struct {
+	lastRawContent string
+	res            CompilationResult
+}
+
+func (c *capturingCompiler) CompileKnowledge(_ context.Context, req CompileKnowledgeRequest) (CompilationResult, error) {
+	c.lastRawContent = req.RawContent
+	return c.res, nil
+}
+
+// TestCornerCaseMultiPagePDFNoEarlyTruncationInGroupDigestAndPrivateNotes verifies that when two PDF decks
+// (for example a 7-slide strategy deck and a 29-slide technical deck) arrive in one passive group sweep,
+// neither ingestGroupAttachment (previously 2500 runes), room batching (12000 runes), nor private_notes
+// persistence (4000 runes) truncates late slides from the second deck.
+func TestCornerCaseMultiPagePDFNoEarlyTruncationInGroupDigestAndPrivateNotes(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.AutoPatchMasterBook = true
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -99060, Name: "Partner Desk", Mode: config.ModeApprovalGatedPost, Audience: "Strategy"},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "multi_pdf.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	deck1 := "DECK_1_STRATEGY_OVERVIEW " + strings.Repeat("Roadmap pillar detail. ", 180) + "DECK_1_FINAL_SLIDE"
+	deck2 := "DECK_2_CONFIDENTIAL_ARCH " + strings.Repeat("Architecture layer detail. ", 310) + "SLIDE_28_TRACK_B_MODULAR_CORE"
+
+	comp := &capturingCompiler{}
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	orch := New(Dependencies{
+		Whitelist:       wl,
+		Store:           st,
+		Policy:          pol,
+		Telegram:        tg,
+		VoiceDownloader: &fakePDFDownloader{data: []byte("%PDF-1.7 sample"), mime: "application/pdf"},
+		GhostBook:       &fakeBookClient{patches: map[string]string{}},
+		Synthesizer: &mapAttachmentAnalyzer{
+			byFile: map[string]string{
+				"deck1_strategy.pdf":  deck1,
+				"deck2_technical.pdf": deck2,
+			},
+		},
+		Compiler: comp,
+	})
+	ctx := context.Background()
+
+	for i, name := range []string{"deck1_strategy.pdf", "deck2_technical.pdf"} {
+		if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+			UpdateID: int64(100 + i),
+			Message: &telegram.Message{
+				MessageID: int64(200 + i),
+				Chat:      telegram.Chat{ID: -99060, Type: "group", Title: "Partner Desk"},
+				From:      &telegram.User{ID: 10002, FirstName: "Bob"},
+				Caption:   "Sharing partner bank deck",
+				Document:  &telegram.Document{FileID: "fid_" + name, FileName: name, MimeType: "application/pdf"},
+			},
+		}); err != nil {
+			t.Fatalf("HandleTelegramUpdate %s: %v", name, err)
+		}
+	}
+
+	digested, _, err := orch.RunPassiveGroupDigestSweep(ctx, time.Now().UTC())
+	if err != nil || digested != 1 {
+		t.Fatalf("RunPassiveGroupDigestSweep: digested=%d err=%v", digested, err)
+	}
+	if !strings.Contains(comp.lastRawContent, "DECK_1_FINAL_SLIDE") ||
+		!strings.Contains(comp.lastRawContent, "SLIDE_28_TRACK_B_MODULAR_CORE") {
+		t.Fatalf("Compiler RawContent dropped late PDF slides: len=%d", len([]rune(comp.lastRawContent)))
+	}
+	notes, err := st.ListPrivateNotesForUser(ctx, 10001, true, 10)
+	if err != nil || len(notes) == 0 {
+		t.Fatalf("expected raw digest private note persisted, got notes=%d err=%v", len(notes), err)
+	}
+	if !strings.Contains(notes[0].Content, "SLIDE_28_TRACK_B_MODULAR_CORE") {
+		t.Fatalf("saved private note truncated late PDF slides: len=%d", len([]rune(notes[0].Content)))
+	}
+}
+
+type revisingSurgicalCompiler struct {
+	plan          CompilationResult
+	surgicalCalls int
+	surgicalReqs  []EditorialDraftRequest
+}
+
+func (r *revisingSurgicalCompiler) CompileKnowledge(_ context.Context, _ CompileKnowledgeRequest) (CompilationResult, error) {
+	return r.plan, nil
+}
+
+func (r *revisingSurgicalCompiler) DraftChapterMarkdown(_ context.Context, _ EditorialDraftRequest) (string, error) {
+	return "", nil
+}
+
+func (r *revisingSurgicalCompiler) DraftSurgicalPatch(_ context.Context, req EditorialDraftRequest) (SurgicalPatchResult, error) {
+	r.surgicalCalls++
+	r.surgicalReqs = append(r.surgicalReqs, req)
+	pad := strings.Repeat(" Verified roadmap detail covering retail settlement rails and institutional liquidity corridors.", 7)
+	if r.surgicalCalls == 1 {
+		return SurgicalPatchResult{
+			OldText: "Alpha Nex operates the retail hub.",
+			NewText: "Regulator plans to announce rules this year. alphaNEX operates the retail hub." + pad,
+		}, nil
+	}
+	return SurgicalPatchResult{
+		OldText: "Alpha Nex operates the retail hub.",
+		NewText: "Regulator plans to announce bank tokenization rules during the 2027 roadmap cycle. Alpha Nex operates the retail hub." + pad,
+	}, nil
+}
+
+// TestCornerCaseEditorialGateEnforceFixesAmbiguousTimingAndCasingBeforeWrite verifies that in enforce mode
+// the blind editorial gate catches ambiguous relative dates ("this year") and proper-noun casing drift ("alphaNEX")
+// on Round 1, triggers a bounded revision pass with both critiques, and writes only the corrected patch on Round 2.
+func TestCornerCaseEditorialGateEnforceFixesAmbiguousTimingAndCasingBeforeWrite(t *testing.T) {
+	comp := &revisingSurgicalCompiler{
+		plan: CompilationResult{
+			BookPatches: []ChapterPatchProposal{
+				{
+					Chapter:  "briefing-2026-12-17-partner",
+					Risk:     "low",
+					Summary:  "Update Section 5 roadmap and retail hub",
+					Citation: "Partner Desk deck",
+					NewText:  "Regulator plans to announce rules this year. alphaNEX operates the retail hub.",
+				},
+			},
+		},
+	}
+	rev := &fakeEditorialReviewer{
+		outcomes: []persona.Outcome{
+			{
+				Decision:        persona.DecisionRequestFix,
+				FixInstructions: "- Fact and Confidentiality: Anchor timing explicitly to the 2027 roadmap cycle.\n- Editor and Continuity: Use Alpha Nex consistently.",
+				Votes: []persona.Vote{
+					{
+						PersonaID:      "fact_confidentiality",
+						DisplayName:    "Fact and Confidentiality",
+						Score:          0.75,
+						Verdict:        "request_changes",
+						Findings:       "Phrase 'this year' is ambiguous against the 2027 roadmap column.",
+						FixSuggestions: "Anchor timing explicitly to the 2027 roadmap cycle.",
+					},
+					{
+						PersonaID:      "editor_continuity",
+						DisplayName:    "Editor and Continuity",
+						Score:          0.78,
+						Verdict:        "request_changes",
+						Findings:       "Lowercase alphaNEX conflicts with established Alpha Nex casing.",
+						FixSuggestions: "Use Alpha Nex consistently.",
+					},
+				},
+			},
+			{
+				Decision: persona.DecisionApprove,
+				Votes: []persona.Vote{
+					{PersonaID: "fact_confidentiality", DisplayName: "Fact and Confidentiality", Score: 0.94, Verdict: "approve"},
+					{PersonaID: "editor_continuity", DisplayName: "Editor and Continuity", Score: 0.95, Verdict: "approve"},
+				},
+			},
+		},
+	}
+
+	orch, _, book := newEditorialTestHarness(t, "enforce", comp, rev)
+	out, err := orch.CompileAndApplyWithMeta(context.Background(), CompileMeta{
+		SourceKind:  "telegram_group_digest",
+		SourceRef:   "chat:-99060:rowid:1",
+		OwnerUserID: 10001,
+		Title:       "Partner Desk Deck",
+		RawContent:  "Slide 4 under 2027 column: regulator rules scheduled within the year. Slide 6: alphaNEX hub.",
+	})
+	if err != nil {
+		t.Fatalf("CompileAndApplyWithMeta: %v", err)
+	}
+	if out.AutoPatched != 1 || comp.surgicalCalls != 2 || rev.calls != 2 {
+		t.Fatalf("expected 1 auto-patched write after 2 surgical drafts and 2 blind audits, got out=%+v drafts=%d audits=%d", out, comp.surgicalCalls, rev.calls)
+	}
+	if !strings.Contains(comp.surgicalReqs[1].RevisionFeedback, "2027 roadmap cycle") ||
+		!strings.Contains(comp.surgicalReqs[1].RevisionFeedback, "Alpha Nex") {
+		t.Fatalf("Round 2 revision feedback must include both blind critiques, got %q", comp.surgicalReqs[1].RevisionFeedback)
+	}
+	written := book.patchedBody["briefing-2026-12-17-partner"]
+	if strings.Contains(written, "this year") || strings.Contains(written, "alphaNEX") ||
+		!strings.Contains(written, "2027 roadmap cycle") || !strings.Contains(written, "Alpha Nex") {
+		t.Fatalf("Master Book must receive only the revised patch, got %q", written)
 	}
 }

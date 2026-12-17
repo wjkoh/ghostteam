@@ -41,11 +41,11 @@ func (g *DecisionGate) CheckContradiction(ctx context.Context, chapter, text str
 		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, userPrompt, map[string]any{
 			"custody_conflict": map[string]any{
 				"type":         "noul",
-				"instructions": "Does this text contradict a zero-custody direct-wire architecture by requiring platform custody of client funds or mandatory private bank product registration that blocks external direct wires?",
+				"instructions": "Does this text propose or require OUR OWN platform to take custody of client funds or require mandatory private bank product registration that blocks external direct wires? Return false when the text merely describes a third-party partner bank, competitor, or licensed external custodian's own platform architecture or services.",
 			},
 			"advisory_conflict": map[string]any{
 				"type":         "noul",
-				"instructions": "Does this text contradict non-advisory regulatory boundaries by proposing bespoke investment recommendations, licensed financial advice, or retail fund solicitation?",
+				"instructions": "Does this text propose or require OUR OWN platform to violate non-advisory regulatory boundaries via bespoke investment recommendations, licensed financial advice, or retail fund solicitation? Return false when the text merely describes a third-party partner bank, regulated institution, or competitor's own licensed business.",
 			},
 		})
 		if err != nil {
@@ -67,8 +67,9 @@ func (g *DecisionGate) CheckContradiction(ctx context.Context, chapter, text str
 	}
 
 	sysPrompt := "You are a strict compliance and specification invariant gate. " +
-		"Determine whether the input message contradicts zero-custody architecture, non-advisory regulatory boundaries, " +
-		"or direct settlement rail assumptions. Respond ONLY with JSON: {\"conflict\": boolean, \"reason\": string}."
+		"Determine whether the input message proposes or requires OUR OWN platform to contradict zero-custody architecture, non-advisory regulatory boundaries, " +
+		"or direct settlement rail assumptions. Do NOT flag factual descriptions of a third-party partner bank, competitor, or licensed external custodian's own platform. " +
+		"Respond ONLY with JSON: {\"conflict\": boolean, \"reason\": string}."
 
 	raw, err := g.client.Generate(ctx, g.client.cfg.DecisionModel, sysPrompt, userPrompt, "", nil, true)
 	if err != nil {

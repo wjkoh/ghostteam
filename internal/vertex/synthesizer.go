@@ -460,12 +460,26 @@ func (s *Synthesizer) AnalyzeAttachment(ctx context.Context, data []byte, mimeTy
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
-	sysPrompt := "You are extracting factual knowledge from an attachment shared in an internal team Telegram group. " +
-		"Write a concise, dense, factual summary in the document's primary language (Korean or English) capturing: " +
-		"1) document title/type and author/organization if shown, 2) exact key numbers, dates, percentages, fees, timelines, and decisions, " +
-		"3) main table or slide takeaways, and 4) any open questions or action items. " +
-		"Never fabricate details not visible in the file. Keep strictly under 2400 characters."
-	userPrompt := fmt.Sprintf("File name: %s\nMessage caption: %s\n\nExtract the factual content from this attachment.", strings.TrimSpace(fileName), strings.TrimSpace(caption))
+	isPDF := strings.Contains(strings.ToLower(mimeType), "application/pdf") ||
+		strings.HasSuffix(strings.ToLower(strings.TrimSpace(fileName)), ".pdf")
+	targetChars := 2400
+	maxChars := 2500
+	if isPDF {
+		targetChars = 10000
+		maxChars = 12000
+	}
+	sysPrompt := fmt.Sprintf(
+		"You are extracting factual knowledge from an attachment shared in an internal team Telegram group. "+
+			"Write a dense, structured, factual extraction in the document's primary language (Korean or English) capturing: "+
+			"1) document title/type, author/organization, date, and any confidentiality markings (for example CONFIDENTIAL or INTERNAL ONLY), "+
+			"2) exact key numbers, dates, percentages, fees, timelines, partner names, and decisions, "+
+			"3) EVERY major section, table, or slide group from Slide 1 through the FINAL page or slide (never stop early or skip late roadmap, next-plan, or appendix slides; allocate compact coverage across the entire deck), "+
+			"4) exact calendar years or quarters for any relative timing phrases (anchor phrases like 'this year', 'next year', or Korean '연내' explicitly to the slide column heading or document year so timing is never ambiguous), and "+
+			"5) open questions, caveats/footnotes, or action items. "+
+			"Never fabricate details not visible in the file. Keep strictly under %d characters.",
+		targetChars,
+	)
+	userPrompt := fmt.Sprintf("File name: %s\nMessage caption: %s\n\nExtract the complete factual content across every page or slide of this attachment.", strings.TrimSpace(fileName), strings.TrimSpace(caption))
 
 	var (
 		out string
@@ -489,7 +503,7 @@ func (s *Synthesizer) AnalyzeAttachment(ctx context.Context, data []byte, mimeTy
 	if err != nil {
 		return "", err
 	}
-	return truncateRunes(strings.TrimSpace(out), 2500), nil
+	return truncateRunes(strings.TrimSpace(out), maxChars), nil
 }
 
 var _ orchestrator.QuarantineSanitizer = (*Synthesizer)(nil)
