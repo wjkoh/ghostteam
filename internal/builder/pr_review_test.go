@@ -67,6 +67,7 @@ func TestPRReviewClientEndToEnd(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/ghostteam/pulls/7/comments":
 			_ = json.NewEncoder(w).Encode([]map[string]any{
 				{"body": "Consider normalizing repoLabel.", "path": "agent_tools.go", "line": 495, "user": map[string]any{"login": "gemini-code-assist[bot]"}},
+				{"body": "Nit: add edge test.", "path": "agent_tools.go", "line": 497, "user": map[string]any{"login": "coderabbitai[bot]"}},
 				{"body": "Human note.", "path": "agent_tools.go", "line": 496, "user": map[string]any{"login": "bob"}},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/ghostteam/pulls/7/requested_reviewers":
@@ -109,8 +110,8 @@ func TestPRReviewClientEndToEnd(t *testing.T) {
 	if snap.CIStatus != "success" || snap.HeadSHA != "abc123" || !strings.Contains(snap.Diff, "func ok()") {
 		t.Fatalf("unexpected PR snapshot: %+v", snap)
 	}
-	if len(snap.Comments) != 4 || len(snap.GeminiComments) != 3 {
-		t.Fatalf("expected 4 total comments and 3 Gemini Code Assist comments, got total=%d gemini=%d", len(snap.Comments), len(snap.GeminiComments))
+	if len(snap.Comments) != 5 || len(snap.GeminiComments) != 4 {
+		t.Fatalf("expected 5 total comments and 4 automated AI reviewer comments, got total=%d ai=%d", len(snap.Comments), len(snap.GeminiComments))
 	}
 
 	// Filtering self-author skips HTTP call cleanly (prevents GitHub 422 on PAT-authored PRs).

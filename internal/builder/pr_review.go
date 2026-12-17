@@ -378,7 +378,20 @@ func (c *PRReviewClient) fetchAllComments(ctx context.Context, owner, repo strin
 
 func isGeminiReviewerLogin(login string) bool {
 	low := strings.ToLower(strings.TrimSpace(login))
-	return strings.Contains(low, "gemini-code-assist") || strings.Contains(low, "google-code-assist")
+	for _, bot := range []string{
+		"gemini-code-assist",
+		"google-code-assist",
+		"coderabbitai",
+		"copilot-pull-request-reviewer",
+		"greptile",
+		"cursor[bot]",
+		"claude[bot]",
+	} {
+		if strings.Contains(low, bot) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *PRReviewClient) do(ctx context.Context, method, endpoint, accept string, body any, maxBytes int64) (int, []byte, error) {
