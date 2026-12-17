@@ -244,8 +244,9 @@ func (o *Orchestrator) CompileAndApply(
 			continue
 		}
 
-		// Hybrid policy: only explicit risk="low" auto-patches; anything else queues 1-tap admin approval.
-		if strings.EqualFold(strings.TrimSpace(patch.Risk), "low") {
+		// Hybrid policy: explicit risk="low" always auto-patches; when AutoPatchMasterBook is enabled in the
+		// team whitelist, non-contradictory high-risk patches also write directly and notify pilot_admin.
+		if o.wl.AutoPatchMasterBook || strings.EqualFold(strings.TrimSpace(patch.Risk), "low") {
 			if err := o.applyPatchToGhostbook(ctx, patch, citation); err != nil {
 				o.log.Warn("compiler auto-patch failed, queueing approval fallback", "chapter", chapter, "err", err)
 				if qErr := o.queueBookPatchApproval(ctx, patch, citation); qErr == nil {
@@ -260,6 +261,17 @@ func (o *Orchestrator) CompileAndApply(
 				AfterText:  truncateRunes(newText, 600),
 				Decision:   "auto_patched:" + chapter,
 			})
+			if o.wl.AutoPatchMasterBook {
+				summaryLine := strings.TrimSpace(patch.Summary)
+				if summaryLine == "" {
+					summaryLine = truncateRunes(newText, 180)
+				}
+				msg := fmt.Sprintf("<b>Master Book Updated</b> · <code>%s</code>\n• %s", html.EscapeString(chapter), html.EscapeString(summaryLine))
+				if o.wl.GhostbookURL != "" {
+					msg += fmt.Sprintf("\n<a href=\"%s\">Open Master Book</a>", html.EscapeString(o.wl.GhostbookURL))
+				}
+				o.notifyAdminsHTML(ctx, msg)
+			}
 			out.AutoPatched++
 			continue
 		}
@@ -280,19 +292,22 @@ func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterP
 		commitMsg = fmt.Sprintf("ghostdesk(compiler): %s", truncateRunes(strings.TrimSpace(patch.Summary), 72))
 	}
 	if o.book != nil {
+		patched := false
 		if strings.TrimSpace(patch.OldText) != "" {
 			// Try surgical replacement when the chapter SHA can be read; otherwise fall back to PatchChapter.
 			if rawChap, err := o.book.ReadChapter(ctx, chapter); err == nil {
 				sha := extractRevisionSHA(rawChap)
 				if sha != "" {
 					if err := o.book.PatchChapterSurgical(ctx, chapter, commitMsg, sha, patch.OldText, citedNew); err == nil {
-						return nil
+						patched = true
 					}
 				}
 			}
 		}
-		if err := o.book.PatchChapter(ctx, chapter, commitMsg, citedNew); err != nil {
-			return err
+		if !patched {
+			if err := o.book.PatchChapter(ctx, chapter, commitMsg, citedNew); err != nil {
+				return err
+			}
 		}
 	}
 	if strings.TrimSpace(patch.TicketID) != "" {

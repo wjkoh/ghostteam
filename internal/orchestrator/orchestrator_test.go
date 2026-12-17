@@ -1379,3 +1379,52 @@ func TestInterestMatchedProactiveSharingAndPolicyGuards(t *testing.T) {
 		t.Fatalf("expected 0 shares for snoozed user, got %d", nSnooze)
 	}
 }
+
+func TestAutoPatchMasterBookWritesHighRiskDirectlyWhileHaltingConflicts(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.AutoPatchMasterBook = true
+	st, err := store.Open(filepath.Join(t.TempDir(), "autopatch.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	book := &fakeBookClient{}
+	comp := &fakeCompiler{
+		res: CompilationResult{
+			BookPatches: []ChapterPatchProposal{
+				{Chapter: "04-rails", Risk: "high", Citation: "Meeting m1", NewText: "Direct wire confirmed for Q1.", Summary: "Record direct wire"},
+				{Chapter: "04-rails", Risk: "high", Citation: "Bad claim", NewText: "custody required for every wire", Summary: "Must halt"},
+			},
+		},
+	}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		Ghostbook: book,
+		Compiler:  comp,
+	})
+	ctx := context.Background()
+
+	cRes, err := orch.CompileAndApply(ctx, "meeting", "m1", 0, "Sync", "Transcript")
+	if err != nil {
+		t.Fatalf("CompileAndApply: %v", err)
+	}
+	if cRes.AutoPatched != 1 || cRes.QueuedPatches != 0 || cRes.HaltedPatches != 1 {
+		t.Fatalf("expected 1 auto-patched, 0 queued, 1 conflict-halted, got %+v", cRes)
+	}
+	if !strings.Contains(book.patches["04-rails"], "Direct wire confirmed for Q1.") {
+		t.Fatalf("expected high-risk non-conflicting patch written directly, got %q", book.patches["04-rails"])
+	}
+	if strings.Contains(book.patches["04-rails"], "custody required") {
+		t.Fatal("contradictory patch must never be written even when AutoPatchMasterBook is true")
+	}
+}

@@ -32,6 +32,7 @@ type Whitelist struct {
 	MaxDirectReplyChars   int               `json:"max_direct_reply_chars,omitempty"`
 	MaxEmailSummaryChars  int               `json:"max_email_summary_chars"`
 	DailyEnrichmentBudget float64           `json:"daily_enrichment_budget_usd"`
+	AutoPatchMasterBook   bool              `json:"auto_patch_master_book,omitempty"`
 	SilentGroupChats      []SilentGroupChat `json:"silent_group_chats"`
 	Users                 []User            `json:"users"`
 	InitialGaps           []GapSeed         `json:"initial_gaps"`
