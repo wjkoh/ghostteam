@@ -2456,6 +2456,9 @@ func TestPassiveGroupDigestSweepCompilesSilentAndApprovalGroupsWithZeroOutbound(
 		if m.ChatID < 0 || m.Kind != policy.KindAdminControl {
 			t.Fatalf("passive group digest sweep must send ZERO group replies or teammate DMs, got %+v", m)
 		}
+		if !strings.Contains(m.Text, "<i>Trigger: Telegram Group Digest,") {
+			t.Fatalf("expected Master Book Updated notification to include human-readable Trigger line, got %q", m.Text)
+		}
 	}
 	notes, err := st.ListPrivateNotesForUser(ctx, 10001, false, 10)
 	if err != nil || len(notes) < 2 {

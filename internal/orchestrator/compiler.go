@@ -17,6 +17,44 @@ import (
 	"github.com/wjkoh/ghostteam/internal/store"
 )
 
+func formatCompilerTrigger(sourceKind, title, sourceRef string) string {
+	kind := strings.ToLower(strings.TrimSpace(sourceKind))
+	detail := strings.TrimSpace(title)
+	detail = strings.TrimPrefix(detail, "Telegram Group Discussion: ")
+	if detail == "" {
+		detail = strings.TrimSpace(sourceRef)
+	}
+	var label string
+	switch kind {
+	case "telegram_group_digest":
+		label = "Telegram Group Digest"
+	case "telegram_group_reply":
+		label = "Telegram Group Reply"
+	case "telegram_option_reply":
+		label = "Telegram Button Reply"
+	case "telegram_dm":
+		label = "Telegram DM"
+	case "meeting_transcript", "recall_meeting", "meeting_audio":
+		label = "Meeting Transcript"
+	case "email", "inbound_email":
+		label = "Inbound Email"
+	case "goal_supervisor", "agent_loop":
+		label = "Autonomous Goal Investigation"
+	case "book_guardian":
+		label = "Master Book Human Commit Sync"
+	default:
+		if kind == "" {
+			label = "Knowledge Compiler"
+		} else {
+			label = strings.ReplaceAll(kind, "_", " ")
+		}
+	}
+	if detail == "" {
+		return label
+	}
+	return fmt.Sprintf("%s, %s", label, truncateRunes(detail, 100))
+}
+
 func formatEventDatePT(t time.Time) string {
 	if t.IsZero() {
 		t = time.Now().UTC()
@@ -281,9 +319,11 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			out.UpdatedChapters = appendUniqueSlug(out.UpdatedChapters, slug)
 			out.UpdatedLinks = appendUniqueString(out.UpdatedLinks, chapURL)
 			if o.wl.AutoPatchMasterBook {
-				msg := fmt.Sprintf("<b>Master Book Briefing Created</b> · <code>%s</code>\n• %s", html.EscapeString(title), html.EscapeString(truncateRunes(nc.Summary, 180)))
+				trigger := formatCompilerTrigger(sourceKind, meta.Title, sourceRef)
+				msg := fmt.Sprintf("<b>Master Book Briefing Created</b>\n<i>Trigger: %s</i>\n\n<code>%s</code>\n• %s",
+					html.EscapeString(trigger), html.EscapeString(title), html.EscapeString(truncateRunes(nc.Summary, 180)))
 				if chapURL != "" {
-					msg += fmt.Sprintf("\n<a href=\"%s\">Open %s</a>", html.EscapeString(chapURL), html.EscapeString(title))
+					msg += fmt.Sprintf("\n\n<a href=\"%s\">Open %s</a>", html.EscapeString(chapURL), html.EscapeString(title))
 				}
 				o.notifyAdminsHTML(ctx, msg)
 			}
@@ -391,9 +431,11 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 				if summaryLine == "" {
 					summaryLine = truncateRunes(newText, 180)
 				}
-				msg := fmt.Sprintf("<b>Master Book Updated</b> · <code>%s</code>\n• %s", html.EscapeString(chapter), html.EscapeString(summaryLine))
+				trigger := formatCompilerTrigger(sourceKind, meta.Title, sourceRef)
+				msg := fmt.Sprintf("<b>Master Book Updated</b>\n<i>Trigger: %s</i>\n\n<code>%s</code>\n• %s",
+					html.EscapeString(trigger), html.EscapeString(chapter), html.EscapeString(summaryLine))
 				if sectionURL != "" {
-					msg += fmt.Sprintf("\n<a href=\"%s\">Open section in %s</a>", html.EscapeString(sectionURL), html.EscapeString(chapter))
+					msg += fmt.Sprintf("\n\n<a href=\"%s\">Open section in %s</a>", html.EscapeString(sectionURL), html.EscapeString(chapter))
 				}
 				o.notifyAdminsHTML(ctx, msg)
 			}
