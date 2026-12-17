@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
+	"github.com/wjkoh/ghostteam/internal/persona"
 )
 
 var _ orchestrator.SelfImprovementPanel = (*Compiler)(nil)
@@ -60,34 +61,90 @@ func (c *Compiler) DiscoverImprovements(ctx context.Context, req orchestrator.Se
 	return parsed.Proposals, nil
 }
 
-// EvaluateProposal runs a strict four-persona critique panel (product_value, architect_security,
-// simplicity_roi, strategic_alignment) to decide whether a proposal should auto-ship as a PR,
-// be escalated for a human team decision, or be dropped silently.
+// EvaluateProposal runs four truly blind, isolated parallel persona calls via internal/persona.Runner
+// (product_value, architect_security, simplicity_roi, strategic_alignment) with zero shared context
+// so pre-code scores cannot anchor on one another.
 func (c *Compiler) EvaluateProposal(ctx context.Context, proposal orchestrator.ImprovementProposal, bookTOC string) (orchestrator.PersonaPanelEvaluation, error) {
 	if c.client == nil {
 		return orchestrator.PersonaPanelEvaluation{}, ErrNotConfigured
 	}
-	sysPrompt := "You are an independent four-persona review panel evaluating a proposed autonomous PR. Be rigorous, skeptical, and calibrated — DO NOT rubber-stamp busywork. " +
-		"Return reviews for ALL FOUR exact personas: " +
-		"1) product_value: Does this solve a real user or team pain point backed by concrete evidence rather than cosmetic churn? " +
-		"2) architect_security: Is the design clean, fail-closed, zero-PII, well-tested, and reversible? Set veto=true for any security, PII, or invariant risk. " +
-		"3) simplicity_roi: Does the value clearly exceed added code complexity and maintenance burden? Score <0.75 if over-engineered. " +
-		"4) strategic_alignment: Does this align with zero-custody and non-advisory invariants, or is there a genuine human product trade-off? Set needs_human_decision=true when humans should choose direction before coding. " +
-		"If needs_human_decision is true, also provide a crisp Korean decision_question (obeying Strunk & White, zero parentheses/single quotes/em dashes/middots) and 3 short decision_options (<=18 chars each). " +
-		"Respond ONLY with JSON: {\"reviews\":[{\"persona\":\"product_value\",\"score\":0.0,\"veto\":false,\"needs_human_decision\":false,\"critique\":\"string\"}],\"needs_human_decision\":false,\"decision_question\":\"\",\"decision_options\":[],\"summary\":\"1-sentence verdict\"}."
-
 	userPrompt := fmt.Sprintf(
 		"Repository: %s\nTitle: %s\nTrigger source: %s\nRisk: %s\nEvidence: %s\nProposed change: %s\n\nMaster Book TOC:\n%s",
 		proposal.Repo, proposal.Title, proposal.TriggerSource, proposal.Risk, proposal.ProblemEvidence, proposal.ProposedChange, truncateRunes(bookTOC, 2000),
 	)
 
-	raw, err := c.client.GenerateWithThinking(ctx, c.client.cfg.NeonModel, "MEDIUM", sysPrompt, userPrompt, "", nil, true)
+	baseJSON := ` Keep critique <= 60 words in active Strunk & White English. Respond ONLY with JSON: {"score":0.0,"verdict":"approve|request_changes|reject","veto":false,"needs_human_decision":false,"critique":"concise specialty-scoped critique"}.`
+	specs := []persona.Spec{
+		{
+			ID:            "product_value",
+			DisplayName:   "Product Value",
+			Operation:     "persona:proposal:product_value",
+			ThinkingLevel: "MEDIUM",
+			SystemPrompt: "You are the independent Product Value reviewer evaluating a proposed autonomous PR BLIND (you cannot see any other reviewer). " +
+				"Assess strictly whether this solves a real user or operator pain point backed by concrete evidence rather than cosmetic churn. Be skeptical and calibrated." + baseJSON,
+		},
+		{
+			ID:            "architect_security",
+			DisplayName:   "Architect and Security",
+			Operation:     "persona:proposal:architect_security",
+			ThinkingLevel: "HIGH",
+			Blocking:      true,
+			HardVetoCap:   true,
+			SystemPrompt: "You are the independent Architect and Security reviewer evaluating a proposed autonomous PR BLIND (you cannot see any other reviewer). " +
+				"Assess strictly whether the design is clean, fail-closed, race-safe, zero-PII, well-tested, and reversible. Set veto=true and verdict=\"reject\" for any security, PII, or invariant risk." + baseJSON,
+		},
+		{
+			ID:            "simplicity_roi",
+			DisplayName:   "Simplicity and ROI",
+			Operation:     "persona:proposal:simplicity_roi",
+			ThinkingLevel: "MEDIUM",
+			HardVetoCap:   true,
+			SystemPrompt: "You are the independent Simplicity and ROI skeptic evaluating a proposed autonomous PR BLIND (you cannot see any other reviewer). " +
+				"Assess strictly whether operational payoff clearly exceeds added code complexity and maintenance burden. Score <0.75 if over-engineered; set veto=true for pure busywork." + baseJSON,
+		},
+		{
+			ID:            "strategic_alignment",
+			DisplayName:   "Strategic Alignment",
+			Operation:     "persona:proposal:strategic_alignment",
+			ThinkingLevel: "MEDIUM",
+			SystemPrompt: "You are the independent Strategic Alignment reviewer evaluating a proposed autonomous PR BLIND (you cannot see any other reviewer). " +
+				"Assess strictly whether this aligns with zero-custody and non-advisory invariants, or whether a genuine human product trade-off requires direction before coding. " +
+				"If needs_human_decision is true, also provide a crisp Korean decision_question (Strunk & White, zero parentheses, single quotes, em dashes, or middots) and 3 short decision_options (<=18 chars each). " +
+				`Respond ONLY with JSON: {"score":0.0,"verdict":"approve|request_changes|reject","veto":false,"needs_human_decision":false,"decision_question":"","decision_options":[],"critique":"concise specialty-scoped critique"}.`,
+		},
+	}
+
+	outcome, err := c.personaRunner().Evaluate(ctx, specs, userPrompt, persona.QuorumPolicy{
+		MinPassScore: 0.80,
+		MinAvgScore:  0.85,
+		MaxFixRounds: 0,
+	})
 	if err != nil {
 		return orchestrator.PersonaPanelEvaluation{}, err
 	}
-	var eval orchestrator.PersonaPanelEvaluation
-	if err := json.Unmarshal([]byte(stripCodeFence(raw)), &eval); err != nil {
-		return orchestrator.PersonaPanelEvaluation{}, fmt.Errorf("vertex self-improve panel parse: %w", err)
+
+	reviews := make([]orchestrator.PersonaReview, len(outcome.Votes))
+	for i, v := range outcome.Votes {
+		reviews[i] = orchestrator.PersonaReview{
+			Persona:            v.PersonaID,
+			Score:              v.Score,
+			Veto:               v.Veto,
+			NeedsHumanDecision: v.NeedsHumanDecision,
+			Critique:           v.Findings,
+		}
+	}
+	eval := orchestrator.PersonaPanelEvaluation{
+		Reviews:            reviews,
+		MinScore:           outcome.MinScore,
+		AvgScore:           outcome.AvgScore,
+		Vetoed:             outcome.HardVetoed,
+		NeedsHumanDecision: outcome.NeedsHumanDecision,
+		DecisionQuestion:   outcome.DecisionQuestion,
+		DecisionOptions:    outcome.DecisionOptions,
+		Summary:            outcome.Summary,
+	}
+	if outcome.HardVetoed {
+		eval.VetoReason = outcome.DissentSummary
 	}
 	return eval, nil
 }

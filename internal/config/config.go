@@ -28,6 +28,10 @@ const (
 	UnscheduledAudioQuarantine = "quarantine"
 	UnscheduledAudioAskAdmin   = "ask_admin"
 	UnscheduledAudioIgnore     = "ignore"
+
+	EditorialGateOff     = "off"
+	EditorialGateShadow  = "shadow"
+	EditorialGateEnforce = "enforce"
 )
 
 type Whitelist struct {
@@ -46,6 +50,7 @@ type Whitelist struct {
 	AutoSendWorkingLevelDMs     bool               `json:"auto_send_working_level_dms,omitempty"`
 	GroupOnlyOutreach           bool               `json:"group_only_outreach,omitempty"`
 	UnscheduledAudioMode        string             `json:"unscheduled_audio_mode,omitempty"`
+	EditorialPersonaGateMode    string             `json:"editorial_persona_gate_mode,omitempty"`
 	SelfImproveRepos            []string           `json:"self_improve_repos,omitempty"`
 	SelfImproveIntervalHours    int                `json:"self_improve_interval_hours,omitempty"`
 	SelfImproveMaxPRsPerDay     int                `json:"self_improve_max_prs_per_day,omitempty"`
@@ -159,6 +164,15 @@ func (w *Whitelist) Validate() error {
 	case UnscheduledAudioQuarantine, UnscheduledAudioAskAdmin, UnscheduledAudioIgnore:
 	default:
 		return fmt.Errorf("whitelist: invalid unscheduled_audio_mode %q", w.UnscheduledAudioMode)
+	}
+	w.EditorialPersonaGateMode = strings.ToLower(strings.TrimSpace(w.EditorialPersonaGateMode))
+	if w.EditorialPersonaGateMode == "" {
+		w.EditorialPersonaGateMode = EditorialGateOff
+	}
+	switch w.EditorialPersonaGateMode {
+	case EditorialGateOff, EditorialGateShadow, EditorialGateEnforce:
+	default:
+		return fmt.Errorf("whitelist: invalid editorial_persona_gate_mode %q", w.EditorialPersonaGateMode)
 	}
 
 	w.allowedDomainsIndex = make(map[string]struct{}, len(w.AllowedEmailDomains))

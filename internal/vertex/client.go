@@ -144,6 +144,30 @@ func (c *Client) SetTelemetry(col *telemetry.Collector, lg *slog.Logger) {
 	c.log = lg
 }
 
+type operationContextKey struct{}
+
+// WithOperation tags a context with an explicit telemetry and llm_usage_daily operation name
+// (for example "persona:pr:architect_security").
+func WithOperation(ctx context.Context, op string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	op = strings.TrimSpace(op)
+	if op == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, operationContextKey{}, op)
+}
+
+func operationFromContext(ctx context.Context, fallback string) string {
+	if ctx != nil {
+		if v, ok := ctx.Value(operationContextKey{}).(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return fallback
+}
+
 // SetUsageRecorder attaches a persistent daily token and USD spend ledger (e.g. SQLite Store).
 func (c *Client) SetUsageRecorder(rec UsageRecorder) {
 	c.usage = rec
@@ -368,11 +392,12 @@ func (c *Client) generateWithMedia(
 		req.Header.Set("x-goog-api-key", apiKeyHeader)
 	}
 
+	op := operationFromContext(ctx, "generate")
 	start := time.Now()
 	resp, err := c.http.Do(req)
 	if err != nil {
 		retErr := fmt.Errorf("%w: %v", ErrUpstream, err)
-		c.recordLLM("generate", model, thinkingLevel, start, usageMetadata{}, retErr)
+		c.recordLLM(op, model, thinkingLevel, start, usageMetadata{}, retErr)
 		return "", retErr
 	}
 	defer func() {
@@ -381,12 +406,12 @@ func (c *Client) generateWithMedia(
 	}()
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		c.recordLLM("generate", model, thinkingLevel, start, usageMetadata{}, err)
+		c.recordLLM(op, model, thinkingLevel, start, usageMetadata{}, err)
 		return "", err
 	}
 	if resp.StatusCode != http.StatusOK {
 		retErr := fmt.Errorf("%w: status %d: %s", ErrUpstream, resp.StatusCode, strings.TrimSpace(string(rawResp)))
-		c.recordLLM("generate", model, thinkingLevel, start, usageMetadata{}, retErr)
+		c.recordLLM(op, model, thinkingLevel, start, usageMetadata{}, retErr)
 		return "", retErr
 	}
 
@@ -403,7 +428,7 @@ func (c *Client) generateWithMedia(
 	}
 	if err := json.Unmarshal(rawResp, &parsed); err != nil || len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content.Parts) == 0 {
 		retErr := fmt.Errorf("%w: empty model response", ErrUpstream)
-		c.recordLLM("generate", model, thinkingLevel, start, parsed.UsageMetadata, retErr)
+		c.recordLLM(op, model, thinkingLevel, start, parsed.UsageMetadata, retErr)
 		return "", retErr
 	}
 
@@ -420,10 +445,10 @@ func (c *Client) generateWithMedia(
 	}
 	if text == "" {
 		retErr := fmt.Errorf("%w: blank candidate text", ErrUpstream)
-		c.recordLLM("generate", model, thinkingLevel, start, parsed.UsageMetadata, retErr)
+		c.recordLLM(op, model, thinkingLevel, start, parsed.UsageMetadata, retErr)
 		return "", retErr
 	}
-	c.recordLLM("generate", model, thinkingLevel, start, parsed.UsageMetadata, nil)
+	c.recordLLM(op, model, thinkingLevel, start, parsed.UsageMetadata, nil)
 	return text, nil
 }
 

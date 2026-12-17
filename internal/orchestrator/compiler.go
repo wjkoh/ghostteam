@@ -249,6 +249,14 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 	}
 	var createdBriefings []createdBriefing
 
+	hasConflictOrSensitive := len(res.OpinionConflicts) > 0
+	for _, pn := range res.PrivateNotes {
+		if strings.EqualFold(strings.TrimSpace(pn.Sensitivity), "private_only") {
+			hasConflictOrSensitive = true
+			break
+		}
+	}
+
 	// Pass 2A: Create standalone chapters (e.g. dedicated Appendix G meeting briefings) with native Markdown obeying STYLE_GUIDE.
 	for _, nc := range res.NewChapters {
 		slug := normalizeChapterSlug(nc.Slug)
@@ -261,21 +269,23 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			citation = fmt.Sprintf("%s %s", sourceKind, sourceRef)
 		}
 		body := strings.TrimSpace(nc.Content)
+		draftSeed := body
+		newChapterReq := EditorialDraftRequest{
+			Mode:           "new_chapter",
+			Slug:           slug,
+			Title:          title,
+			EventDate:      eventDate,
+			Participants:   meta.Participants,
+			Summary:        strings.TrimSpace(nc.Summary),
+			Citation:       citation,
+			BookTOC:        toc,
+			StyleGuide:     styleGuide,
+			RecentBriefing: recentBriefing,
+			RawContent:     rawContent,
+			DraftSeed:      draftSeed,
+		}
 		if hasWriter {
-			if drafted, wErr := writer.DraftChapterMarkdown(ctx, EditorialDraftRequest{
-				Mode:           "new_chapter",
-				Slug:           slug,
-				Title:          title,
-				EventDate:      eventDate,
-				Participants:   meta.Participants,
-				Summary:        strings.TrimSpace(nc.Summary),
-				Citation:       citation,
-				BookTOC:        toc,
-				StyleGuide:     styleGuide,
-				RecentBriefing: recentBriefing,
-				RawContent:     rawContent,
-				DraftSeed:      body,
-			}); wErr == nil && strings.TrimSpace(drafted) != "" {
+			if drafted, wErr := writer.DraftChapterMarkdown(ctx, newChapterReq); wErr == nil && strings.TrimSpace(drafted) != "" {
 				body = strings.TrimSpace(drafted)
 			}
 		}
@@ -291,6 +301,45 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			_ = o.escalateConflict(ctx, config.User{DisplayName: "Compiler (" + sourceKind + ")"}, nc.TicketID, truncateRunes(body, 900), check.Reason)
 			out.HaltedPatches++
 			continue
+		}
+		if shouldRunEditorialGate("new_chapter", nc.Risk, body, hasConflictOrSensitive) {
+			var reviseFn editorialRevisionFunc
+			if hasWriter {
+				reviseFn = func(feedback string) (string, string, bool) {
+					revReq := newChapterReq
+					revReq.DraftSeed = body
+					revReq.RevisionFeedback = feedback
+					if drafted, wErr := writer.DraftChapterMarkdown(ctx, revReq); wErr == nil && strings.TrimSpace(drafted) != "" {
+						clean := sanitizeMasterBookMarkdown(strings.TrimSpace(drafted), true)
+						return clean, "", clean != ""
+					}
+					return "", "", false
+				}
+			}
+			eg := o.runEditorialGate(ctx, BookAuditRequest{
+				Mode:           "new_chapter",
+				Slug:           slug,
+				Title:          title,
+				EventDate:      eventDate,
+				Participants:   meta.Participants,
+				Summary:        strings.TrimSpace(nc.Summary),
+				Risk:           strings.TrimSpace(nc.Risk),
+				DraftMarkdown:  body,
+				RawContent:     rawContent,
+				StyleGuide:     styleGuide,
+				BookTOC:        toc,
+				RecentBriefing: recentBriefing,
+			}, citation, nc.TicketID, ownerUserID, reviseFn)
+			if !eg.Proceed {
+				if eg.Halted {
+					out.HaltedPatches++
+				}
+				if eg.Queued {
+					out.QueuedPatches++
+				}
+				continue
+			}
+			body = eg.DraftMarkdown
 		}
 		if hasCreator && (o.wl.AutoPatchMasterBook || strings.EqualFold(strings.TrimSpace(nc.Risk), "low")) {
 			commitMsg := fmt.Sprintf("ghostteam(compiler): add %s", title)
@@ -344,14 +393,16 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			citation = fmt.Sprintf("%s %s", sourceKind, sourceRef)
 		}
 
+		var existingMD string
+		var baseDraftReq EditorialDraftRequest
+		usedSurgical := false
 		if (hasSurgical || hasWriter) && strings.TrimSpace(patch.OldText) == "" {
-			var existingMD string
 			if o.book != nil {
 				if rawCh, rErr := o.book.ReadChapter(ctx, chapter); rErr == nil {
 					existingMD = extractChapterMarkdown(rawCh)
 				}
 			}
-			draftReq := EditorialDraftRequest{
+			baseDraftReq = EditorialDraftRequest{
 				Mode:            "surgical_patch",
 				Slug:            chapter,
 				Title:           title,
@@ -367,9 +418,8 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 				DraftSeed:       newText,
 				RelatedLinks:    out.UpdatedLinks,
 			}
-			usedSurgical := false
 			if hasSurgical && existingMD != "" {
-				if sp, sErr := surgicalWriter.DraftSurgicalPatch(ctx, draftReq); sErr == nil && strings.TrimSpace(sp.NewText) != "" {
+				if sp, sErr := surgicalWriter.DraftSurgicalPatch(ctx, baseDraftReq); sErr == nil && strings.TrimSpace(sp.NewText) != "" {
 					cleanNew := sanitizeMasterBookMarkdown(sp.NewText, false)
 					if oldTrim := strings.TrimSpace(sp.OldText); oldTrim != "" && strings.Contains(existingMD, oldTrim) {
 						patch.OldText = oldTrim
@@ -384,9 +434,9 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 				}
 			}
 			if !usedSurgical && hasWriter {
-				draftReq.Mode = "chapter_patch"
-				draftReq.ExistingChapter = truncateRunes(existingMD, 9000)
-				if drafted, wErr := writer.DraftChapterMarkdown(ctx, draftReq); wErr == nil && strings.TrimSpace(drafted) != "" {
+				baseDraftReq.Mode = "chapter_patch"
+				baseDraftReq.ExistingChapter = truncateRunes(existingMD, 9000)
+				if drafted, wErr := writer.DraftChapterMarkdown(ctx, baseDraftReq); wErr == nil && strings.TrimSpace(drafted) != "" {
 					newText = sanitizeMasterBookMarkdown(drafted, false)
 					patch.NewText = newText
 				}
@@ -405,6 +455,86 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			_ = o.escalateConflict(ctx, config.User{DisplayName: "Compiler (" + sourceKind + ")"}, patch.TicketID, newText, check.Reason)
 			out.HaltedPatches++
 			continue
+		}
+
+		patchMode := "chapter_patch"
+		if usedSurgical || strings.TrimSpace(patch.OldText) != "" {
+			patchMode = "surgical_patch"
+		}
+		if shouldRunEditorialGate(patchMode, patch.Risk, newText, hasConflictOrSensitive) {
+			var reviseFn editorialRevisionFunc
+			if hasSurgical && existingMD != "" && patchMode == "surgical_patch" {
+				reviseFn = func(feedback string) (string, string, bool) {
+					revReq := baseDraftReq
+					revReq.DraftSeed = newText
+					revReq.RevisionFeedback = feedback
+					if sp, sErr := surgicalWriter.DraftSurgicalPatch(ctx, revReq); sErr == nil && strings.TrimSpace(sp.NewText) != "" {
+						cleanNew := sanitizeMasterBookMarkdown(sp.NewText, false)
+						oldTrim := strings.TrimSpace(sp.OldText)
+						if oldTrim != "" && !strings.Contains(existingMD, oldTrim) {
+							oldTrim = patch.OldText
+						}
+						return cleanNew, oldTrim, cleanNew != ""
+					}
+					return "", "", false
+				}
+			} else if hasWriter {
+				reviseFn = func(feedback string) (string, string, bool) {
+					revReq := baseDraftReq
+					if revReq.Slug == "" {
+						revReq = EditorialDraftRequest{
+							Mode:            "chapter_patch",
+							Slug:            chapter,
+							Title:           title,
+							EventDate:       eventDate,
+							Participants:    meta.Participants,
+							Summary:         strings.TrimSpace(patch.Summary),
+							Citation:        citation,
+							BookTOC:         toc,
+							StyleGuide:      styleGuide,
+							RecentBriefing:  recentBriefing,
+							ExistingChapter: truncateRunes(existingMD, 9000),
+							RawContent:      rawContent,
+							RelatedLinks:    out.UpdatedLinks,
+						}
+					}
+					revReq.DraftSeed = newText
+					revReq.RevisionFeedback = feedback
+					if drafted, wErr := writer.DraftChapterMarkdown(ctx, revReq); wErr == nil && strings.TrimSpace(drafted) != "" {
+						clean := sanitizeMasterBookMarkdown(drafted, false)
+						return clean, patch.OldText, clean != ""
+					}
+					return "", "", false
+				}
+			}
+			eg := o.runEditorialGate(ctx, BookAuditRequest{
+				Mode:            patchMode,
+				Slug:            chapter,
+				Title:           title,
+				EventDate:       eventDate,
+				Participants:    meta.Participants,
+				Summary:         strings.TrimSpace(patch.Summary),
+				Risk:            strings.TrimSpace(patch.Risk),
+				DraftMarkdown:   newText,
+				OldText:         patch.OldText,
+				RawContent:      rawContent,
+				StyleGuide:      styleGuide,
+				BookTOC:         toc,
+				RecentBriefing:  recentBriefing,
+				ExistingChapter: truncateRunes(existingMD, 9000),
+			}, citation, patch.TicketID, ownerUserID, reviseFn)
+			if !eg.Proceed {
+				if eg.Halted {
+					out.HaltedPatches++
+				}
+				if eg.Queued {
+					out.QueuedPatches++
+				}
+				continue
+			}
+			newText = eg.DraftMarkdown
+			patch.NewText = newText
+			patch.OldText = eg.OldText
 		}
 
 		sectionURL := o.chapterSectionURL(chapter, newText)

@@ -421,8 +421,14 @@ func TestVertexSelfImprovementPanelAndGroupRecapLiveRoster(t *testing.T) {
 		switch {
 		case strings.Contains(s, "autonomous engineering discovery lead"):
 			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"proposals\":[{\"repo\":\"acme/demo-v0\",\"title\":\"Add wire banner\",\"problem_evidence\":\"Ch4 update\",\"proposed_change\":\"Show banner\",\"trigger_source\":\"Book commit\",\"risk\":\"low\"}]}"}]}}]}`))
-		case strings.Contains(s, "independent four-persona review panel"):
-			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"reviews\":[{\"persona\":\"product_value\",\"score\":0.92,\"critique\":\"Clear gain\"},{\"persona\":\"architect_security\",\"score\":0.91,\"critique\":\"Safe\"},{\"persona\":\"simplicity_roi\",\"score\":0.89,\"critique\":\"Small diff\"},{\"persona\":\"strategic_alignment\",\"score\":0.90,\"critique\":\"Aligned\"}],\"summary\":\"Strong consensus.\"}"}]}}]}`))
+		case strings.Contains(s, "Product Value reviewer evaluating a proposed autonomous PR BLIND"):
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"score\":0.92,\"verdict\":\"approve\",\"critique\":\"Clear gain\"}"}]}}]}`))
+		case strings.Contains(s, "Architect and Security reviewer evaluating a proposed autonomous PR BLIND"):
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"score\":0.91,\"verdict\":\"approve\",\"critique\":\"Safe\"}"}]}}]}`))
+		case strings.Contains(s, "Simplicity and ROI skeptic evaluating a proposed autonomous PR BLIND"):
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"score\":0.89,\"verdict\":\"approve\",\"critique\":\"Small diff\"}"}]}}]}`))
+		case strings.Contains(s, "Strategic Alignment reviewer evaluating a proposed autonomous PR BLIND"):
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"score\":0.90,\"verdict\":\"approve\",\"critique\":\"Aligned\"}"}]}}]}`))
 		case strings.Contains(s, "live_members=[Alice Smith, Bob Jones]"):
 			sawLiveMembers = true
 			richHTML := "<b>Acme Discovery Call Recap</b>\n<i>Dec 16, Alice and Bob</i>\n\n<b>Key Findings</b>\n" +

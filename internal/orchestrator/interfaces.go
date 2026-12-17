@@ -10,6 +10,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/builder"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/persona"
 	"github.com/wjkoh/ghostteam/internal/store"
 )
 
@@ -393,20 +394,45 @@ type CompilationResult struct {
 // EditorialDraftRequest asks Pass 2 of the editorial Compiler to write pure native Markdown (never JSON-escaped)
 // obeying STYLE_GUIDE and grounded in the full source material plus the live target chapter.
 type EditorialDraftRequest struct {
+	Mode             string // "new_chapter" | "chapter_patch" | "surgical_patch"
+	Slug             string
+	Title            string
+	EventDate        string
+	Participants     []string
+	Summary          string
+	Citation         string
+	BookTOC          string
+	StyleGuide       string
+	RecentBriefing   string
+	ExistingChapter  string
+	RawContent       string
+	DraftSeed        string
+	RelatedLinks     []string
+	RevisionFeedback string // Structured Round 1 blind auditor feedback for bounded revision pass
+}
+
+// BookAuditRequest supplies tailored evidence slices to the blind 2-persona editorial gate.
+type BookAuditRequest struct {
 	Mode            string // "new_chapter" | "chapter_patch" | "surgical_patch"
 	Slug            string
 	Title           string
 	EventDate       string
 	Participants    []string
 	Summary         string
-	Citation        string
-	BookTOC         string
+	Risk            string
+	DraftMarkdown   string
+	OldText         string
+	RawContent      string
 	StyleGuide      string
+	BookTOC         string
 	RecentBriefing  string
 	ExistingChapter string
-	RawContent      string
-	DraftSeed       string
-	RelatedLinks    []string
+	PriorFixRound   int
+}
+
+// EditorialReviewPanel audits high-impact Master Book drafts across blind isolated editorial personas.
+type EditorialReviewPanel interface {
+	AuditBookDraft(ctx context.Context, req BookAuditRequest) (persona.Outcome, error)
 }
 
 // SurgicalPatchResult carries an in-place old_text -> new_text replacement grounded in a live chapter.

@@ -10,6 +10,7 @@ import (
 
 	"github.com/wjkoh/ghostteam/internal/builder"
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
+	"github.com/wjkoh/ghostteam/internal/persona"
 	"github.com/wjkoh/ghostteam/internal/store"
 )
 
@@ -319,153 +320,61 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 	return processed
 }
 
-// NormalizePRDiffReview computes deterministic server-side quorum and veto outcomes directly in Go from the three
-// blind parallel reviewer votes (zero LLM harmonization):
-//   - Any hard veto ("reject") -> immediate reject.
-//   - Failed CI, architect_security non-approval, or <=1-of-3 approvals -> auto-fix round 1, then reject.
-//   - 2-of-3 approvals (with architect_security approving & CI not failing):
-//   - Severe non-security dissent (score < 0.65) on round 0 -> auto-fix round 1.
-//   - Mild non-security dissent (score >= 0.65) or round 1 -> recommend_approve labeled "2-of-3 Approved with Dissent".
-//   - 3-of-3 unanimous approvals with CI not failing -> recommend_approve labeled "3-of-3 Unanimous Approve".
+// NormalizePRDiffReview delegates deterministic server-side quorum and veto aggregation to
+// internal/persona.EvaluateQuorum so PR diff review shares one single source of truth.
 func NormalizePRDiffReview(res PRDiffReviewResult, ciStatus string, priorFixRounds int) PRDiffReviewResult {
-	total := len(res.Reviews)
-	res.TotalReviewers = total
-	if total == 0 {
-		res.Decision = "reject"
-		res.MinScore = 0
-		res.AvgScore = 0
-		res.ApproveCount = 0
-		res.HardVetoed = true
-		res.QuorumLabel = "0-of-0 Approved: Missing Reviews"
-		if strings.TrimSpace(res.Summary) == "" {
-			res.Summary = "Missing blind 3-persona diff review verdicts."
-		}
-		return res
+	specs := []persona.Spec{
+		{ID: "architect_security", DisplayName: "Architect and Security", Blocking: true, HardVetoCap: true},
+		{ID: "simplicity_roi", DisplayName: "Simplicity and ROI", HardVetoCap: true},
+		{ID: "product_operator", DisplayName: "Product and Operator", HardVetoCap: true},
 	}
-
-	minS := 1.0
-	var sum float64
-	approveCount := 0
-	hardVeto := false
-	securityBlocked := false
-	minDissentScore := 1.0
-	var dissentNotes []string
-	var fixItems []string
-
-	for i := range res.Reviews {
-		r := &res.Reviews[i]
-		if r.Score < 0 {
-			r.Score = 0
-		}
-		if r.Score > 1 {
-			r.Score = 1
-		}
-		if r.Score < minS {
-			minS = r.Score
-		}
-		sum += r.Score
-		r.Verdict = strings.ToLower(strings.TrimSpace(r.Verdict))
-		switch r.Verdict {
-		case "reject":
-			hardVeto = true
-		case "request_changes":
-		case "approve":
-			if r.Score < prReviewMinPassScore {
-				// Score below approval bar overrides a casual "approve" label.
-				r.Verdict = "request_changes"
-			}
-		default:
-			r.Verdict = "request_changes"
-		}
-
-		isSec := strings.EqualFold(strings.TrimSpace(r.Persona), "architect_security")
-		if r.Verdict == "approve" && r.Score >= prReviewMinPassScore {
-			approveCount++
-		} else {
-			if isSec {
-				securityBlocked = true
-			}
-			if r.Score < minDissentScore {
-				minDissentScore = r.Score
-			}
-			dissentNotes = append(dissentNotes, fmt.Sprintf("%s (%.2f, %s): %s", r.Persona, r.Score, r.Verdict, truncateRunes(strings.TrimSpace(r.Findings), 180)))
-			fixNote := strings.TrimSpace(r.FixSuggestions)
-			if fixNote == "" {
-				fixNote = strings.TrimSpace(r.Findings)
-			}
-			if fixNote != "" {
-				fixItems = append(fixItems, fmt.Sprintf("- [%s] %s", r.Persona, fixNote))
-			}
+	votes := make([]persona.Vote, len(res.Reviews))
+	for i, r := range res.Reviews {
+		votes[i] = persona.Vote{
+			PersonaID:      r.Persona,
+			DisplayName:    personaDisplayTitle(r.Persona),
+			Score:          r.Score,
+			Verdict:        r.Verdict,
+			Findings:       r.Findings,
+			FixSuggestions: r.FixSuggestions,
 		}
 	}
+	outcome := persona.EvaluateQuorum(specs, votes, persona.QuorumPolicy{
+		MinPassScore:      prReviewMinPassScore,
+		MildDissentMin:    prReviewMildDissentMin,
+		MaxFixRounds:      prReviewMaxFixRounds,
+		PriorFixRounds:    priorFixRounds,
+		AllowMajorityPass: true,
+		ExternalBlocker:   strings.EqualFold(strings.TrimSpace(ciStatus), "failure"),
+		ExternalBlockName: "CI Failed",
+	})
 
-	res.MinScore = minS
-	res.AvgScore = sum / float64(total)
-	res.ApproveCount = approveCount
-	res.HardVetoed = hardVeto
-	res.DissentSummary = strings.Join(dissentNotes, "; ")
-	if strings.TrimSpace(res.FixInstructions) == "" && len(fixItems) > 0 {
-		res.FixInstructions = strings.Join(fixItems, "\n")
+	for i, v := range outcome.Votes {
+		if i < len(res.Reviews) {
+			res.Reviews[i].Score = v.Score
+			res.Reviews[i].Verdict = v.Verdict
+		}
 	}
-
-	ciFailed := strings.EqualFold(strings.TrimSpace(ciStatus), "failure")
-	if hardVeto {
-		res.Decision = "reject"
-		res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Hard Veto", approveCount, total)
-		if strings.TrimSpace(res.Summary) == "" {
-			res.Summary = fmt.Sprintf("Hard veto triggered during blind review: %s", truncateRunes(res.DissentSummary, 220))
-		}
-		return res
+	res.MinScore = outcome.MinScore
+	res.AvgScore = outcome.AvgScore
+	res.ApproveCount = outcome.ApproveCount
+	res.TotalReviewers = outcome.TotalCount
+	res.HardVetoed = outcome.HardVetoed
+	res.QuorumLabel = outcome.QuorumLabel
+	res.DissentSummary = outcome.DissentSummary
+	if strings.TrimSpace(res.FixInstructions) == "" {
+		res.FixInstructions = outcome.FixInstructions
 	}
-
-	majorityMin := (total / 2) + 1 // 2-of-3 for 3 reviewers
-	if ciFailed || securityBlocked || approveCount < majorityMin {
-		if priorFixRounds >= prReviewMaxFixRounds {
-			res.Decision = "reject"
-			res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Rejected After Fix Rounds", approveCount, total)
-		} else {
-			res.Decision = "request_fix"
-			if ciFailed {
-				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: CI Failed, Auto-Fix", approveCount, total)
-			} else if securityBlocked {
-				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Security Blocked, Auto-Fix", approveCount, total)
-			} else {
-				res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Below Quorum, Auto-Fix", approveCount, total)
-			}
-		}
-		if strings.TrimSpace(res.Summary) == "" {
-			if ciFailed {
-				res.Summary = fmt.Sprintf("CI failed (%s) with %d-of-%d blind reviewer approvals.", ciStatus, approveCount, total)
-			} else {
-				res.Summary = fmt.Sprintf("%s: %s", res.QuorumLabel, truncateRunes(res.DissentSummary, 220))
-			}
-		}
-		return res
-	}
-
-	// Majority (2-of-3) with architect_security approving and CI not failing:
-	if approveCount < total {
-		if minDissentScore < prReviewMildDissentMin && priorFixRounds < prReviewMaxFixRounds {
-			res.Decision = "request_fix"
-			res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Severe Dissent, Auto-Fix", approveCount, total)
-			if strings.TrimSpace(res.Summary) == "" {
-				res.Summary = fmt.Sprintf("2-of-3 approved, but dissenting reviewer raised a severe concern (%.2f): %s", minDissentScore, truncateRunes(res.DissentSummary, 200))
-			}
-			return res
-		}
-		res.Decision = "recommend_approve"
-		res.QuorumLabel = fmt.Sprintf("%d-of-%d Approved with Dissent", approveCount, total)
-		if strings.TrimSpace(res.Summary) == "" {
-			res.Summary = fmt.Sprintf("Security and majority approved (%d-of-%d) with one non-blocking dissent: %s", approveCount, total, truncateRunes(res.DissentSummary, 200))
-		}
-		return res
-	}
-
-	// Unanimous (3-of-3) approval with CI not failing.
-	res.Decision = "recommend_approve"
-	res.QuorumLabel = fmt.Sprintf("%d-of-%d Unanimous Approve", approveCount, total)
 	if strings.TrimSpace(res.Summary) == "" {
-		res.Summary = fmt.Sprintf("All %d blind reviewers approved independently with CI %s (min %.2f, avg %.2f).", total, ciStatus, res.MinScore, res.AvgScore)
+		res.Summary = outcome.Summary
+	}
+	switch outcome.Decision {
+	case persona.DecisionApprove:
+		res.Decision = "recommend_approve"
+	case persona.DecisionRequestFix:
+		res.Decision = "request_fix"
+	default:
+		res.Decision = "reject"
 	}
 	return res
 }

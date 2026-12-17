@@ -27,64 +27,66 @@ import (
 )
 
 type Orchestrator struct {
-	wl            *config.Whitelist
-	store         *store.Store
-	policy        *policy.Engine
-	tg            telegram.Sender
-	voice         telegram.FileDownloader
-	mail          email.Sender
-	book          ghostbook.BookClient
-	scout         *scout.Scout
-	urlFetcher    URLFetcher
-	builder       builder.StagingWorker
-	cloudrun      cloudrun.JobRunner
-	recall        recall.MeetingClient
-	mediaDir      string
-	publicBaseURL string
-	gate          DecisionGate
-	synth         Synthesizer
-	compiler      KnowledgeCompiler
-	selfImprove   SelfImprovementPanel
-	prReviewer    PRReviewPanel
-	prGitHub      PRGitHubClient
-	agentLoop     AgentLoopRunner
-	mcp           *mcp.Registry
-	telemetry     *telemetry.Collector
-	otpGen        func() (string, error)
-	log           *slog.Logger
-	botLocks      sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id
-	prGateMu      sync.Mutex
-	groupRosterMu sync.RWMutex
-	groupRoster   map[int64][]string
-	groupRosterAt time.Time
+	wl                *config.Whitelist
+	store             *store.Store
+	policy            *policy.Engine
+	tg                telegram.Sender
+	voice             telegram.FileDownloader
+	mail              email.Sender
+	book              ghostbook.BookClient
+	scout             *scout.Scout
+	urlFetcher        URLFetcher
+	builder           builder.StagingWorker
+	cloudrun          cloudrun.JobRunner
+	recall            recall.MeetingClient
+	mediaDir          string
+	publicBaseURL     string
+	gate              DecisionGate
+	synth             Synthesizer
+	compiler          KnowledgeCompiler
+	editorialReviewer EditorialReviewPanel
+	selfImprove       SelfImprovementPanel
+	prReviewer        PRReviewPanel
+	prGitHub          PRGitHubClient
+	agentLoop         AgentLoopRunner
+	mcp               *mcp.Registry
+	telemetry         *telemetry.Collector
+	otpGen            func() (string, error)
+	log               *slog.Logger
+	botLocks          sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id
+	prGateMu          sync.Mutex
+	groupRosterMu     sync.RWMutex
+	groupRoster       map[int64][]string
+	groupRosterAt     time.Time
 }
 
 type Dependencies struct {
-	Whitelist       *config.Whitelist
-	Store           *store.Store
-	Policy          *policy.Engine
-	Telegram        telegram.Sender
-	VoiceDownloader telegram.FileDownloader
-	Email           email.Sender
-	GhostBook       ghostbook.BookClient
-	Scout           *scout.Scout
-	URLFetcher      URLFetcher
-	Builder         builder.StagingWorker
-	CloudRun        cloudrun.JobRunner
-	Recall          recall.MeetingClient
-	MediaDir        string
-	PublicBaseURL   string
-	Gate            DecisionGate
-	Synthesizer     Synthesizer
-	Compiler        KnowledgeCompiler
-	SelfImprove     SelfImprovementPanel
-	PRReviewer      PRReviewPanel
-	PRGitHub        PRGitHubClient
-	AgentLoop       AgentLoopRunner
-	MCPRegistry     *mcp.Registry
-	Telemetry       *telemetry.Collector
-	OTPGenerator    func() (string, error)
-	Logger          *slog.Logger
+	Whitelist         *config.Whitelist
+	Store             *store.Store
+	Policy            *policy.Engine
+	Telegram          telegram.Sender
+	VoiceDownloader   telegram.FileDownloader
+	Email             email.Sender
+	GhostBook         ghostbook.BookClient
+	Scout             *scout.Scout
+	URLFetcher        URLFetcher
+	Builder           builder.StagingWorker
+	CloudRun          cloudrun.JobRunner
+	Recall            recall.MeetingClient
+	MediaDir          string
+	PublicBaseURL     string
+	Gate              DecisionGate
+	Synthesizer       Synthesizer
+	Compiler          KnowledgeCompiler
+	EditorialReviewer EditorialReviewPanel
+	SelfImprove       SelfImprovementPanel
+	PRReviewer        PRReviewPanel
+	PRGitHub          PRGitHubClient
+	AgentLoop         AgentLoopRunner
+	MCPRegistry       *mcp.Registry
+	Telemetry         *telemetry.Collector
+	OTPGenerator      func() (string, error)
+	Logger            *slog.Logger
 }
 
 func New(deps Dependencies) *Orchestrator {
@@ -119,31 +121,32 @@ func New(deps Dependencies) *Orchestrator {
 		urlFetcher = deps.Scout
 	}
 	return &Orchestrator{
-		wl:            deps.Whitelist,
-		store:         deps.Store,
-		policy:        deps.Policy,
-		tg:            deps.Telegram,
-		voice:         voice,
-		mail:          deps.Email,
-		book:          deps.GhostBook,
-		scout:         deps.Scout,
-		urlFetcher:    urlFetcher,
-		builder:       deps.Builder,
-		cloudrun:      deps.CloudRun,
-		recall:        deps.Recall,
-		mediaDir:      strings.TrimSpace(deps.MediaDir),
-		publicBaseURL: strings.TrimRight(strings.TrimSpace(deps.PublicBaseURL), "/"),
-		gate:          gate,
-		synth:         synth,
-		compiler:      compiler,
-		selfImprove:   deps.SelfImprove,
-		prReviewer:    deps.PRReviewer,
-		prGitHub:      deps.PRGitHub,
-		agentLoop:     deps.AgentLoop,
-		mcp:           deps.MCPRegistry,
-		telemetry:     deps.Telemetry,
-		otpGen:        otpGen,
-		log:           lg,
+		wl:                deps.Whitelist,
+		store:             deps.Store,
+		policy:            deps.Policy,
+		tg:                deps.Telegram,
+		voice:             voice,
+		mail:              deps.Email,
+		book:              deps.GhostBook,
+		scout:             deps.Scout,
+		urlFetcher:        urlFetcher,
+		builder:           deps.Builder,
+		cloudrun:          deps.CloudRun,
+		recall:            deps.Recall,
+		mediaDir:          strings.TrimSpace(deps.MediaDir),
+		publicBaseURL:     strings.TrimRight(strings.TrimSpace(deps.PublicBaseURL), "/"),
+		gate:              gate,
+		synth:             synth,
+		compiler:          compiler,
+		editorialReviewer: deps.EditorialReviewer,
+		selfImprove:       deps.SelfImprove,
+		prReviewer:        deps.PRReviewer,
+		prGitHub:          deps.PRGitHub,
+		agentLoop:         deps.AgentLoop,
+		mcp:               deps.MCPRegistry,
+		telemetry:         deps.Telemetry,
+		otpGen:            otpGen,
+		log:               lg,
 	}
 }
 

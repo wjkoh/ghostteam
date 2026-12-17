@@ -163,6 +163,9 @@ func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.Ed
 	if strings.TrimSpace(req.DraftSeed) != "" {
 		fmt.Fprintf(&b, "\nPass-1 structured outline / seed:\n%s\n", truncateRunes(strings.TrimSpace(req.DraftSeed), 4000))
 	}
+	if strings.TrimSpace(req.RevisionFeedback) != "" {
+		fmt.Fprintf(&b, "\nMANDATORY BLIND AUDITOR REVISION FEEDBACK (address every item cleanly without inventing facts):\n%s\n", truncateRunes(strings.TrimSpace(req.RevisionFeedback), 3000))
+	}
 	fmt.Fprintf(&b, "\nFull verified source material:\n%s", truncateRunes(strings.TrimSpace(req.RawContent), 120000))
 
 	out, err := c.client.GenerateWithThinking(ctx, c.client.cfg.NeonModel, "HIGH", sysPrompt, b.String(), "", nil, false)
@@ -205,6 +208,9 @@ func (c *Compiler) DraftSurgicalPatch(ctx context.Context, req orchestrator.Edit
 	}
 	if strings.TrimSpace(req.DraftSeed) != "" {
 		fmt.Fprintf(&b, "\nPass-1 proposed update:\n%s\n", truncateRunes(strings.TrimSpace(req.DraftSeed), 3000))
+	}
+	if strings.TrimSpace(req.RevisionFeedback) != "" {
+		fmt.Fprintf(&b, "\nMANDATORY BLIND AUDITOR REVISION FEEDBACK (address every item cleanly without inventing facts):\n%s\n", truncateRunes(strings.TrimSpace(req.RevisionFeedback), 3000))
 	}
 	fmt.Fprintf(&b, "\nVerified source material:\n%s", truncateRunes(strings.TrimSpace(req.RawContent), 80000))
 
