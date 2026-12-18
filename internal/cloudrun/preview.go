@@ -158,6 +158,7 @@ func (c *Client) DeployPRPreview(ctx context.Context, req PRPreviewRequest) (PRP
 			},
 			{
 				"name": "gcr.io/cloud-builders/docker",
+				"env":  []string{"DOCKER_BUILDKIT=1"},
 				"args": []string{"build", "--build-arg", "VERSION=" + tag + "-" + shortSHA, "-t", image, "."},
 			},
 		},
