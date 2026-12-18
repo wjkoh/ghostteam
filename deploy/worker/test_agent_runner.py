@@ -21,10 +21,11 @@ class TestPrePushLeakGuard(unittest.TestCase):
 
     def test_builtin_secret_patterns_blocked_without_echoing_value(self):
         secret_tok = "ghp_" + "A" * 36
+        pem_header = "-----BEGIN " + "RSA " + "PRIVATE KEY-----"
         diff = (
             "+++ b/config.go\n"
             f"+const tok = \"{secret_tok}\"\n"
-            "+const pem = \"-----BEGIN RSA PRIVATE KEY-----\"\n"
+            f"+const pem = \"{pem_header}\"\n"
             "+const tg = \"123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi\"\n"
             "+const age = \"AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQ\"\n"
         )
@@ -52,7 +53,7 @@ class TestPrePushLeakGuard(unittest.TestCase):
         findings = agent_runner.scan_diff_for_leaks(bad_diff, "internalorgname,secret.corp")
         self.assertEqual(findings, ["docs/notes.md: matched operator deny-list rule #1"])
 
-    def test_git_pre_push_hook_blocks_real_push_fail_closed(self):
+    def test_git_hook_blocks_push_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             bare = root / "remote.git"
