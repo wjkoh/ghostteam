@@ -322,11 +322,6 @@ func (o *Orchestrator) RunWeeklyCodebaseAudit(ctx context.Context, now time.Time
 			continue
 		}
 
-		// Mark timestamp & SHA before running so failures cannot spin in a tight loop.
-		_ = o.store.SetRuntimeValue(ctx, lastRunKey, now.UTC().Format(time.RFC3339))
-		_ = o.store.SetRuntimeValue(ctx, lastSHAKey, headSHA)
-		audited++
-
 		systemPrompt := fmt.Sprintf(
 			"You are performing a focused periodic engineering audit of repository `%s` (branch `%s`, HEAD `%s`).\n"+
 				"You MUST inspect real files in `%s` using `read_github_repo_file`, check existing open issues via `list_github_issues`, and check live health/errors via `get_service_observability`.\n"+
@@ -352,8 +347,21 @@ func (o *Orchestrator) RunWeeklyCodebaseAudit(ctx context.Context, now time.Time
 				return o.executeAgentTool(tctx, true, adminUser, name, args)
 			},
 		})
-		if aErr != nil || len(res.ToolCalls) == 0 {
-			continue
+		if aErr != nil {
+			o.log.Warn("weekly codebase audit agent loop failed; applying 1h retry backoff", "repo", repoSlug, "sha", truncateRunes(headSHA, 10), "err", aErr)
+			// Back off 1h without poisoning lastSHAKey so transient LLM errors do not skip an entire 7-day window.
+			backoffAt := now.UTC().Add(-interval + time.Hour)
+			_ = o.store.SetRuntimeValue(ctx, lastRunKey, backoffAt.Format(time.RFC3339))
+			break
+		}
+
+		// Commit full interval and SHA only after a successful audit run.
+		_ = o.store.SetRuntimeValue(ctx, lastRunKey, now.UTC().Format(time.RFC3339))
+		_ = o.store.SetRuntimeValue(ctx, lastSHAKey, headSHA)
+		audited++
+
+		if len(res.ToolCalls) == 0 {
+			break
 		}
 
 		findings := parseCodebaseAuditFindings(res.Text)

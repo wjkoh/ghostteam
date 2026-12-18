@@ -208,3 +208,74 @@ func TestWeeklyCodebaseAuditCommitGatedAndFilesIssue(t *testing.T) {
 		t.Fatalf("expected ErrSystemPaused while paused, got %v", err)
 	}
 }
+
+func TestWeeklyCodebaseAuditFailureBacksOffWithoutPoisoningSHA(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/demo-v0"}
+	wl.CodebaseAuditIntervalDays = 7
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	gh := &fakeAuditGitHubClient{
+		fakeRepoGitHubClient: &fakeRepoGitHubClient{
+			fakeGitHubIssueClient: newFakeGitHubIssueClient(),
+			repoFiles:             map[string]builder.RepoContent{"acme/demo-v0:": {Path: "", Kind: "dir", Entries: []string{"README.md"}}},
+		},
+		headSHAs: map[string]string{"acme/demo-v0": "sha_transient_1"},
+	}
+
+	failNext := true
+	loop := &fakeResearchAgentLoop{
+		runFn: func(_ context.Context, _ AgentLoopRequest) (AgentLoopResult, error) {
+			if failNext {
+				return AgentLoopResult{}, context.DeadlineExceeded
+			}
+			return AgentLoopResult{Text: `[]`, TurnsUsed: 2, ToolCalls: []string{"read_github_repo_file"}}, nil
+		},
+	}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    policy.New(wl, st),
+		PRGitHub:  gh,
+		AgentLoop: loop,
+	})
+
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+
+	// 1. Transient error fails without poisoning lastSHAKey.
+	audited1, _, err := orch.RunWeeklyCodebaseAudit(context.Background(), t0)
+	if err != nil || audited1 != 0 {
+		t.Fatalf("expected 0 audited on transient error, got audited=%d err=%v", audited1, err)
+	}
+	if sha, exists, _ := st.GetRuntimeValue(context.Background(), codebaseAuditLastSHAPrefix+"acme/demo-v0"); exists && sha != "" {
+		t.Fatalf("transient failure must NOT poison lastSHAKey, got %q", sha)
+	}
+
+	// 2. 15 minutes later -> still within 1h backoff window (no tight-loop spinning).
+	failNext = false
+	audited2, _, err := orch.RunWeeklyCodebaseAudit(context.Background(), t0.Add(15*time.Minute))
+	if err != nil || audited2 != 0 || loop.calls != 1 {
+		t.Fatalf("expected 1h backoff skip, got audited=%d calls=%d err=%v", audited2, loop.calls, err)
+	}
+
+	// 3. 65 minutes later -> retries cleanly and succeeds for the exact same SHA!
+	audited3, _, err := orch.RunWeeklyCodebaseAudit(context.Background(), t0.Add(65*time.Minute))
+	if err != nil || audited3 != 1 || loop.calls != 2 {
+		t.Fatalf("expected successful retry after 1h backoff, got audited=%d calls=%d err=%v", audited3, loop.calls, err)
+	}
+	if sha, exists, _ := st.GetRuntimeValue(context.Background(), codebaseAuditLastSHAPrefix+"acme/demo-v0"); !exists || sha != "sha_transient_1" {
+		t.Fatalf("expected lastSHAKey recorded after successful audit, got %q", sha)
+	}
+}

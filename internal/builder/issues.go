@@ -562,11 +562,15 @@ func (c *PRReviewClient) ListFailedWorkflowRuns(ctx context.Context, owner, repo
 	if limit > 30 {
 		limit = 30
 	}
+	targetBranch := strings.TrimSpace(branch)
+	if targetBranch == "" {
+		targetBranch = c.fetchDefaultBranch(ctx, owner, repo)
+	}
 	params := url.Values{}
 	params.Set("status", "completed")
 	params.Set("per_page", strconv.Itoa(limit))
-	if b := strings.TrimSpace(branch); b != "" {
-		params.Set("branch", b)
+	if targetBranch != "" {
+		params.Set("branch", targetBranch)
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/actions/runs?%s", c.apiBase, owner, repo, params.Encode())
 	status, raw, err := c.do(ctx, http.MethodGet, endpoint, "application/vnd.github+json", nil, 256<<10)
@@ -590,10 +594,14 @@ func (c *PRReviewClient) ListFailedWorkflowRuns(ctx context.Context, owner, repo
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return nil, fmt.Errorf("decode workflow runs %s/%s: %w", owner, repo, err)
 	}
-	// Only report failures on the latest run per workflow name so already-fixed workflows do not linger as stale failures.
+	// Only report failures on the latest run per workflow name on targetBranch so already-fixed workflows
+	// and temporary feature/PR branches do not produce false-positive CI outage alerts.
 	latestByWorkflow := make(map[string]bool)
 	var failed []WorkflowRunSummary
 	for _, r := range resp.WorkflowRuns {
+		if targetBranch != "" && !strings.EqualFold(strings.TrimSpace(r.HeadBranch), targetBranch) {
+			continue
+		}
 		wfKey := strings.ToLower(strings.TrimSpace(r.Name))
 		if latestByWorkflow[wfKey] {
 			continue
@@ -613,6 +621,20 @@ func (c *PRReviewClient) ListFailedWorkflowRuns(ctx context.Context, owner, repo
 		}
 	}
 	return failed, nil
+}
+
+func (c *PRReviewClient) fetchDefaultBranch(ctx context.Context, owner, repo string) string {
+	repoURL := fmt.Sprintf("%s/repos/%s/%s", c.apiBase, owner, repo)
+	status, raw, err := c.do(ctx, http.MethodGet, repoURL, "application/vnd.github+json", nil, 128<<10)
+	if err == nil && status >= 200 && status < 300 {
+		var repoResp struct {
+			DefaultBranch string `json:"default_branch"`
+		}
+		if json.Unmarshal(raw, &repoResp) == nil && strings.TrimSpace(repoResp.DefaultBranch) != "" {
+			return strings.TrimSpace(repoResp.DefaultBranch)
+		}
+	}
+	return "main"
 }
 
 // IsRepoPrivate reports whether the GitHub repository is private.

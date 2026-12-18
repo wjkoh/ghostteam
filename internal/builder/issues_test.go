@@ -241,6 +241,7 @@ func TestPRReviewClientWorkflowRunsAndHeadSHA(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo-v0/actions/runs":
 			_, _ = w.Write([]byte(`{
 				"workflow_runs": [
+					{"id": 203, "name": "Close External PRs", "head_branch": "agent/dev-123", "head_sha": "bbb", "conclusion": "startup_failure", "html_url": "https://github.com/acme/demo-v0/actions/runs/203"},
 					{"id": 201, "name": "CI", "head_branch": "main", "head_sha": "aaa", "conclusion": "success", "html_url": "https://github.com/acme/demo-v0/actions/runs/201"},
 					{"id": 200, "name": "CI", "head_branch": "main", "head_sha": "old", "conclusion": "failure", "html_url": "https://github.com/acme/demo-v0/actions/runs/200"},
 					{"id": 202, "name": "Deploy", "head_branch": "main", "head_sha": "aaa", "conclusion": "failure", "html_url": "https://github.com/acme/demo-v0/actions/runs/202"}
@@ -259,13 +260,13 @@ func TestPRReviewClientWorkflowRunsAndHeadSHA(t *testing.T) {
 	client := NewPRReviewClient("test-token", srv.URL)
 	client.SetHTTPClient(srv.Client())
 
-	failed, err := client.ListFailedWorkflowRuns(context.Background(), "acme", "demo-v0", "main", 10)
+	// Empty branch resolves default_branch ("main") and filters out feature-branch failures (203) and superseded failures (200).
+	failed, err := client.ListFailedWorkflowRuns(context.Background(), "acme", "demo-v0", "", 10)
 	if err != nil {
 		t.Fatalf("ListFailedWorkflowRuns: %v", err)
 	}
-	// Workflow "CI" succeeded on latest run 201, so old failed run 200 must NOT be reported; only "Deploy" run 202 fails!
 	if len(failed) != 1 || failed[0].ID != 202 || failed[0].Name != "Deploy" {
-		t.Fatalf("expected only latest failing workflow Deploy#202, got %+v", failed)
+		t.Fatalf("expected only latest failing default-branch workflow Deploy#202, got %+v", failed)
 	}
 
 	branch, sha, err := client.GetDefaultBranchHeadSHA(context.Background(), "acme", "demo-v0")
