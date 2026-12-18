@@ -58,6 +58,7 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 		"6) Opinion Conflicts (opinion_conflicts): If this source reveals a meaningful strategic, product, or GTM disagreement between two teammates or against an existing Master Book stance or the latest briefing (even when neither violates hard compliance invariants), emit an opinion_conflicts entry with both positions, exact sources, stakeholder names, a neutral recommended synthesis, and a short clarifying question instead of silently overwriting either side. " +
 		"7) If the input definitively answers any open /board ticket ID, list that exact ticket ID in resolved_tickets. " +
 		"8) Promote ONLY concrete, high-leverage next tasks into promoted_tasks assigned to 'scout', 'builder', 'compiler', or 'coordinator'. " +
+		"9) Knowledge Graph Ontology (ontology_updates): Whenever you propose substantive new_chapters or book_patches that introduce canonical people, organizations, systems, projects, or directed relationships, optionally emit ontology_updates with lowercase entity_types, relation_types, entities (id, type, name, aliases, summary, primary_chapter_slug), and relations (from, type, to, source_slug, note). " +
 		"Respond ONLY with JSON matching: " +
 		"{\"new_chapters\":[{\"slug\":\"briefing-2026-12-16-topic\",\"title\":\"Briefing: Dec 16 Topic\",\"parent_slug\":\"appendix-g-alignment-and-archive-log\",\"part_title\":\"\",\"risk\":\"low|high\",\"citation\":\"string\",\"summary\":\"string\",\"content\":\"string\",\"ticket_id\":\"\"}]," +
 		"\"book_patches\":[{\"chapter\":\"slug\",\"risk\":\"low|high\",\"citation\":\"string\",\"old_text\":\"\",\"new_text\":\"string\",\"summary\":\"string\",\"ticket_id\":\"\"}]," +
@@ -65,7 +66,8 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 		"\"opinion_conflicts\":[{\"topic\":\"string\",\"chapter\":\"slug\",\"position_a\":\"string\",\"source_a\":\"string\",\"user_a\":\"name\",\"position_b\":\"string\",\"source_b\":\"string\",\"user_b\":\"name\",\"synthesis\":\"string\",\"ask_question\":\"string\"}]," +
 		"\"resolved_tickets\":[\"T1-001\"]," +
 		"\"promoted_tasks\":[{\"role\":\"scout|builder|compiler|coordinator\",\"title\":\"string\",\"description\":\"string\",\"priority\":30}]," +
-		"\"new_goals\":[]}. If nothing actionable exists, return empty arrays."
+		"\"new_goals\":[]," +
+		"\"ontology_updates\":{\"entity_types\":[\"person\",\"organization\"],\"relation_types\":[\"works_at\"],\"entities\":[{\"id\":\"alice-smith\",\"type\":\"person\",\"name\":\"Alice Smith\",\"aliases\":[\"Alice\"],\"summary\":\"string\",\"primary_chapter_slug\":\"slug\"}],\"relations\":[{\"from\":\"alice-smith\",\"type\":\"works_at\",\"to\":\"acme\",\"source_slug\":\"slug\",\"note\":\"\"}]}}. If nothing actionable exists, return empty arrays."
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Source: %s (%s)\n", strings.TrimSpace(req.SourceKind), strings.TrimSpace(req.SourceRef))

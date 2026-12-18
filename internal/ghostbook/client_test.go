@@ -144,3 +144,69 @@ func TestClientOntologyAndToolsList(t *testing.T) {
 		t.Fatalf("UpdateOntology unexpected: %q author=%q err=%v", up, gotUpdateAuthor, err)
 	}
 }
+
+func TestClientOntologyTyped(t *testing.T) {
+	var gotQueryArgs map[string]any
+	var gotUpdateArgs map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		w.Header().Set("Content-Type", "application/json")
+		switch rpc.Params.Name {
+		case "query_graph":
+			gotQueryArgs = rpc.Params.Arguments
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":10,"result":{"content":[{"type":"text","text":"{\"nodes\":[{\"id\":\"entity:acme\",\"type\":\"organization\",\"name\":\"Acme Corp\",\"aliases\":[\"Acme\"]}],\"edges\":[{\"from\":\"alice-smith\",\"type\":\"works_at\",\"to\":\"acme\"}],\"total_nodes\":1,\"total_edges\":1}"}]}}`))
+		case "update_ontology":
+			gotUpdateArgs = rpc.Params.Arguments
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"{\"commit_sha\":\"abc999\",\"revision_sha\":\"abc999\",\"entity_count\":2,\"relation_count\":1}"}]}}`))
+		default:
+			http.Error(w, "unexpected rpc", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, "tok_test")
+	cli.SetAuthorName("Acme GhostTeam")
+
+	qResp, err := cli.QueryGraphTyped(context.Background(), GraphQueryRequest{
+		Query:      "acme",
+		EntityType: "organization",
+		Limit:      25,
+	})
+	if err != nil {
+		t.Fatalf("QueryGraphTyped failed: %v", err)
+	}
+	if len(qResp.Nodes) != 1 || qResp.Nodes[0].ID != "entity:acme" || len(qResp.Edges) != 1 {
+		t.Fatalf("unexpected QueryGraphTyped response: %+v", qResp)
+	}
+	if gotQueryArgs["query"] != "acme" || gotQueryArgs["entity_type"] != "organization" {
+		t.Fatalf("unexpected query_graph args: %+v", gotQueryArgs)
+	}
+
+	uResp, err := cli.UpdateOntologyTyped(context.Background(), OntologyUpdateRequest{
+		ExpectedRevisionSHA: "rev123",
+		EntityTypes:         []string{"person", "organization"},
+		RelationTypes:       []string{"works_at"},
+		Entities: []OntologyEntity{
+			{ID: "alice-smith", Type: "person", Name: "Alice Smith", Aliases: []string{"Alice"}, PrimaryChapterSlug: "01-team"},
+		},
+		Relations: []OntologyRelation{
+			{From: "alice-smith", Type: "works_at", To: "acme", SourceSlug: "01-team"},
+		},
+		CommitMessage: "sync ontology for acme",
+	})
+	if err != nil {
+		t.Fatalf("UpdateOntologyTyped failed: %v", err)
+	}
+	if uResp.CommitSHA != "abc999" || uResp.EntityCount != 2 || uResp.RelationCount != 1 {
+		t.Fatalf("unexpected UpdateOntologyTyped response: %+v", uResp)
+	}
+	if gotUpdateArgs["expected_revision_sha"] != "rev123" || gotUpdateArgs["commit_message"] != "sync ontology for acme" || gotUpdateArgs["author_name"] != "Acme GhostTeam" {
+		t.Fatalf("unexpected update_ontology args: %+v", gotUpdateArgs)
+	}
+}
