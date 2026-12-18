@@ -410,8 +410,8 @@ type OpinionReconciliationMeta struct {
 // GhostBook's knowledge graph and updating src/ONTOLOGY.json without breaking mocks
 // or older GhostBook servers that do not expose ontology MCP tools.
 type OntologyBookClient interface {
-	QueryGraph(ctx context.Context, args map[string]any) (string, error)
-	UpdateOntology(ctx context.Context, args map[string]any) (string, error)
+	QueryGraphTyped(ctx context.Context, req ghostbook.GraphQueryRequest) (ghostbook.GraphQueryResponse, error)
+	UpdateOntologyTyped(ctx context.Context, req ghostbook.OntologyUpdateRequest) (ghostbook.OntologyUpdateResponse, error)
 }
 
 // OntologyUpdateProposal captures newly introduced entities, aliases, and directed relations

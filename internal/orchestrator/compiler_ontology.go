@@ -2,7 +2,6 @@ package orchestrator
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -34,17 +33,17 @@ func (o *Orchestrator) syncCompilerOntology(
 	syncCtx, cancel := context.WithTimeout(ctx, compilerMutationTimeout)
 	defer cancel()
 
-	rawGraph, err := oc.QueryGraph(syncCtx, ghostbook.GraphQueryRequest{Limit: 200}.ToArgs())
+	// Read ONTOLOGY revision SHA before querying the graph so optimistic concurrency
+	// catches any concurrent ontology mutation between read and write.
+	var expectedRev string
+	if rawOnt, rErr := o.book.ReadChapter(syncCtx, "ONTOLOGY"); rErr == nil {
+		expectedRev = extractRevisionSHA(rawOnt)
+	}
+
+	graph, err := oc.QueryGraphTyped(syncCtx, ghostbook.GraphQueryRequest{Limit: 200})
 	if err != nil {
 		o.log.Warn("compiler ontology query_graph failed; skipping ontology sync", "err", err)
 		return false
-	}
-	var graph ghostbook.GraphQueryResponse
-	if trimmed := strings.TrimSpace(rawGraph); trimmed != "" {
-		if err := json.Unmarshal([]byte(trimmed), &graph); err != nil {
-			o.log.Warn("compiler ontology query_graph parse failed; skipping ontology sync", "err", err)
-			return false
-		}
 	}
 
 	req := buildDeduplicatedOntologyUpdate(graph, proposal, updatedChapters, meta)
@@ -52,16 +51,18 @@ func (o *Orchestrator) syncCompilerOntology(
 		len(req.Entities) == 0 && len(req.Relations) == 0 {
 		return false
 	}
+	req.ExpectedRevisionSHA = expectedRev
 
-	if rawOnt, rErr := o.book.ReadChapter(syncCtx, "ONTOLOGY"); rErr == nil {
-		req.ExpectedRevisionSHA = extractRevisionSHA(rawOnt)
-	}
-
-	if _, err := oc.UpdateOntology(syncCtx, req.ToArgs()); err != nil {
+	if _, err := oc.UpdateOntologyTyped(syncCtx, req); err != nil {
 		o.log.Warn("compiler ontology update_ontology failed; continuing without blocking compilation", "err", err)
 		return false
 	}
 	return true
+}
+
+func isChapterGraphNode(n ghostbook.GraphNode) bool {
+	return strings.EqualFold(strings.TrimSpace(n.Kind), "chapter") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(n.ID)), "chapter:")
 }
 
 func normalizeOntologyID(raw string) string {
@@ -83,12 +84,19 @@ func buildDeduplicatedOntologyUpdate(
 
 	existingByID := make(map[string]ghostbook.GraphNode, len(existing.Nodes))
 	existingAliasToID := make(map[string]string, len(existing.Nodes)*2)
+	existingEntityTypes := make(map[string]struct{}, len(existing.Nodes))
 	for _, n := range existing.Nodes {
+		if isChapterGraphNode(n) {
+			continue
+		}
 		cid := normalizeOntologyID(n.ID)
 		if cid == "" {
 			continue
 		}
 		existingByID[cid] = n
+		if t := strings.ToLower(strings.TrimSpace(n.Type)); t != "" {
+			existingEntityTypes[t] = struct{}{}
+		}
 		if nameKey := strings.ToLower(strings.TrimSpace(n.Name)); nameKey != "" {
 			existingAliasToID[nameKey] = cid
 		}
@@ -100,15 +108,19 @@ func buildDeduplicatedOntologyUpdate(
 	}
 
 	existingEdges := make(map[string]struct{}, len(existing.Edges))
+	existingRelationTypes := make(map[string]struct{}, len(existing.Edges))
 	for _, e := range existing.Edges {
+		if t := strings.ToLower(strings.TrimSpace(e.Type)); t != "" {
+			existingRelationTypes[t] = struct{}{}
+		}
 		key := ontologyEdgeKey(e.From, e.Type, e.To)
 		if key != "" {
 			existingEdges[key] = struct{}{}
 		}
 	}
 
-	entityTypes := dedupeLowerStrings(proposal.EntityTypes)
-	relationTypes := dedupeLowerStrings(proposal.RelationTypes)
+	entityTypes := filterNewLowerStrings(proposal.EntityTypes, existingEntityTypes)
+	relationTypes := filterNewLowerStrings(proposal.RelationTypes, existingRelationTypes)
 
 	idRemap := make(map[string]string)
 	batchByID := make(map[string]int)
@@ -125,7 +137,7 @@ func buildDeduplicatedOntologyUpdate(
 			continue
 		}
 
-		// Resolve against existing graph nodes by ID, name, or alias.
+		// Resolve against existing graph nodes and earlier batch entities by ID, name, or alias.
 		matchedID := ""
 		if _, ok := existingByID[cid]; ok {
 			matchedID = cid
@@ -172,16 +184,18 @@ func buildDeduplicatedOntologyUpdate(
 				batchByID[matchedID] = len(entities)
 				entities = append(entities, updated)
 			}
+			existingByID[matchedID] = ghostbook.GraphNode{
+				ID:                 updated.ID,
+				Kind:               "entity",
+				Type:               updated.Type,
+				Name:               updated.Name,
+				Aliases:            updated.Aliases,
+				Summary:            updated.Summary,
+				PrimaryChapterSlug: updated.PrimaryChapterSlug,
+			}
 			for _, a := range mergedAliases {
 				existingAliasToID[strings.ToLower(a)] = matchedID
 			}
-			continue
-		}
-
-		// Deduplicate within the current batch.
-		if idx, dup := batchByID[cid]; dup {
-			mergedAliases, _ := mergeOntologyAliases(entities[idx].Name, entities[idx].Aliases, name, ent.Aliases)
-			entities[idx].Aliases = mergedAliases
 			continue
 		}
 
@@ -200,6 +214,15 @@ func buildDeduplicatedOntologyUpdate(
 		}
 		batchByID[cid] = len(entities)
 		entities = append(entities, clean)
+		existingByID[cid] = ghostbook.GraphNode{
+			ID:                 clean.ID,
+			Kind:               "entity",
+			Type:               clean.Type,
+			Name:               clean.Name,
+			Aliases:            clean.Aliases,
+			Summary:            clean.Summary,
+			PrimaryChapterSlug: clean.PrimaryChapterSlug,
+		}
 		existingAliasToID[strings.ToLower(name)] = cid
 		for _, a := range cleanAliases {
 			existingAliasToID[strings.ToLower(a)] = cid
@@ -319,12 +342,15 @@ func mergeOntologyAliases(canonicalName string, existingAliases []string, propos
 	return out, added
 }
 
-func dedupeLowerStrings(items []string) []string {
+func filterNewLowerStrings(items []string, existing map[string]struct{}) []string {
 	seen := make(map[string]struct{}, len(items))
 	var out []string
 	for _, item := range items {
 		v := strings.ToLower(strings.TrimSpace(item))
 		if v == "" {
+			continue
+		}
+		if _, exists := existing[v]; exists {
 			continue
 		}
 		if _, ok := seen[v]; ok {
