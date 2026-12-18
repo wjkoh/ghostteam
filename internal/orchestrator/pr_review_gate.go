@@ -210,7 +210,10 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 				continue
 			}
 			if snap.State != "open" || snap.Merged {
+				reviewTicket := fmt.Sprintf("pr:%s:%d", strings.ToLower(item.Repo), item.PRNumber)
+				closeReason := "auto-closed: PR closed on GitHub"
 				if snap.Merged {
+					closeReason = "auto-closed: PR merged on GitHub"
 					closed := o.closeLinkedIssuesOnPRMerge(ctx, item.Owner, item.RepoName, item.PRURL, item.LinkedIssues, snap.Body, primaryAdminID)
 					mergedUnblocks = append(mergedUnblocks, mergedPRUnblock{
 						owner:        item.Owner,
@@ -221,6 +224,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 						closedIssues: closed,
 					})
 				}
+				_ = o.store.CancelPendingApprovalsForTicket(ctx, reviewTicket, closeReason)
 				o.cleanupPRPreviewIfConfigured(ctx, item.Repo, item.PRNumber)
 				processed++
 				continue
@@ -582,6 +586,8 @@ func (o *Orchestrator) rejectAndClosePR(ctx context.Context, item trackedPRRevie
 	if cErr := o.prGitHub.ClosePullRequest(ctx, item.Owner, item.RepoName, item.PRNumber); cErr != nil {
 		o.log.Warn("failed closing agent-rejected PR", "repo", item.Repo, "pr", item.PRNumber, "err", cErr)
 	}
+	reviewTicket := fmt.Sprintf("pr:%s:%d", strings.ToLower(item.Repo), item.PRNumber)
+	_ = o.store.CancelPendingApprovalsForTicket(ctx, reviewTicket, "auto-closed: PR rejected by review gate")
 	_, _ = o.store.CreatePrivateNote(ctx, store.PrivateNote{
 		OwnerUserID: primaryAdminID,
 		SourceKind:  "self_improve_rejected",

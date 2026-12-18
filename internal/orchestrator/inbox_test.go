@@ -10,7 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wjkoh/ghostteam/internal/builder"
 	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/persona"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
 )
@@ -223,5 +226,86 @@ func TestInboxGoal_TimeAndConditionGatingAndPostMergeBackfill(t *testing.T) {
 	futGoalAfter, _, _ := st.FindGoalBySourceRef(ctx, "future:dec21")
 	if futGoalAfter.Status != "completed" {
 		t.Fatalf("expected future goal completed, got %+v", futGoalAfter)
+	}
+}
+
+func TestApprovalNoiseReductionFixes(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.GhostbookURL = "https://acme-book.example.com"
+	wl.EmailAddress = "agent@acme.example.com"
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "approvals.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	gh := newFakeGitHubIssueClient()
+	gh.prs[42] = builder.PRSnapshot{
+		Owner:  "acme",
+		Repo:   "ghostbook",
+		Number: 42,
+		URL:    "https://github.com/acme/ghostbook/pull/42",
+		State:  "closed",
+		Merged: true,
+	}
+
+	orch := New(Dependencies{
+		Whitelist:  wl,
+		Store:      st,
+		Policy:     policy.New(wl, st),
+		PRGitHub:   gh,
+		PRReviewer: &fakePRReviewPanel{},
+	})
+	ctx := context.Background()
+
+	// 1. Persona default per-call timeout must be 180s for long transcripts.
+	if got := persona.NewRunner(nil).PerCallTimeout; got != 180*time.Second {
+		t.Fatalf("expected persona PerCallTimeout=180s, got %v", got)
+	}
+
+	// 2. Companion automated email filter suppresses GhostBook invites and self-loops, keeps human emails.
+	for _, msg := range []email.InboundEmail{
+		{From: "acme-book@example.com", Subject: "Status update"},
+		{From: "ghostbook@example.com", Subject: "Hello"},
+		{From: "agent@acme.example.com", Subject: "Self loop"},
+		{From: "team@example.com", Subject: "Acme Master Book — Connect Your AI Agent"},
+	} {
+		if !orch.isAutomatedOrCompanionEmail(msg) {
+			t.Fatalf("expected automated/companion email filtered: %+v", msg)
+		}
+	}
+	if orch.isAutomatedOrCompanionEmail(email.InboundEmail{From: "alice@example.com", Subject: "Question on Q4 plan"}) {
+		t.Fatal("normal human email must not be filtered as automated")
+	}
+
+	// 3. list_pending_approvals returns pending items for admin and fails closed for non-admin.
+	aprID, err := st.CreateApproval(ctx, store.Approval{
+		Kind:     "draft_pr_review",
+		TicketID: "pr:acme/ghostbook:42",
+		Body:     "Review PR #42",
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+	if res, err := orch.executeAgentTool(ctx, true, config.User{Tier: config.TierProactivePilot}, "list_pending_approvals", map[string]any{}); err != nil || res["error"] == nil {
+		t.Fatalf("expected non-admin denied list_pending_approvals, got %+v err=%v", res, err)
+	}
+	adminRes, err := orch.executeAgentTool(ctx, true, config.User{Tier: config.TierPilotAdmin}, "list_pending_approvals", map[string]any{})
+	if err != nil || adminRes["pending_count"] != 1 {
+		t.Fatalf("expected 1 pending approval for admin, got %+v err=%v", adminRes, err)
+	}
+
+	// 4. Merging PR #42 auto-closes its pending draft_pr_review approval card.
+	orch.EnqueuePRForReview(ctx, "acme/ghostbook", "Add feature", "agent/dev-42", "https://github.com/acme/ghostbook/pull/42", "dev_42", "Summary", time.Now().UTC())
+	if n := orch.ReconcileOpenPRReviews(ctx, time.Now().UTC()); n != 1 {
+		t.Fatalf("expected 1 reconciled merged PR, got %d", n)
+	}
+	aprAfter, err := st.GetApproval(ctx, aprID)
+	if err != nil || aprAfter.Status == "pending" || !strings.Contains(aprAfter.DecisionReason, "PR merged") {
+		t.Fatalf("expected stale draft_pr_review approval auto-closed on merge, got %+v err=%v", aprAfter, err)
 	}
 }

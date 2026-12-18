@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	defaultPerCallTimeout = 90 * time.Second
+	defaultPerCallTimeout = 180 * time.Second
 	defaultMaxAttempts    = 2
 	defaultRetryBackoff   = 250 * time.Millisecond
 )

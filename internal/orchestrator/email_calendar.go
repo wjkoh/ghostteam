@@ -30,8 +30,9 @@ func (o *Orchestrator) HandleInboundEmail(ctx context.Context, msg email.Inbound
 		return o.handleInboundCalendarICS(ctx, msg.From, rawICS)
 	}
 
-	// Never reply to or queue email drafts for automated/no-reply senders (e.g. no-reply@otter.ai, calendar notifications).
-	if isAutomatedSender(msg.From) {
+	// Never reply to or queue email drafts for automated/no-reply or companion-service senders
+	// (e.g. no-reply@otter.ai, calendar notifications, GhostBook invite emails, or self-loops).
+	if o.isAutomatedOrCompanionEmail(msg) {
 		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 			EventType:  "automated_email_ignored",
 			BeforeText: msg.From,
@@ -80,14 +81,48 @@ func isAutomatedSender(from string) bool {
 		"no-reply", "noreply", "donotreply", "do-not-reply", "do_not_reply",
 		"mailer-daemon", "postmaster", "bounce", "bounces", "automated",
 		"notifications", "notification", "calendar-notification", "drive-shares-noreply",
-		"updates-noreply", "auto-confirm", "alert", "alerts",
+		"updates-noreply", "auto-confirm", "alert", "alerts", "ghostbook", "ghostteam",
 	}
 	for _, tok := range automatedTokens {
 		if local == tok || strings.Contains(local, tok) {
 			return true
 		}
 	}
-	return false
+	return strings.HasSuffix(local, "-book") || strings.HasSuffix(local, "-bot")
+}
+
+func (o *Orchestrator) isAutomatedOrCompanionEmail(msg email.InboundEmail) bool {
+	if isAutomatedSender(msg.From) {
+		return true
+	}
+	addr := strings.ToLower(strings.TrimSpace(msg.From))
+	if idx := strings.IndexByte(addr, '<'); idx >= 0 {
+		if end := strings.IndexByte(addr[idx:], '>'); end > 0 {
+			addr = strings.TrimSpace(addr[idx+1 : idx+end])
+		}
+	}
+	if o != nil && o.wl != nil {
+		if selfAddr := strings.ToLower(strings.TrimSpace(o.wl.EmailAddress)); selfAddr != "" && addr == selfAddr {
+			return true
+		}
+		if gbURL := strings.TrimSpace(o.wl.GhostbookURL); gbURL != "" {
+			if at := strings.IndexByte(addr, '@'); at > 0 {
+				local := addr[:at]
+				host := strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(gbURL), "https://"), "http://")
+				if slash := strings.IndexByte(host, '/'); slash >= 0 {
+					host = host[:slash]
+				}
+				if dot := strings.IndexByte(host, '.'); dot > 0 {
+					hostLabel := host[:dot]
+					if hostLabel != "" && local == hostLabel {
+						return true
+					}
+				}
+			}
+		}
+	}
+	subjLower := strings.ToLower(strings.TrimSpace(msg.Subject))
+	return strings.Contains(subjLower, "connect your ai agent")
 }
 
 func (o *Orchestrator) RenderCalendarFeed(ctx context.Context) (string, error) {

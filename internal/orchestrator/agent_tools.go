@@ -108,6 +108,16 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 			Parameters:  map[string]any{"type": "OBJECT", "properties": map[string]any{}},
 		},
 		{
+			Name:        "list_pending_approvals",
+			Description: "List all currently pending approvals in the Admin Approval Inbox (id, kind, ticket_id, target_user_id, created_at, and summary snippet). Admin only.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"limit": map[string]any{"type": "INTEGER", "description": "Maximum number of pending approvals to return (default 20, max 50)"},
+				},
+			},
+		},
+		{
 			Name:        "list_recent_meetings",
 			Description: "List recently captured meeting recordings, participants, summaries, and transcript excerpts.",
 			Parameters: map[string]any{
@@ -539,6 +549,32 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		}
 		return map[string]any{"tickets": tickets}, nil
 
+	case "list_pending_approvals":
+		if caller.Tier != config.TierPilotAdmin {
+			return map[string]any{"error": "list_pending_approvals is restricted to pilot_admin"}, nil
+		}
+		lim := intArg("limit", 20)
+		if lim > 50 {
+			lim = 50
+		}
+		aprs, err := o.store.ListApprovals(ctx, "pending", lim)
+		if err != nil {
+			return nil, err
+		}
+		rows := make([]map[string]any, 0, len(aprs))
+		for _, a := range aprs {
+			rows = append(rows, map[string]any{
+				"id":             a.ID,
+				"kind":           a.Kind,
+				"status":         a.Status,
+				"ticket_id":      a.TicketID,
+				"target_user_id": a.TargetUserID,
+				"created_at":     a.CreatedAt.UTC().Format(time.RFC3339),
+				"body":           truncateRunes(strings.TrimSpace(a.Body), 600),
+			})
+		}
+		return map[string]any{"pending_count": len(rows), "approvals": rows}, nil
+
 	case "list_recent_meetings":
 		lim := intArg("limit", 4)
 		if lim > 6 {
@@ -925,7 +961,7 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 	maxChars := o.directReplyLimit()
 	sysPrompt := fmt.Sprintf(
 		"You are GhostTeam, an autonomous internal AI agent team replying to a teammate in Telegram DM. "+
-			"Use your tools (search_book, read_chapter, list_recent_book_changes, list_open_gaps, list_recent_meetings, list_private_notes, search_chat_history, search_web_brightdata, and any MCP tools) across multiple turns whenever needed to verify exact facts, compare chapters, or inspect past group chats and recent meetings before answering. "+
+			"Use your tools (search_book, read_chapter, get_table_of_contents, query_graph, list_recent_book_changes, list_open_gaps, list_pending_approvals, list_recent_meetings, list_private_notes, search_chat_history, search_web_brightdata, and any MCP tools) across multiple turns whenever needed to verify exact facts, compare chapters, check pending approvals, or inspect past group chats and recent meetings before answering. "+
 			"Reply in the exact same language as the user's message. "+
 			"Apply Strunk & White prose standards across English and Korean: active voice, crisp 12-20 word sentences, omit needless words, natural honorifics with zero flattering fluff, ZERO inline parentheses (...), ZERO single quotes or scare quotes, ZERO em dashes (—), and ZERO middots (·) — use commas or natural conjunctions instead. "+
 			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
