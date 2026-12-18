@@ -29,6 +29,8 @@ const (
 	prReviewStaleAfter           = 7 * 24 * time.Hour
 	prReviewMinPassScore         = 0.80
 	prReviewMildDissentMin       = 0.65
+	prStatusBlockStart           = "<!-- ghostteam-pr-status:start -->"
+	prStatusBlockEnd             = "<!-- ghostteam-pr-status:end -->"
 )
 
 type trackedPRReview struct {
@@ -56,6 +58,131 @@ type trackedPRReview struct {
 	LastSeenSHA         string    `json:"last_seen_sha,omitempty"`
 	LastSHASeenAt       time.Time `json:"last_sha_seen_at,omitempty"`
 	FixDispatchedAt     time.Time `json:"fix_dispatched_at,omitempty"`
+	PreviewURL          string    `json:"preview_url,omitempty"`
+	LastScores          string    `json:"last_scores,omitempty"`
+}
+
+// PRMergeStatus captures the live GhostTeam review, CI, preview, and commit state rendered at the top of a PR description.
+type PRMergeStatus struct {
+	Verdict    string
+	HeadSHA    string
+	CIStatus   string
+	CISummary  string
+	Scores     string
+	PreviewURL string
+	UpdatedAt  time.Time
+}
+
+func formatPersonaScoresSummary(review PRDiffReviewResult) string {
+	if len(review.Reviews) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(review.Reviews))
+	for _, r := range review.Reviews {
+		emoji, _ := verdictParts(r.Verdict)
+		parts = append(parts, fmt.Sprintf("%s: %s %.2f", personaDisplayTitle(r.Persona), emoji, r.Score))
+	}
+	summary := strings.Join(parts, ", ")
+	if quorum := strings.TrimSpace(review.QuorumLabel); quorum != "" {
+		summary = fmt.Sprintf("%s (%s, min %.2f, avg %.2f)", summary, quorum, review.MinScore, review.AvgScore)
+	}
+	return summary
+}
+
+// RenderPRStatusBlock formats a deterministic, marker-delimited Merge Status summary block for the top of a PR description.
+func RenderPRStatusBlock(st PRMergeStatus) string {
+	verdict := strings.TrimSpace(st.Verdict)
+	if verdict == "" {
+		verdict = "Pending Review"
+	}
+	shortSHA := strings.TrimSpace(st.HeadSHA)
+	if len(shortSHA) > 7 {
+		shortSHA = shortSHA[:7]
+	}
+	ciBadge := strings.TrimSpace(st.CIStatus)
+	switch ciBadge {
+	case "success":
+		ciBadge = "✅ success"
+	case "failure":
+		ciBadge = "❌ failure"
+	case "pending":
+		ciBadge = "⏳ pending"
+	case "":
+		ciBadge = "none"
+	}
+	ciSummary := strings.TrimSpace(st.CISummary)
+	if ciSummary != "" && !strings.EqualFold(ciSummary, strings.TrimSpace(st.CIStatus)) {
+		ciBadge = fmt.Sprintf("%s (%s)", ciBadge, truncateRunes(ciSummary, 100))
+	}
+	updatedAt := st.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n", prStatusBlockStart)
+	fmt.Fprintf(&b, "### GhostTeam Merge Status\n\n")
+	fmt.Fprintf(&b, "| Field | Value |\n| :--- | :--- |\n")
+	fmt.Fprintf(&b, "| **Verdict** | %s |\n", verdict)
+	if shortSHA != "" {
+		fmt.Fprintf(&b, "| **Commit** | `%s` |\n", shortSHA)
+	}
+	fmt.Fprintf(&b, "| **CI** | %s |\n", ciBadge)
+	if scores := strings.TrimSpace(st.Scores); scores != "" {
+		fmt.Fprintf(&b, "| **3-Persona Scores** | %s |\n", scores)
+	}
+	if preview := strings.TrimSpace(st.PreviewURL); preview != "" {
+		fmt.Fprintf(&b, "| **Live Preview** | %s |\n", preview)
+	}
+	fmt.Fprintf(&b, "| **Updated** | %s |\n", updatedAt.UTC().Format("2006-01-02 15:04 UTC"))
+	fmt.Fprintf(&b, "%s", prStatusBlockEnd)
+	return b.String()
+}
+
+// UpsertPRStatusBlock idempotently prepends or replaces the marker-delimited GhostTeam status block
+// at the top of a PR description while preserving all original author text below it untouched.
+func UpsertPRStatusBlock(existingBody, statusBlock string) string {
+	block := strings.TrimSpace(statusBlock)
+	if block == "" {
+		return existingBody
+	}
+	if strings.TrimSpace(existingBody) == "" {
+		return block
+	}
+	startIdx := strings.Index(existingBody, prStatusBlockStart)
+	endIdx := strings.Index(existingBody, prStatusBlockEnd)
+	if startIdx >= 0 && endIdx > startIdx {
+		before := strings.TrimSpace(existingBody[:startIdx])
+		after := strings.TrimLeft(existingBody[endIdx+len(prStatusBlockEnd):], "\r\n")
+		switch {
+		case before == "" && after == "":
+			return block
+		case before == "":
+			return block + "\n\n" + after
+		case after == "":
+			return before + "\n\n" + block
+		default:
+			return before + "\n\n" + block + "\n\n" + after
+		}
+	}
+	return block + "\n\n" + strings.TrimLeft(existingBody, "\r\n")
+}
+
+func (o *Orchestrator) updatePRStatusBlock(ctx context.Context, item trackedPRReview, snap builder.PRSnapshot, status PRMergeStatus) string {
+	updater, ok := o.prGitHub.(PRBodyUpdater)
+	if !ok || updater == nil {
+		return snap.Body
+	}
+	block := RenderPRStatusBlock(status)
+	updatedBody := UpsertPRStatusBlock(snap.Body, block)
+	if updatedBody == snap.Body {
+		return snap.Body
+	}
+	if err := updater.UpdatePullRequestBody(ctx, item.Owner, item.RepoName, item.PRNumber, updatedBody); err != nil {
+		o.log.Warn("failed updating PR status block", "repo", item.Repo, "pr", item.PRNumber, "err", err)
+		return snap.Body
+	}
+	return updatedBody
 }
 
 func (o *Orchestrator) prReviewPanel() PRReviewPanel {
@@ -256,7 +383,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 				o.rejectAndClosePR(ctx, item, snap, PRDiffReviewResult{
 					Decision: "reject",
 					Summary:  reason,
-				}, primaryAdminID)
+				}, primaryAdminID, now)
 				processed++
 				continue
 			}
@@ -329,10 +456,26 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 				o.log.Warn("failed posting master coordinator PR verdict comment", "repo", item.Repo, "pr", item.PRNumber, "err", pErr)
 			}
 
+			scoresSummary := formatPersonaScoresSummary(review)
+			if scoresSummary != "" {
+				item.LastScores = scoresSummary
+			}
+
 			switch review.Decision {
 			case "recommend_approve":
 				item.EstimatedSpendUSD += prReviewBlindRoundEstUSD
-				o.maybeDeployPRPreview(ctx, item, snap, snap.Diff)
+				if previewURL, deployed := o.maybeDeployPRPreview(ctx, item, snap, snap.Diff); deployed && strings.TrimSpace(previewURL) != "" {
+					item.PreviewURL = strings.TrimSpace(previewURL)
+				}
+				snap.Body = o.updatePRStatusBlock(ctx, item, snap, PRMergeStatus{
+					Verdict:    fmt.Sprintf("✅ GO for Merge (Round %d)", reviewRound),
+					HeadSHA:    snap.HeadSHA,
+					CIStatus:   snap.CIStatus,
+					CISummary:  snap.CISummary,
+					Scores:     item.LastScores,
+					PreviewURL: item.PreviewURL,
+					UpdatedAt:  now,
+				})
 				o.escalateReviewedPRToHuman(ctx, item, snap, review, primaryAdminID)
 				item.Stage = "awaiting_human"
 				item.ReadyForHumanAt = now.UTC()
@@ -350,7 +493,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 					item.EstimatedSpendUSD+prReviewWorkerDispatchEstUSD <= prReviewMaxSpendUSD {
 					if fErr := o.dispatchPRFixRound(ctx, item, snap, review, geminiText); fErr != nil {
 						o.log.Warn("pr fix-up dispatch failed; closing PR", "repo", item.Repo, "pr", item.PRNumber, "err", fErr)
-						o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID)
+						o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID, now)
 						processed++
 					} else {
 						item.FixRounds++
@@ -358,6 +501,15 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 						item.LastReviewedSHA = snap.HeadSHA
 						item.FixDispatchedAt = now.UTC()
 						item.GeminiNudged = false
+						snap.Body = o.updatePRStatusBlock(ctx, item, snap, PRMergeStatus{
+							Verdict:    fmt.Sprintf("🔧 Fix Round %d of %d Dispatched", item.FixRounds, prReviewMaxFixRounds),
+							HeadSHA:    snap.HeadSHA,
+							CIStatus:   snap.CIStatus,
+							CISummary:  snap.CISummary,
+							Scores:     item.LastScores,
+							PreviewURL: item.PreviewURL,
+							UpdatedAt:  now,
+						})
 						remaining = append(remaining, item)
 						processed++
 						_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
@@ -369,11 +521,11 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 						})
 					}
 				} else {
-					o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID)
+					o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID, now)
 					processed++
 				}
 			default:
-				o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID)
+				o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID, now)
 				processed++
 			}
 		}
@@ -578,7 +730,20 @@ func (o *Orchestrator) dispatchPRFixRound(ctx context.Context, item trackedPRRev
 	return err
 }
 
-func (o *Orchestrator) rejectAndClosePR(ctx context.Context, item trackedPRReview, snap builder.PRSnapshot, review PRDiffReviewResult, primaryAdminID int64) {
+func (o *Orchestrator) rejectAndClosePR(ctx context.Context, item trackedPRReview, snap builder.PRSnapshot, review PRDiffReviewResult, primaryAdminID int64, now time.Time) {
+	scores := formatPersonaScoresSummary(review)
+	if scores == "" {
+		scores = item.LastScores
+	}
+	snap.Body = o.updatePRStatusBlock(ctx, item, snap, PRMergeStatus{
+		Verdict:    "🛑 Closed (Agent-Rejected)",
+		HeadSHA:    snap.HeadSHA,
+		CIStatus:   snap.CIStatus,
+		CISummary:  snap.CISummary,
+		Scores:     scores,
+		PreviewURL: item.PreviewURL,
+		UpdatedAt:  now,
+	})
 	if cErr := o.prGitHub.ClosePullRequest(ctx, item.Owner, item.RepoName, item.PRNumber); cErr != nil {
 		o.log.Warn("failed closing agent-rejected PR", "repo", item.Repo, "pr", item.PRNumber, "err", cErr)
 	}
@@ -814,7 +979,18 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 		}
 		_ = o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber,
 			fmt.Sprintf("### ✅ Follow-Up Push Verified\n\nCommit `%s` finished CI with status `%s`. Ready for your review.", shortSHA, snap.CIStatus))
-		o.maybeDeployPRPreview(ctx, *item, snap, snap.Diff)
+		if previewURL, deployed := o.maybeDeployPRPreview(ctx, *item, snap, snap.Diff); deployed && strings.TrimSpace(previewURL) != "" {
+			item.PreviewURL = strings.TrimSpace(previewURL)
+		}
+		snap.Body = o.updatePRStatusBlock(ctx, *item, snap, PRMergeStatus{
+			Verdict:    "✅ Follow-Up Push Verified",
+			HeadSHA:    snap.HeadSHA,
+			CIStatus:   snap.CIStatus,
+			CISummary:  snap.CISummary,
+			Scores:     item.LastScores,
+			PreviewURL: item.PreviewURL,
+			UpdatedAt:  now,
+		})
 		return true, true
 	}
 
@@ -831,6 +1007,15 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 			item.LastReviewedSHA = snap.HeadSHA
 			item.FixDispatchedAt = now.UTC()
 			item.EstimatedSpendUSD += prReviewWorkerDispatchEstUSD
+			snap.Body = o.updatePRStatusBlock(ctx, *item, snap, PRMergeStatus{
+				Verdict:    "🔀 Auto-Rebase Dispatched",
+				HeadSHA:    snap.HeadSHA,
+				CIStatus:   snap.CIStatus,
+				CISummary:  snap.CISummary,
+				Scores:     item.LastScores,
+				PreviewURL: item.PreviewURL,
+				UpdatedAt:  now,
+			})
 			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 				ActorID:    primaryAdminID,
 				EventType:  "pr_auto_rebase_dispatched",
@@ -857,6 +1042,15 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 			item.LastReviewedSHA = snap.HeadSHA
 			item.FixDispatchedAt = now.UTC()
 			item.EstimatedSpendUSD += prReviewWorkerDispatchEstUSD
+			snap.Body = o.updatePRStatusBlock(ctx, *item, snap, PRMergeStatus{
+				Verdict:    fmt.Sprintf("🔧 Human Feedback Fix Round %d Dispatched", item.HumanFixRounds),
+				HeadSHA:    snap.HeadSHA,
+				CIStatus:   snap.CIStatus,
+				CISummary:  snap.CISummary,
+				Scores:     item.LastScores,
+				PreviewURL: item.PreviewURL,
+				UpdatedAt:  now,
+			})
 			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 				ActorID:    primaryAdminID,
 				EventType:  "pr_human_feedback_dispatched",
@@ -877,6 +1071,15 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 		lastActivity = item.LastHumanFeedbackAt
 	}
 	if !lastActivity.IsZero() && now.Sub(lastActivity) >= prReviewStaleAfter {
+		snap.Body = o.updatePRStatusBlock(ctx, *item, snap, PRMergeStatus{
+			Verdict:    "🧹 Closed (Stale after 7d)",
+			HeadSHA:    snap.HeadSHA,
+			CIStatus:   snap.CIStatus,
+			CISummary:  snap.CISummary,
+			Scores:     item.LastScores,
+			PreviewURL: item.PreviewURL,
+			UpdatedAt:  now,
+		})
 		_ = o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber,
 			"### 🧹 Auto-Closed Stale Autonomous PR\n\nClosing this autonomous pull request after 7 days with no merge or reviewer activity to keep the repository clean. Reopen or trigger a fresh run anytime.")
 		if cErr := o.prGitHub.ClosePullRequest(ctx, item.Owner, item.RepoName, item.PRNumber); cErr != nil {

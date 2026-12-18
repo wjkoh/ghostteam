@@ -169,3 +169,39 @@ func TestPRReviewClientActionsRunsCIFallback(t *testing.T) {
 		t.Fatalf("expected /actions/runs fallback to report CI success, got status=%q summary=%q", snap.CIStatus, snap.CISummary)
 	}
 }
+
+func TestPRReviewClientUpdatePullRequestBody(t *testing.T) {
+	var patchedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch && r.URL.Path == "/repos/acme/ghostteam/pulls/12" {
+			var payload struct {
+				Body string `json:"body"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			patchedBody = payload.Body
+			_, _ = w.Write([]byte(`{"number":12}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	client := NewPRReviewClient("gh-tok", srv.URL)
+	want := "<!-- ghostteam-pr-status:start -->\nstatus\n<!-- ghostteam-pr-status:end -->\n\n## 1. Why\nBody"
+	if err := client.UpdatePullRequestBody(context.Background(), "acme", "ghostteam", 12, want); err != nil {
+		t.Fatalf("UpdatePullRequestBody: %v", err)
+	}
+	if patchedBody != want {
+		t.Fatalf("unexpected patched body:\ngot:  %q\nwant: %q", patchedBody, want)
+	}
+	if err := client.UpdatePullRequestBody(context.Background(), "", "ghostteam", 12, want); err == nil {
+		t.Fatalf("expected error for empty owner")
+	}
+	disabled := NewPRReviewClient("", srv.URL)
+	if err := disabled.UpdatePullRequestBody(context.Background(), "acme", "ghostteam", 12, want); err == nil {
+		t.Fatalf("expected ErrNotConfigured when client is disabled")
+	}
+}

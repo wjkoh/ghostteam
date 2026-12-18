@@ -687,3 +687,178 @@ func TestPRReviewGatePerPRSpendCapHaltsFurtherAutoDispatches(t *testing.T) {
 		t.Fatalf("expected single spend-cap notice comment, got %+v", gh.comments)
 	}
 }
+
+type fakePRGitHubWithBodyUpdater struct {
+	*fakePRGitHub
+	bodyUpdates []string
+}
+
+func (f *fakePRGitHubWithBodyUpdater) UpdatePullRequestBody(_ context.Context, _, _ string, _ int, body string) error {
+	f.bodyUpdates = append(f.bodyUpdates, body)
+	f.snap.Body = body
+	return nil
+}
+
+func TestUpsertPRStatusBlockIdempotent(t *testing.T) {
+	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(5 * time.Minute)
+	authorBody := "## 1. Why\nFix race condition.\n\n## 2. Before and After\n- Clean locking.\n\nCloses #6"
+
+	block1 := RenderPRStatusBlock(PRMergeStatus{
+		Verdict:   "🔧 Fix Round 1 of 2 Dispatched",
+		HeadSHA:   "1111111aaaaaaa",
+		CIStatus:  "failure",
+		CISummary: "test: failure",
+		Scores:    "Architect and Security: 🔧 0.72",
+		UpdatedAt: t0,
+	})
+	first := UpsertPRStatusBlock(authorBody, block1)
+	if !strings.HasPrefix(first, prStatusBlockStart) {
+		t.Fatalf("expected status block at top of PR body, got:\n%s", first)
+	}
+	if !strings.HasSuffix(first, authorBody) {
+		t.Fatalf("expected original author body preserved verbatim, got:\n%s", first)
+	}
+
+	// Repeating the same block is strictly idempotent.
+	if again := UpsertPRStatusBlock(first, block1); again != first {
+		t.Fatalf("expected idempotent upsert:\ngot:  %q\nwant: %q", again, first)
+	}
+
+	// Replacing with Round 2 GO status updates the top block and keeps author body untouched.
+	block2 := RenderPRStatusBlock(PRMergeStatus{
+		Verdict:    "✅ GO for Merge (Round 2)",
+		HeadSHA:    "2222222bbbbbbb",
+		CIStatus:   "success",
+		Scores:     "Architect and Security: ✅ 0.94",
+		PreviewURL: "https://pr-42---svc.a.run.app",
+		UpdatedAt:  t1,
+	})
+	second := UpsertPRStatusBlock(first, block2)
+	if strings.Count(second, prStatusBlockStart) != 1 || strings.Count(second, prStatusBlockEnd) != 1 {
+		t.Fatalf("expected exactly one status block marker pair, got:\n%s", second)
+	}
+	if !strings.Contains(second, "`2222222`") || !strings.Contains(second, "https://pr-42---svc.a.run.app") {
+		t.Fatalf("expected updated commit SHA and preview URL, got:\n%s", second)
+	}
+	if strings.Contains(second, "`1111111`") {
+		t.Fatalf("expected stale Round 1 SHA to be replaced, got:\n%s", second)
+	}
+	if !strings.HasSuffix(second, authorBody) {
+		t.Fatalf("expected original author body preserved after replacement, got:\n%s", second)
+	}
+}
+
+func TestPRReviewGateMaintainsLiveStatusBlockAcrossLifecycle(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.PRReviewers = []string{"alice"}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "pr_status_lifecycle.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	authorBody := "## 1. Why\nOriginal author description.\n\nCloses #6"
+	gh := &fakePRGitHubWithBodyUpdater{
+		fakePRGitHub: &fakePRGitHub{
+			snap: builder.PRSnapshot{
+				Owner:     "acme",
+				Repo:      "ghostteam",
+				Number:    42,
+				URL:       "https://github.com/acme/ghostteam/pull/42",
+				Title:     "Maintain live Merge Status block",
+				Body:      authorBody,
+				State:     "open",
+				Author:    "acme-agent-team[bot]",
+				HeadRef:   "agent/pr-42",
+				HeadSHA:   "aaaaaaa1111111",
+				CIStatus:  "success",
+				CISummary: "test: success",
+			},
+		},
+	}
+	panel := &fakePRReviewPanel{
+		results: []PRDiffReviewResult{
+			{
+				Reviews: []PRPersonaVerdict{
+					{Persona: "architect_security", Score: 0.72, Verdict: "request_changes", Findings: "Add nil guard."},
+					{Persona: "simplicity_roi", Score: 0.88, Verdict: "approve", Findings: "Clean."},
+					{Persona: "product_operator", Score: 0.85, Verdict: "approve", Findings: "Clear."},
+				},
+				Decision:        "request_fix",
+				Summary:         "Add nil guard before merge.",
+				FixInstructions: "Add nil guard.",
+			},
+			{
+				Reviews: []PRPersonaVerdict{
+					{Persona: "architect_security", Score: 0.94, Verdict: "approve", Findings: "Nil guard verified."},
+					{Persona: "simplicity_roi", Score: 0.91, Verdict: "approve", Findings: "Minimal diff."},
+					{Persona: "product_operator", Score: 0.92, Verdict: "approve", Findings: "Ready."},
+				},
+				Decision: "recommend_approve",
+				Summary:  "All checks green.",
+			},
+		},
+	}
+	cr := &fakeCloudRunFeedbackAndBackup{results: make(map[string][]byte)}
+	orch := New(Dependencies{
+		Whitelist:  wl,
+		Store:      st,
+		Policy:     policy.New(wl, st),
+		Telegram:   &fakeTG{pol: policy.New(wl, st), store: st},
+		CloudRun:   cr,
+		PRGitHub:   gh,
+		PRReviewer: panel,
+	})
+	ctx := context.Background()
+
+	if !orch.EnqueuePRForReview(ctx, "acme/ghostteam", gh.snap.Title, gh.snap.HeadRef, gh.snap.URL, "task-42", "summary", t0) {
+		t.Fatalf("EnqueuePRForReview failed")
+	}
+
+	// Round 1: request_fix -> status block prepended with Fix Round 1 and commit aaaaaaa.
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(2*time.Minute)); n != 1 {
+		t.Fatalf("expected 1 processed PR in round 1, got %d", n)
+	}
+	if len(gh.bodyUpdates) != 1 {
+		t.Fatalf("expected 1 PR body update after round 1, got %d", len(gh.bodyUpdates))
+	}
+	if !strings.Contains(gh.snap.Body, "Fix Round 1 of 2 Dispatched") || !strings.Contains(gh.snap.Body, "`aaaaaaa`") {
+		t.Fatalf("unexpected round 1 status block:\n%s", gh.snap.Body)
+	}
+	if !strings.HasSuffix(gh.snap.Body, authorBody) {
+		t.Fatalf("expected author body preserved after round 1:\n%s", gh.snap.Body)
+	}
+
+	// Round 2: new commit bbbbbbb -> recommend_approve replaces status block cleanly.
+	gh.snap.HeadSHA = "bbbbbbb2222222"
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(6*time.Minute)); n != 1 {
+		t.Fatalf("expected 1 processed PR in round 2, got %d", n)
+	}
+	if len(gh.bodyUpdates) != 2 {
+		t.Fatalf("expected 2 PR body updates after round 2, got %d", len(gh.bodyUpdates))
+	}
+	if !strings.Contains(gh.snap.Body, "GO for Merge (Round 2)") || !strings.Contains(gh.snap.Body, "`bbbbbbb`") {
+		t.Fatalf("unexpected round 2 status block:\n%s", gh.snap.Body)
+	}
+	if strings.Count(gh.snap.Body, prStatusBlockStart) != 1 || !strings.HasSuffix(gh.snap.Body, authorBody) {
+		t.Fatalf("expected single status block and preserved author body:\n%s", gh.snap.Body)
+	}
+
+	// Stale close after 7 days updates status block to Closed (Stale after 7d).
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(8*24*time.Hour)); n != 1 {
+		t.Fatalf("expected 1 processed PR on stale close, got %d", n)
+	}
+	if len(gh.bodyUpdates) != 3 || !strings.Contains(gh.snap.Body, "Closed (Stale after 7d)") {
+		t.Fatalf("expected stale-closed status block update, got updates=%d body:\n%s", len(gh.bodyUpdates), gh.snap.Body)
+	}
+}
