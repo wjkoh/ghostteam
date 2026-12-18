@@ -65,6 +65,7 @@ type Whitelist struct {
 	GitHubIssueHumanStaleDays     int                `json:"github_issue_human_stale_days,omitempty"`
 	CodebaseAuditIntervalDays     int                `json:"codebase_audit_interval_days,omitempty"`
 	MonitoredServices             []MonitoredService `json:"monitored_services,omitempty"`
+	PRPreviewConfigs              []PRPreviewConfig  `json:"pr_preview_configs,omitempty"`
 	SelfImproveIntervalHours      int                `json:"self_improve_interval_hours,omitempty"`
 	SelfImproveMaxPRsPerDay       int                `json:"self_improve_max_prs_per_day,omitempty"`
 	SelfImproveMinScore           float64            `json:"self_improve_min_score,omitempty"`
@@ -93,6 +94,20 @@ type DomainInvariant struct {
 	Name           string   `json:"name"`
 	Rule           string   `json:"rule"`
 	TriggerPhrases []string `json:"trigger_phrases,omitempty"`
+}
+
+// PRPreviewConfig enables ephemeral per-PR Cloud Run tagged previews for UI-facing repositories.
+type PRPreviewConfig struct {
+	Repo            string   `json:"repo"`
+	CloudRunService string   `json:"cloud_run_service"`
+	GCPProject      string   `json:"gcp_project,omitempty"`
+	Region          string   `json:"region,omitempty"`
+	ArtifactRepo    string   `json:"artifact_repo"`
+	Public          bool     `json:"public,omitempty"`
+	ContainerPort   int      `json:"container_port,omitempty"`
+	ContainerArgs   []string `json:"container_args,omitempty"`
+	UIPathPrefixes  []string `json:"ui_path_prefixes,omitempty"`
+	PreviewRoutes   []string `json:"preview_routes,omitempty"`
 }
 
 // MonitoredService configures read-only health, telemetry, and optional Cloud Logging observability

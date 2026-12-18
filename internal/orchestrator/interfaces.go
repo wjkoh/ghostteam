@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/wjkoh/ghostteam/internal/builder"
+	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/email"
 	"github.com/wjkoh/ghostteam/internal/observability"
@@ -612,6 +613,13 @@ type GitHubRepoVisibilityReader interface {
 // ServiceObserver executes read-only health, telemetry, Cloud Logging, and CI checks for monitored services.
 type ServiceObserver interface {
 	ProbeService(ctx context.Context, svc config.MonitoredService, now time.Time) observability.ServiceReport
+}
+
+// PRPreviewClient optionally deploys and cleans up ephemeral per-PR Cloud Run tagged previews.
+// *cloudrun.Client satisfies this interface automatically when Cloud Run is configured.
+type PRPreviewClient interface {
+	DeployPRPreview(ctx context.Context, req cloudrun.PRPreviewRequest) (cloudrun.PRPreviewResult, error)
+	RemovePRPreviewTag(ctx context.Context, req cloudrun.PRPreviewCleanupRequest) error
 }
 
 // PRDiffReviewRequest provides a live pull request diff, 5-section body, CI checks, and Gemini Code Assist comments

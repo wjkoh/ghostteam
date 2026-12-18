@@ -202,6 +202,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 			if snap.Merged {
 				o.closeLinkedIssuesOnPRMerge(ctx, item.Owner, item.RepoName, item.PRURL, item.LinkedIssues, snap.Body, primaryAdminID)
 			}
+			o.cleanupPRPreviewIfConfigured(ctx, item.Repo, item.PRNumber)
 			processed++
 			continue
 		}
@@ -312,6 +313,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 		switch review.Decision {
 		case "recommend_approve":
 			item.EstimatedSpendUSD += prReviewBlindRoundEstUSD
+			o.maybeDeployPRPreview(ctx, item, snap, snap.Diff)
 			o.escalateReviewedPRToHuman(ctx, item, snap, review, primaryAdminID)
 			item.Stage = "awaiting_human"
 			item.ReadyForHumanAt = now.UTC()
