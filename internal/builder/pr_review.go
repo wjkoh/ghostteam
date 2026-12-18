@@ -244,6 +244,29 @@ func (c *PRReviewClient) PostIssueComment(ctx context.Context, owner, repo strin
 	return nil
 }
 
+// UpdatePullRequestBody updates the description body of a GitHub pull request via REST PATCH.
+func (c *PRReviewClient) UpdatePullRequestBody(ctx context.Context, owner, repo string, number int, body string) error {
+	if !c.Enabled() {
+		return ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" || number <= 0 {
+		return fmt.Errorf("invalid pull request reference %s/%s#%d", owner, repo, number)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.apiBase, owner, repo, number)
+	status, raw, err := c.do(ctx, http.MethodPatch, endpoint, "application/vnd.github+json", map[string]any{
+		"body": body,
+	}, 64<<10)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("github update PR body %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
 // ClosePullRequest transitions an agent-rejected pull request to closed without deleting its branch.
 func (c *PRReviewClient) ClosePullRequest(ctx context.Context, owner, repo string, number int) error {
 	if !c.Enabled() {

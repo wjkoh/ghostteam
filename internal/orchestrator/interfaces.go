@@ -582,6 +582,13 @@ type PRGitHubClient interface {
 	ClosePullRequest(ctx context.Context, owner, repo string, number int) error
 }
 
+// PRBodyUpdater is an optional extension of PRGitHubClient that updates a pull request description
+// so GhostTeam can maintain a live Merge Status summary block at the top of the PR body.
+// *builder.PRReviewClient satisfies this interface automatically.
+type PRBodyUpdater interface {
+	UpdatePullRequestBody(ctx context.Context, owner, repo string, number int, body string) error
+}
+
 // GitHubIssueClient abstracts GitHub REST issue listing, reading, creating, labeling, commenting, and closing.
 // *builder.PRReviewClient satisfies both PRGitHubClient and GitHubIssueClient automatically.
 type GitHubIssueClient interface {
