@@ -65,13 +65,31 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 		},
 		{
 			Name:        "read_chapter",
-			Description: "Read the full Markdown content, revision SHA, and live URL of a Master Book chapter (or STYLE_GUIDE) by slug.",
+			Description: "Read the full Markdown content, revision SHA, and live URL of a Master Book chapter (or STYLE_GUIDE, SUMMARY, ONTOLOGY) by slug.",
 			Parameters: map[string]any{
 				"type": "OBJECT",
 				"properties": map[string]any{
-					"slug": map[string]any{"type": "STRING", "description": "Chapter slug without .md, e.g. 04-settlement-rails or briefing-2026-12-15-acme-call"},
+					"slug": map[string]any{"type": "STRING", "description": "Chapter slug without .md, e.g. 04-settlement-rails, STYLE_GUIDE, or ONTOLOGY"},
 				},
 				"required": []string{"slug"},
+			},
+		},
+		{
+			Name:        "get_table_of_contents",
+			Description: "Fetch the full Master Book Table of Contents listing all chapter titles and slugs.",
+			Parameters:  map[string]any{"type": "OBJECT", "properties": map[string]any{}},
+		},
+		{
+			Name:        "query_graph",
+			Description: "Query GhostBook's derived knowledge graph for entities, aliases, backlinks, and bounded 1-3 hop neighborhoods.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"node_id": map[string]any{"type": "STRING", "description": "Optional exact node ID (e.g. entity:acme or chapter:01-overview)"},
+					"query":   map[string]any{"type": "STRING", "description": "Optional fuzzy name, alias, or keyword query"},
+					"depth":   map[string]any{"type": "INTEGER", "description": "Hop depth 1-3 (default 1)"},
+					"limit":   map[string]any{"type": "INTEGER", "description": "Max nodes to return (default 50)"},
+				},
 			},
 		},
 		{
@@ -224,6 +242,67 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 				},
 			},
 			AgentToolSpec{
+				Name:        "update_ontology",
+				Description: "Apply optimistic-locked additions or updates to GhostBook's Git-canonical src/ONTOLOGY.json (entity_types, relation_types, upsert_entities, upsert_relations) to build or maintain the knowledge graph.",
+				Parameters: map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"expected_revision_sha": map[string]any{"type": "STRING", "description": "Optional revision SHA from read_chapter(slug='ONTOLOGY')"},
+						"add_entity_types":      map[string]any{"type": "ARRAY", "items": map[string]any{"type": "STRING"}, "description": "Lowercase entity types to declare (e.g. person, organization, team, system, project, decision)"},
+						"add_relation_types":    map[string]any{"type": "ARRAY", "items": map[string]any{"type": "STRING"}, "description": "Lowercase relation types to declare (e.g. works_at, leads, owns, integrates_with, depends_on, partners_with, decided_in)"},
+						"upsert_entities": map[string]any{
+							"type":        "ARRAY",
+							"description": "Entities to create or update by canonical lowercase id",
+							"items": map[string]any{
+								"type": "OBJECT",
+								"properties": map[string]any{
+									"id":                   map[string]any{"type": "STRING"},
+									"type":                 map[string]any{"type": "STRING"},
+									"name":                 map[string]any{"type": "STRING"},
+									"aliases":              map[string]any{"type": "ARRAY", "items": map[string]any{"type": "STRING"}},
+									"summary":              map[string]any{"type": "STRING"},
+									"primary_chapter_slug": map[string]any{"type": "STRING"},
+								},
+								"required": []string{"id", "type", "name"},
+							},
+						},
+						"upsert_relations": map[string]any{
+							"type":        "ARRAY",
+							"description": "Directed typed relations between entities or chapter:<slug> nodes",
+							"items": map[string]any{
+								"type": "OBJECT",
+								"properties": map[string]any{
+									"from":        map[string]any{"type": "STRING"},
+									"type":        map[string]any{"type": "STRING"},
+									"to":          map[string]any{"type": "STRING"},
+									"source_slug": map[string]any{"type": "STRING"},
+									"note":        map[string]any{"type": "STRING"},
+								},
+								"required": []string{"from", "type", "to"},
+							},
+						},
+						"commit_message": map[string]any{"type": "STRING", "description": "Concise Git commit message summarizing the ontology update"},
+					},
+					"required": []string{"commit_message"},
+				},
+			},
+			AgentToolSpec{
+				Name:        "schedule_inbox_task",
+				Description: "Schedule a future time-dependent or condition-gated natural-language task in GhostTeam's persistent goals inbox so GhostTeam wakes and runs it automatically at the right timing.",
+				Parameters: map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"title":             map[string]any{"type": "STRING", "description": "Short task title"},
+						"instructions":      map[string]any{"type": "STRING", "description": "Detailed natural-language instructions for what to do once ready"},
+						"run_after_rfc3339": map[string]any{"type": "STRING", "description": "Optional earliest UTC RFC3339 timestamp when this task may run (e.g. 2026-12-21T17:00:00Z)"},
+						"wait_condition":    map[string]any{"type": "STRING", "description": "Optional comma-separated readiness predicates: http_200:https://..., mcp_tool:<name>, issue_closed:owner/repo#N, pr_merged:owner/repo#N"},
+						"source_ref":        map[string]any{"type": "STRING", "description": "Optional deduplication key"},
+						"priority":          map[string]any{"type": "INTEGER", "description": "Optional priority (lower runs earlier; default 25)"},
+					},
+					"required": []string{"title", "instructions"},
+				},
+			},
+			AgentToolSpec{
 				Name:        "queue_teammate_outreach",
 				Description: "Queue an approval-gated 1:1 Telegram DM draft in the Admin Approval Inbox for a proactive_pilot teammate. Never sends directly.",
 				Parameters: map[string]any{
@@ -330,9 +409,11 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		if o.book == nil {
 			return map[string]any{"error": "ghostbook client not configured"}, nil
 		}
-		slug := normalizeChapterSlug(strArg("slug"))
-		if slug == "" && strings.EqualFold(strArg("slug"), "STYLE_GUIDE") {
-			slug = "STYLE_GUIDE"
+		rawSlug := strArg("slug")
+		slug := normalizeChapterSlug(rawSlug)
+		switch strings.ToUpper(rawSlug) {
+		case "STYLE_GUIDE", "SUMMARY", "ONTOLOGY":
+			slug = strings.ToUpper(rawSlug)
 		}
 		if slug == "" {
 			return map[string]any{"error": "valid chapter slug is required"}, nil
@@ -345,6 +426,95 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			"slug":     slug,
 			"live_url": o.chapterURL(slug),
 			"content":  truncateRunes(extractChapterMarkdown(raw), 10000),
+		}, nil
+
+	case "get_table_of_contents":
+		if o.book == nil {
+			return map[string]any{"error": "ghostbook client not configured"}, nil
+		}
+		toc, err := o.book.TableOfContents(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"table_of_contents": truncateRunes(strings.TrimSpace(toc), 10000)}, nil
+
+	case "query_graph":
+		if o.book == nil {
+			return map[string]any{"error": "ghostbook client not configured"}, nil
+		}
+		oc, ok := o.book.(ghostbook.OntologyClient)
+		if !ok {
+			return map[string]any{"error": "ghostbook client does not support knowledge graph queries"}, nil
+		}
+		qArgs := map[string]any{}
+		if v := strArg("node_id"); v != "" {
+			qArgs["node_id"] = v
+		}
+		if v := strArg("query"); v != "" {
+			qArgs["query"] = v
+		}
+		if d := intArg("depth", 0); d > 0 {
+			qArgs["depth"] = d
+		}
+		if lim := intArg("limit", 0); lim > 0 {
+			qArgs["limit"] = lim
+		}
+		raw, err := oc.QueryGraph(ctx, qArgs)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"graph": truncateRunes(strings.TrimSpace(raw), 10000)}, nil
+
+	case "update_ontology":
+		if readOnly {
+			return map[string]any{"error": "not allowed in read-only mode"}, nil
+		}
+		if o.book == nil {
+			return map[string]any{"error": "ghostbook client not configured"}, nil
+		}
+		oc, ok := o.book.(ghostbook.OntologyClient)
+		if !ok {
+			return map[string]any{"error": "ghostbook client does not support update_ontology"}, nil
+		}
+		if strArg("commit_message") == "" {
+			return map[string]any{"error": "commit_message is required"}, nil
+		}
+		raw, err := oc.UpdateOntology(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"result": truncateRunes(strings.TrimSpace(raw), 4000)}, nil
+
+	case "schedule_inbox_task":
+		if readOnly {
+			return map[string]any{"error": "not allowed in read-only mode"}, nil
+		}
+		var runAfter time.Time
+		if rawTS := strArg("run_after_rfc3339"); rawTS != "" {
+			parsed, pErr := time.Parse(time.RFC3339, rawTS)
+			if pErr != nil {
+				return map[string]any{"error": fmt.Sprintf("invalid run_after_rfc3339 %q: %v", rawTS, pErr)}, nil
+			}
+			runAfter = parsed.UTC()
+		}
+		g, created, err := o.ScheduleInboxTask(ctx, InboxTaskRequest{
+			Title:         strArg("title"),
+			Description:   strArg("instructions"),
+			RunAfter:      runAfter,
+			WaitCondition: strArg("wait_condition"),
+			SourceRef:     strArg("source_ref"),
+			Priority:      intArg("priority", 25),
+			OwnerUserID:   caller.TelegramID,
+		})
+		if err != nil {
+			return map[string]any{"error": err.Error()}, nil
+		}
+		return map[string]any{
+			"goal_id":        g.ID,
+			"created":        created,
+			"title":          g.Title,
+			"run_after":      formatOptionalTime(g.RunAfter),
+			"wait_condition": g.WaitCondition,
 		}, nil
 
 	case "list_recent_book_changes":
@@ -807,10 +977,12 @@ func (o *Orchestrator) runGoalWithAgentLoop(ctx context.Context, goal store.Goal
 	if maxTurns <= 0 {
 		maxTurns = 8
 	}
-	sysPrompt := "You are the autonomous GhostTeam Research and Execution Agent working a tracked team goal in a bounded multi-turn tool loop. " +
-		"Investigate the goal thoroughly using search_book, read_chapter, list_recent_meetings, list_open_gaps, list_private_notes, search_chat_history, lookup_public_registry, search_web_brightdata, and any configured MCP tools. " +
+	sysPrompt := "You are the autonomous GhostTeam Research and Execution Agent working a tracked team goal or inbox task in a bounded multi-turn tool loop. " +
+		"Investigate and execute thoroughly using get_table_of_contents, search_book, read_chapter, query_graph, update_ontology, list_recent_meetings, list_open_gaps, list_private_notes, search_chat_history, lookup_public_registry, search_web_brightdata, and any configured MCP tools. " +
+		"When the goal asks to build or update the knowledge graph ontology, call get_table_of_contents and query_graph first, read the relevant chapters via read_chapter, and call update_ontology with clean lowercase entity_types, relation_types, canonical entity IDs, aliases, summaries, and directed relations. " +
+		"When follow-up work depends on a future date/time or external readiness (such as a live deployment or PR merge), call schedule_inbox_task with run_after_rfc3339 and/or wait_condition. " +
 		"You may store early/sensitive findings via save_private_note, launch heavy coding/Playwright checks via dispatch_sandbox_agent when genuinely needed, or queue an approval-gated teammate question via queue_teammate_outreach only when a concrete human binary decision is required. " +
-		"Return a crisp, citation-backed synthesis of verified facts discovered in this cycle so the Knowledge Compiler can decide whether Master Book chapters need updates."
+		"Return a crisp, citation-backed summary of actions completed and verified facts discovered in this cycle."
 
 	prompt := fmt.Sprintf("Current UTC time: %s\nGoal ID: %s\nPriority: %d\nLinked Ticket: %s\nTitle: %s\nDescription: %s\nPrior notes: %s",
 		now.UTC().Format(time.RFC3339), goal.ID, goal.Priority, goal.TicketID, goal.Title, goal.Description, goal.Notes)

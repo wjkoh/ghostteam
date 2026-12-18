@@ -186,17 +186,20 @@ type PrivateNote struct {
 }
 
 type Goal struct {
-	ID           string
-	Title        string
-	Description  string
-	TicketID     string
-	Priority     int
-	Status       string // active | blocked_human | completed | paused
-	OwnerUserID  int64
-	LastWorkedAt time.Time
-	Notes        string
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	ID            string
+	Title         string
+	Description   string
+	TicketID      string
+	Priority      int
+	Status        string // active | blocked_human | completed | paused
+	OwnerUserID   int64
+	LastWorkedAt  time.Time
+	Notes         string
+	RunAfter      time.Time
+	WaitCondition string
+	SourceRef     string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 type OnboardingRequest struct {
@@ -405,6 +408,9 @@ CREATE TABLE IF NOT EXISTS goals (
 	owner_user_id INTEGER NOT NULL DEFAULT 0,
 	last_worked_at TEXT NOT NULL DEFAULT '',
 	notes TEXT NOT NULL DEFAULT '',
+	run_after TEXT NOT NULL DEFAULT '',
+	wait_condition TEXT NOT NULL DEFAULT '',
+	source_ref TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -521,6 +527,9 @@ func runMigrations(db *sql.DB) error {
 		{14, "meeting_artifacts", "raw_expires_at", `ALTER TABLE meeting_artifacts ADD COLUMN raw_expires_at TEXT NOT NULL DEFAULT ''`},
 		{15, "meeting_artifacts", "raw_purged_at", `ALTER TABLE meeting_artifacts ADD COLUMN raw_purged_at TEXT NOT NULL DEFAULT ''`},
 		{16, "meeting_artifacts", "exported_at", `ALTER TABLE meeting_artifacts ADD COLUMN exported_at TEXT NOT NULL DEFAULT ''`},
+		{17, "goals", "run_after", `ALTER TABLE goals ADD COLUMN run_after TEXT NOT NULL DEFAULT ''`},
+		{18, "goals", "wait_condition", `ALTER TABLE goals ADD COLUMN wait_condition TEXT NOT NULL DEFAULT ''`},
+		{19, "goals", "source_ref", `ALTER TABLE goals ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, m := range migrations {
 		if version >= m.version {

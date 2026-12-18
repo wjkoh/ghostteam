@@ -234,13 +234,18 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		return res, nil
 	}
 
-	// Select up to 2 goals eligible to run: fresh goals run every 30m, while stalled goals with zero
-	// compiled patches or queued approvals back off exponentially (2h after 1 idle cycle, 6h after 2+ idle cycles)
-	// unless a new Master Book commit or group digest arrived on this tick.
+	// Select up to 2 goals eligible to run: skip goals whose RunAfter timestamp or WaitCondition
+	// predicates are not yet satisfied (at $0.00 LLM cost). Fresh goals run every 30m, while stalled
+	// goals with zero compiled patches or queued approvals back off exponentially unless new signals arrived.
 	freshSignals := res.BookCommits > 0 || res.GroupDigests > 0 || res.GitHubIssues > 0
+	readinessCache := &inboxReadinessCache{}
 	var batch []store.Goal
 	for _, g := range activeGoals {
 		if isSkippedNonTicketGoal(g) {
+			continue
+		}
+		if ready, waitReason := o.evaluateGoalReadiness(ctx, g, now, readinessCache); !ready {
+			o.log.Info("inbox goal waiting on schedule or condition", "goal_id", g.ID, "title", g.Title, "reason", waitReason)
 			continue
 		}
 		if !g.LastWorkedAt.IsZero() {
@@ -332,17 +337,26 @@ func isSkippedNonTicketGoal(g store.Goal) bool {
 func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now time.Time) (worked bool, queuedApprovals int, compiledPatches int) {
 	notes := goal.Notes
 	var scoutText strings.Builder
+	inboxTask := isInboxGoal(goal)
 
 	maxTurns := 8
-	if strings.TrimSpace(goal.TicketID) == "" {
+	if inboxTask {
+		maxTurns = 16
+	} else if strings.TrimSpace(goal.TicketID) == "" {
 		maxTurns = 3
 	}
 
 	// 1. Multi-turn Research & Execution Agent (gemini-4-neon HIGH + native/MCP tools), falling back to fixed Scout pass offline.
+	directActionExecuted := false
 	if findings, turns, calls, usedLoop := o.runGoalWithAgentLoop(ctx, goal, now, maxTurns); usedLoop {
 		if findings != "" {
 			scoutText.WriteString(findings)
 			scoutText.WriteByte('\n')
+		}
+		for _, c := range calls {
+			if c == "update_ontology" || c == "schedule_inbox_task" {
+				directActionExecuted = true
+			}
 		}
 		notes = fmt.Sprintf("agent_loop turns=%d tools=%d", turns, len(calls))
 	} else if o.scout != nil {
@@ -361,10 +375,18 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 	}
 
 	// 2. Compiler sub-agent (gemini-4-neon HIGH): store working notes and apply hybrid Master Book updates.
-	if scoutText.Len() > 0 && o.compiler != nil {
+	// Skip redundant chapter compilation when an inbox task directly mutated the ontology or scheduled follow-ups.
+	if scoutText.Len() > 0 && o.compiler != nil && !(inboxTask && directActionExecuted) {
 		if cRes, err := o.CompileAndApply(ctx, "scout_research", goal.ID, 0, goal.Title, scoutText.String()); err == nil {
 			compiledPatches += cRes.AutoPatched + cRes.QueuedPatches
 		}
+	}
+	if inboxTask && (directActionExecuted || scoutText.Len() > 0) {
+		o.notifyAdminsInfo(ctx, fmt.Sprintf("[Inbox Task Completed] %s\n%s\n%s",
+			truncateRunes(goal.Title, 120),
+			notes,
+			truncateRunes(strings.TrimSpace(scoutText.String()), 500),
+		))
 	}
 
 	// 3. Coordinator sub-agent (approval-gated per pilot_admin preference):

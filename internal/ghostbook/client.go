@@ -33,6 +33,14 @@ type BookCreator interface {
 	CreateChapter(ctx context.Context, slug, title, parentSlug, partTitle, commitMessage, initialMarkdown string) error
 }
 
+// OntologyClient is an optional extension of BookClient for GhostBook knowledge graph
+// inspection, src/ONTOLOGY.json mutations, and live MCP tool discovery.
+type OntologyClient interface {
+	ListMCPTools(ctx context.Context) ([]string, error)
+	QueryGraph(ctx context.Context, args map[string]any) (string, error)
+	UpdateOntology(ctx context.Context, args map[string]any) (string, error)
+}
+
 type BookClient interface {
 	Search(ctx context.Context, query string) (string, error)
 	TableOfContents(ctx context.Context) (string, error)
@@ -326,7 +334,104 @@ func (c *Client) GetCommitDiff(ctx context.Context, commitSHA string) (string, e
 	return c.postMCP(ctx, payload)
 }
 
-func (c *Client) postMCP(ctx context.Context, body []byte) (string, error) {
+// ListMCPTools queries GhostBook's Streamable HTTP MCP tools/list endpoint and returns all advertised tool names.
+func (c *Client) ListMCPTools(ctx context.Context) ([]string, error) {
+	if c.baseURL == "" {
+		return nil, nil
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      9,
+		"method":  "tools/list",
+		"params":  map[string]any{},
+	})
+	if err != nil {
+		return nil, err
+	}
+	raw, err := c.postMCPRaw(ctx, payload)
+	if err != nil {
+		return nil, err
+	}
+	body := extractSSEJSONPayload(raw)
+	var rpc struct {
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(body), &rpc); err != nil {
+		return nil, fmt.Errorf("ghostbook parse tools/list: %w", err)
+	}
+	if rpc.Error != nil {
+		return nil, fmt.Errorf("ghostbook mcp rpc error %d: %s", rpc.Error.Code, strings.TrimSpace(rpc.Error.Message))
+	}
+	out := make([]string, 0, len(rpc.Result.Tools))
+	for _, t := range rpc.Result.Tools {
+		if name := strings.TrimSpace(t.Name); name != "" {
+			out = append(out, name)
+		}
+	}
+	return out, nil
+}
+
+// QueryGraph queries GhostBook's derived knowledge graph via the query_graph MCP tool.
+func (c *Client) QueryGraph(ctx context.Context, args map[string]any) (string, error) {
+	if c.baseURL == "" {
+		return "", nil
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      10,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "query_graph",
+			"arguments": args,
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return c.postMCP(ctx, payload)
+}
+
+// UpdateOntology applies optimistic-locked mutations to src/ONTOLOGY.json via GhostBook's update_ontology MCP tool.
+func (c *Client) UpdateOntology(ctx context.Context, args map[string]any) (string, error) {
+	if c.baseURL == "" {
+		return "", nil
+	}
+	callArgs := make(map[string]any, len(args)+1)
+	for k, v := range args {
+		callArgs[k] = v
+	}
+	if c.authorName != "" {
+		if existing, ok := callArgs["author_name"].(string); !ok || strings.TrimSpace(existing) == "" {
+			callArgs["author_name"] = c.authorName
+		}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      11,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "update_ontology",
+			"arguments": callArgs,
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return c.postMCP(ctx, payload)
+}
+
+func (c *Client) postMCPRaw(ctx context.Context, body []byte) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/mcp", bytes.NewReader(body))
 	if err != nil {
 		return "", err
@@ -348,24 +453,35 @@ func (c *Client) postMCP(ctx context.Context, body []byte) (string, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("ghostbook mcp status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	return unwrapMCPText(string(raw))
+	return string(raw), nil
 }
 
-func unwrapMCPText(raw string) (string, error) {
+func (c *Client) postMCP(ctx context.Context, body []byte) (string, error) {
+	raw, err := c.postMCPRaw(ctx, body)
+	if err != nil {
+		return "", err
+	}
+	return unwrapMCPText(raw)
+}
+
+func extractSSEJSONPayload(raw string) string {
 	body := strings.TrimSpace(raw)
-	// Handle MCP Streamable HTTP SSE frames (event: message\ndata: {...}).
 	if strings.Contains(body, "data:") {
 		for _, line := range strings.Split(body, "\n") {
 			trimmed := strings.TrimSpace(line)
 			if strings.HasPrefix(trimmed, "data:") {
 				candidate := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 				if strings.HasPrefix(candidate, "{") {
-					body = candidate
-					break
+					return candidate
 				}
 			}
 		}
 	}
+	return body
+}
+
+func unwrapMCPText(raw string) (string, error) {
+	body := extractSSEJSONPayload(raw)
 	var rpc struct {
 		Error *struct {
 			Code    int    `json:"code"`

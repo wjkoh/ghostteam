@@ -101,3 +101,46 @@ func TestGhostbookMCPClient(t *testing.T) {
 		t.Fatalf("GetCommitDiff failed: %v", err)
 	}
 }
+
+func TestClientOntologyAndToolsList(t *testing.T) {
+	var gotUpdateAuthor string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Method string `json:"method"`
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case rpc.Method == "tools/list":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":9,"result":{"tools":[{"name":"read_chapter"},{"name":"query_graph"},{"name":"update_ontology"}]}}`))
+		case rpc.Params.Name == "query_graph":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":10,"result":{"content":[{"type":"text","text":"{\"nodes\":[{\"id\":\"entity:acme\"}]}"}]}}`))
+		case rpc.Params.Name == "update_ontology":
+			gotUpdateAuthor, _ = rpc.Params.Arguments["author_name"].(string)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":11,"result":{"content":[{"type":"text","text":"{\"entity_count\":1,\"relation_count\":0}"}]}}`))
+		default:
+			http.Error(w, "unexpected rpc", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, "secret")
+	cli.SetAuthorName("Acme GhostTeam")
+
+	tools, err := cli.ListMCPTools(context.Background())
+	if err != nil || len(tools) != 3 || tools[2] != "update_ontology" {
+		t.Fatalf("ListMCPTools unexpected: %v err=%v", tools, err)
+	}
+	res, err := cli.QueryGraph(context.Background(), map[string]any{"query": "acme"})
+	if err != nil || !strings.Contains(res, "entity:acme") {
+		t.Fatalf("QueryGraph unexpected: %q err=%v", res, err)
+	}
+	up, err := cli.UpdateOntology(context.Background(), map[string]any{"commit_message": "seed ontology"})
+	if err != nil || !strings.Contains(up, "entity_count") || gotUpdateAuthor != "Acme GhostTeam" {
+		t.Fatalf("UpdateOntology unexpected: %q author=%q err=%v", up, gotUpdateAuthor, err)
+	}
+}

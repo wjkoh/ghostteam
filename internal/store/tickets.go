@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -129,18 +130,54 @@ func (s *Store) UpsertGoal(ctx context.Context, g Goal) (string, error) {
 	if !g.LastWorkedAt.IsZero() {
 		workedStr = g.LastWorkedAt.UTC().Format(time.RFC3339)
 	}
+	runAfterStr := ""
+	if !g.RunAfter.IsZero() {
+		runAfterStr = g.RunAfter.UTC().Format(time.RFC3339)
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO goals(id, title, description, ticket_id, priority, status, owner_user_id, last_worked_at, notes, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO goals(id, title, description, ticket_id, priority, status, owner_user_id, last_worked_at, notes, run_after, wait_condition, source_ref, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			title=excluded.title,
 			description=excluded.description,
 			ticket_id=excluded.ticket_id,
 			priority=excluded.priority,
 			owner_user_id=excluded.owner_user_id,
+			run_after=CASE WHEN excluded.run_after != '' THEN excluded.run_after ELSE goals.run_after END,
+			wait_condition=CASE WHEN excluded.wait_condition != '' THEN excluded.wait_condition ELSE goals.wait_condition END,
+			source_ref=CASE WHEN excluded.source_ref != '' THEN excluded.source_ref ELSE goals.source_ref END,
 			updated_at=excluded.updated_at
-	`, g.ID, g.Title, g.Description, g.TicketID, g.Priority, g.Status, g.OwnerUserID, workedStr, g.Notes, now, now)
+	`, g.ID, g.Title, g.Description, g.TicketID, g.Priority, g.Status, g.OwnerUserID, workedStr, g.Notes, runAfterStr, strings.TrimSpace(g.WaitCondition), strings.TrimSpace(g.SourceRef), now, now)
 	return g.ID, err
+}
+
+func (s *Store) FindGoalBySourceRef(ctx context.Context, sourceRef string) (Goal, bool, error) {
+	ref := strings.TrimSpace(sourceRef)
+	if ref == "" {
+		return Goal{}, false, nil
+	}
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, title, description, ticket_id, priority, status, owner_user_id, last_worked_at, notes, run_after, wait_condition, source_ref, created_at, updated_at
+		FROM goals WHERE source_ref=? ORDER BY created_at DESC LIMIT 1
+	`, ref)
+	var g Goal
+	var workedRaw, runAfterRaw, createdRaw, updatedRaw string
+	err := row.Scan(&g.ID, &g.Title, &g.Description, &g.TicketID, &g.Priority, &g.Status, &g.OwnerUserID, &workedRaw, &g.Notes, &runAfterRaw, &g.WaitCondition, &g.SourceRef, &createdRaw, &updatedRaw)
+	if err == sql.ErrNoRows {
+		return Goal{}, false, nil
+	}
+	if err != nil {
+		return Goal{}, false, err
+	}
+	if workedRaw != "" {
+		g.LastWorkedAt, _ = time.Parse(time.RFC3339, workedRaw)
+	}
+	if runAfterRaw != "" {
+		g.RunAfter, _ = time.Parse(time.RFC3339, runAfterRaw)
+	}
+	g.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+	g.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+	return g, true, nil
 }
 
 func (s *Store) UpdateGoalProgress(ctx context.Context, id, status, notes string, workedAt time.Time) error {
@@ -167,12 +204,12 @@ func (s *Store) ListGoals(ctx context.Context, statusFilter string) ([]Goal, err
 	var err error
 	if statusFilter == "" {
 		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, title, description, ticket_id, priority, status, owner_user_id, last_worked_at, notes, created_at, updated_at
+			SELECT id, title, description, ticket_id, priority, status, owner_user_id, last_worked_at, notes, run_after, wait_condition, source_ref, created_at, updated_at
 			FROM goals ORDER BY priority ASC, last_worked_at ASC, created_at ASC
 		`)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, title, description, ticket_id, priority, status, owner_user_id, last_worked_at, notes, created_at, updated_at
+			SELECT id, title, description, ticket_id, priority, status, owner_user_id, last_worked_at, notes, run_after, wait_condition, source_ref, created_at, updated_at
 			FROM goals WHERE status=? ORDER BY priority ASC, last_worked_at ASC, created_at ASC
 		`, statusFilter)
 	}
@@ -183,12 +220,15 @@ func (s *Store) ListGoals(ctx context.Context, statusFilter string) ([]Goal, err
 	var out []Goal
 	for rows.Next() {
 		var g Goal
-		var workedRaw, createdRaw, updatedRaw string
-		if err := rows.Scan(&g.ID, &g.Title, &g.Description, &g.TicketID, &g.Priority, &g.Status, &g.OwnerUserID, &workedRaw, &g.Notes, &createdRaw, &updatedRaw); err != nil {
+		var workedRaw, runAfterRaw, createdRaw, updatedRaw string
+		if err := rows.Scan(&g.ID, &g.Title, &g.Description, &g.TicketID, &g.Priority, &g.Status, &g.OwnerUserID, &workedRaw, &g.Notes, &runAfterRaw, &g.WaitCondition, &g.SourceRef, &createdRaw, &updatedRaw); err != nil {
 			return nil, err
 		}
 		if workedRaw != "" {
 			g.LastWorkedAt, _ = time.Parse(time.RFC3339, workedRaw)
+		}
+		if runAfterRaw != "" {
+			g.RunAfter, _ = time.Parse(time.RFC3339, runAfterRaw)
 		}
 		g.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
 		g.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
