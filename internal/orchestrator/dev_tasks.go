@@ -71,7 +71,7 @@ func (o *Orchestrator) SubmitDevTask(ctx context.Context, ownerUserID int64, rep
 	linkedIssues := builder.ExtractIssueNumbers(normRepo, objective)
 	issueCloseNote := ""
 	if closes := formatClosesLines(linkedIssues); closes != "" {
-		issueCloseNote = fmt.Sprintf("\n8) Include these exact closing lines in the Pull Request body so GitHub links and auto-closes the issue on merge:\n%s\n", closes)
+		issueCloseNote = fmt.Sprintf("\n9) Include these exact closing lines in the Pull Request body so GitHub links and auto-closes the issue on merge:\n%s\n", closes)
 	}
 	taskPrompt := fmt.Sprintf(
 		"Human-triggered PR-FIRST engineering task for GitHub repository https://github.com/%s.git.\n"+
@@ -83,9 +83,10 @@ func (o *Orchestrator) SubmitDevTask(ctx context.Context, ownerUserID int64, rep
 			"3) Implement minimal, idiomatic changes plus deterministic unit tests with zero real PII, emails, tokens, or private organization names.\n"+
 			"4) NEVER weaken internal/policy or secret-handling guardrails.\n"+
 			"5) Run full repository verification (gofmt, go vet, go test -race, static build or repo verify scripts) and verify green.\n"+
-			"6) Push branch %s and open a Ready-for-Review GitHub Pull Request (\"draft\": false via GitHub REST API POST https://api.github.com/repos/%s/pulls using Bearer ${GITHUB_TOKEN}).\n"+
-			"7) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.%s\n\n%s",
-		normRepo, task.ID, objective, normRepo, branchName, branchName, normRepo, normRepo, issueCloseNote, o.prAuthorshipAndBodyRules(),
+			"6) UI VISUAL QA & SCREENSHOTS: Whenever your changes touch HTML templates, CSS, JS, SVG, or web routes, start the local server on 127.0.0.1 in the background, run `playwright_inspect` across desktop light, desktop dark (`dark_mode=true`), and mobile (`viewport=\"mobile\"`) with `vision_check=true` on every touched route, fix any CSP violations, console/network errors, horizontal overflow, or visual defects, then upload the PNG screenshots via `github_pr(action=\"upload_screenshot\", pr_number=...)` and attach a compact Visual QA screenshot table to the PR body or comment.\n"+
+			"7) Push branch %s and open a Ready-for-Review GitHub Pull Request (`github_pr` with action `create`, `draft: false`).\n"+
+			"8) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.%s\n\n%s",
+		normRepo, task.ID, objective, normRepo, branchName, branchName, normRepo, issueCloseNote, o.prAuthorshipAndBodyRules(),
 	)
 
 	payloadMap := map[string]any{

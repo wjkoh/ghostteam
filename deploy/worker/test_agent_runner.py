@@ -110,6 +110,109 @@ class TestPrePushLeakGuard(unittest.TestCase):
         self.assertIn("Only 8 turns remaining", fn_responses[-1]["functionResponse"]["response"]["_turn_budget_notice"])
         self.assertNotIn("_turn_budget_notice", fn_responses[0]["functionResponse"]["response"])
 
+    def test_upload_pr_screenshot_creates_orphan_branch_and_uploads_png(self):
+        import http.server
+        import json
+        import threading
+
+        state = {"ref_exists": False, "created_orphan": False, "put_count": 0, "last_put_sha": None}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def _send(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/repos/acme/book/git/ref/heads/ghostteam-screenshots":
+                    if state["ref_exists"]:
+                        self._send(200, {"ref": "refs/heads/ghostteam-screenshots"})
+                    else:
+                        self._send(404, {"message": "Not Found"})
+                elif self.path.startswith("/repos/acme/book/contents/pr-2/graph-desktop.png"):
+                    if state["put_count"] > 0:
+                        self._send(200, {"sha": "existing_blob_sha"})
+                    else:
+                        self._send(404, {"message": "Not Found"})
+                else:
+                    self._send(404, {"message": "Not Found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/repos/acme/book/git/blobs":
+                    self._send(201, {"sha": "blob_readme"})
+                elif self.path == "/repos/acme/book/git/trees":
+                    self._send(201, {"sha": "tree_orphan"})
+                elif self.path == "/repos/acme/book/git/commits":
+                    if body.get("parents") == []:
+                        state["created_orphan"] = True
+                    self._send(201, {"sha": "commit_orphan"})
+                elif self.path == "/repos/acme/book/git/refs":
+                    state["ref_exists"] = True
+                    self._send(201, {"ref": body.get("ref")})
+                else:
+                    self._send(404, {"message": "Not Found"})
+
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                state["put_count"] += 1
+                state["last_put_sha"] = body.get("sha")
+                self._send(201 if state["put_count"] == 1 else 200, {"content": {"path": "pr-2/graph-desktop.png"}})
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        orig_ws = agent_runner.WORKSPACE
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                agent_runner.WORKSPACE = pathlib.Path(tmp).resolve()
+                png = agent_runner.WORKSPACE / "graph-desktop.png"
+                png.write_bytes(agent_runner.PNG_MAGIC + b"\x00\x00\x00\rIHDRfake")
+                bad = agent_runner.WORKSPACE / "not-png.txt"
+                bad.write_text("hello", encoding="utf-8")
+
+                headers = {"Authorization": "Bearer test", "Content-Type": "application/json"}
+                api_base = f"http://127.0.0.1:{port}"
+
+                # Non-PNG rejected.
+                err_bad = agent_runner.upload_pr_screenshot("acme/book", 2, "not-png.txt", "Bad", "ghostteam-screenshots", headers, api_base=api_base)
+                self.assertIn("valid PNG", err_bad["error"])
+
+                # Default branch rejected.
+                err_main = agent_runner.upload_pr_screenshot("acme/book", 2, "graph-desktop.png", "Graph", "main", headers, api_base=api_base)
+                self.assertIn("non-default branch", err_main["error"])
+
+                # First upload creates orphan branch and uploads PNG.
+                res1 = agent_runner.upload_pr_screenshot("acme/book", 2, "graph-desktop.png", "Graph Desktop", "ghostteam-screenshots", headers, api_base=api_base)
+                self.assertTrue(state["created_orphan"])
+                self.assertEqual(res1["path"], "pr-2/graph-desktop.png")
+                self.assertEqual(
+                    res1["markdown"],
+                    "![Graph Desktop](https://github.com/acme/book/blob/ghostteam-screenshots/pr-2/graph-desktop.png?raw=true)",
+                )
+
+                # Second upload reuses branch and passes existing sha idempotently.
+                res2 = agent_runner.upload_pr_screenshot("acme/book", 2, "graph-desktop.png", "Graph Desktop", "ghostteam-screenshots", headers, api_base=api_base)
+                self.assertEqual(state["last_put_sha"], "existing_blob_sha")
+                self.assertEqual(res2["status"], 200)
+        finally:
+            agent_runner.WORKSPACE = orig_ws
+            srv.shutdown()
+            srv.server_close()
+
+    def test_playwright_inspect_rejects_invalid_viewport(self):
+        res = agent_runner.run_playwright_inspect("http://127.0.0.1:8090/graph", "shot.png", "", [], viewport="tablet")
+        self.assertIn("viewport must be", res["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

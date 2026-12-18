@@ -6,6 +6,8 @@ multi-turn research, coding, git, GitHub PR API, and Playwright Chromium verific
 inside /workspace with parallel tool batching and pre-cloned git setup.
 """
 
+from __future__ import annotations
+
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -202,30 +204,36 @@ TOOLS_SPEC = [
             },
             {
                 "name": "github_pr",
-                "description": "Create a Ready-for-Review GitHub Pull Request, update a PR body, or post a PR comment using GITHUB_TOKEN without writing shell curl scripts.",
+                "description": "Create a Ready-for-Review GitHub Pull Request, update a PR body, post a PR comment, or upload a Visual QA PNG screenshot to an orphan asset branch using GITHUB_TOKEN without writing shell curl scripts.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
-                        "action": {"type": "STRING", "description": "One of: create, update_body, comment"},
+                        "action": {"type": "STRING", "description": "One of: create, update_body, comment, upload_screenshot"},
                         "repo": {"type": "STRING", "description": "owner/repo slug"},
                         "title": {"type": "STRING"},
                         "head": {"type": "STRING", "description": "Feature branch name (for create)"},
                         "base": {"type": "STRING", "description": "Target branch (default main, for create)"},
                         "body": {"type": "STRING", "description": "Markdown PR body or comment body"},
-                        "pr_number": {"type": "INTEGER", "description": "PR number (for update_body or comment)"},
+                        "pr_number": {"type": "INTEGER", "description": "PR number (for update_body, comment, or upload_screenshot)"},
                         "draft": {"type": "BOOLEAN", "description": "Defaults to false (Ready-for-Review)"},
+                        "screenshot_path": {"type": "STRING", "description": "Workspace PNG path (for upload_screenshot, e.g. graph-desktop.png)"},
+                        "caption": {"type": "STRING", "description": "Alt-text caption for Markdown embedding (for upload_screenshot)"},
+                        "asset_branch": {"type": "STRING", "description": "Orphan screenshot branch name (default ghostteam-screenshots)"},
                     },
-                    "required": ["action", "repo", "body"],
+                    "required": ["action", "repo"],
                 },
             },
             {
                 "name": "playwright_inspect",
-                "description": "Open an https:// or http://localhost URL in headless Chromium via Playwright, collect HTTP status, page title, console errors, visible text, and capture a PNG screenshot.",
+                "description": "Open an https:// or http://localhost URL in headless Chromium via Playwright for Visual QA: collects HTTP status, console/page errors, CSP violations, failed requests, horizontal overflow, broken images/SVGs, captures a full-page PNG screenshot, and optionally runs Gemini multimodal vision QA on the screenshot.",
                 "parameters": {
                     "type": "OBJECT",
                     "properties": {
                         "url": {"type": "STRING"},
                         "screenshot_name": {"type": "STRING"},
+                        "viewport": {"type": "STRING", "description": "desktop (1440x900, default) or mobile (390x844)"},
+                        "dark_mode": {"type": "BOOLEAN", "description": "Emulate prefers-color-scheme: dark (default false)"},
+                        "vision_check": {"type": "BOOLEAN", "description": "Run Gemini multimodal visual QA on the captured PNG (default false)"},
                     },
                     "required": ["url"],
                 },
@@ -284,7 +292,126 @@ def call_vertex(project: str, location: str, model: str, system_prompt: str, con
     raise last_err
 
 
-def run_github_pr(args: dict) -> dict:
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MAX_PR_SCREENSHOT_BYTES = 4 * 1024 * 1024
+
+
+def _gh_api_json(url: str, method: str, headers: dict, payload: dict | None = None, timeout: int = 30) -> tuple[int, dict]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+        return resp.status, (json.loads(raw) if raw else {})
+
+
+def ensure_github_orphan_branch(repo: str, branch: str, headers: dict, api_base: str = "https://api.github.com") -> None:
+    ref_url = f"{api_base}/repos/{repo}/git/ref/heads/{urllib.parse.quote(branch, safe='')}"
+    try:
+        _gh_api_json(ref_url, "GET", headers)
+        return
+    except urllib.error.HTTPError as err:
+        if err.code != 404:
+            raise
+
+    readme_b64 = base64.b64encode(
+        b"# GhostTeam PR Visual QA Screenshots\n\nOrphan asset branch holding automated Playwright Visual QA screenshots for pull requests.\n"
+    ).decode("ascii")
+    _, blob = _gh_api_json(
+        f"{api_base}/repos/{repo}/git/blobs",
+        "POST",
+        headers,
+        {"content": readme_b64, "encoding": "base64"},
+    )
+    _, tree = _gh_api_json(
+        f"{api_base}/repos/{repo}/git/trees",
+        "POST",
+        headers,
+        {"tree": [{"path": "README.md", "mode": "100644", "type": "blob", "sha": blob["sha"]}]},
+    )
+    _, commit = _gh_api_json(
+        f"{api_base}/repos/{repo}/git/commits",
+        "POST",
+        headers,
+        {"message": "Initialize orphan PR screenshot asset branch", "tree": tree["sha"], "parents": []},
+    )
+    try:
+        _gh_api_json(
+            f"{api_base}/repos/{repo}/git/refs",
+            "POST",
+            headers,
+            {"ref": f"refs/heads/{branch}", "sha": commit["sha"]},
+        )
+    except urllib.error.HTTPError as err:
+        # Handle benign race if another worker created the branch concurrently.
+        if err.code != 422:
+            raise
+
+
+def upload_pr_screenshot(
+    repo: str,
+    pr_num: int,
+    screenshot_path: str,
+    caption: str,
+    asset_branch: str,
+    headers: dict,
+    api_base: str = "https://api.github.com",
+    web_base: str = "https://github.com",
+) -> dict:
+    if pr_num <= 0:
+        return {"error": "upload_screenshot requires pr_number > 0"}
+    if not screenshot_path:
+        return {"error": "upload_screenshot requires screenshot_path"}
+    branch = re.sub(r"[^a-zA-Z0-9._/-]+", "-", (asset_branch or "ghostteam-screenshots").strip()).strip("/-")
+    if not branch or branch in ("main", "master"):
+        return {"error": "asset_branch must be a dedicated non-default branch"}
+
+    shot_file = safe_path(screenshot_path)
+    if not shot_file.exists() or not shot_file.is_file():
+        return {"error": f"screenshot file not found: {screenshot_path}"}
+    raw = shot_file.read_bytes()
+    if len(raw) > MAX_PR_SCREENSHOT_BYTES:
+        return {"error": f"screenshot exceeds {MAX_PR_SCREENSHOT_BYTES} bytes limit"}
+    if not raw.startswith(PNG_MAGIC):
+        return {"error": "screenshot file must be a valid PNG image"}
+
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", shot_file.name).strip("-")
+    if not safe_name.lower().endswith(".png"):
+        safe_name = (safe_name or "screenshot") + ".png"
+    rel_path = f"pr-{pr_num}/{safe_name}"
+
+    try:
+        ensure_github_orphan_branch(repo, branch, headers, api_base=api_base)
+        contents_url = f"{api_base}/repos/{repo}/contents/{urllib.parse.quote(rel_path, safe='/')}"
+        existing_sha = ""
+        try:
+            _, existing = _gh_api_json(f"{contents_url}?ref={urllib.parse.quote(branch, safe='')}", "GET", headers)
+            existing_sha = str(existing.get("sha", ""))
+        except urllib.error.HTTPError as err:
+            if err.code != 404:
+                raise
+        put_payload = {
+            "message": f"Add Visual QA screenshot {rel_path}",
+            "content": base64.b64encode(raw).decode("ascii"),
+            "branch": branch,
+        }
+        if existing_sha:
+            put_payload["sha"] = existing_sha
+        status, _ = _gh_api_json(contents_url, "PUT", headers, put_payload)
+        image_url = f"{web_base}/{repo}/blob/{urllib.parse.quote(branch, safe='/')}/{urllib.parse.quote(rel_path, safe='/')}?raw=true"
+        clean_caption = (caption or safe_name.removesuffix(".png").replace("-", " ")).strip()
+        return {
+            "status": status,
+            "asset_branch": branch,
+            "path": rel_path,
+            "image_url": image_url,
+            "markdown": f"![{clean_caption}]({image_url})",
+        }
+    except urllib.error.HTTPError as err:
+        err_body = err.read().decode("utf-8", errors="replace")[:1200]
+        return {"error": f"github HTTP {err.code}: {err_body}"}
+
+
+def run_github_pr(args: dict, api_base: str = "https://api.github.com", web_base: str = "https://github.com") -> dict:
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     if not token:
         return {"error": "GITHUB_TOKEN is not set in worker environment"}
@@ -300,28 +427,39 @@ def run_github_pr(args: dict) -> dict:
         "Content-Type": "application/json",
         "User-Agent": "ghostteam-worker",
     }
+    if action == "upload_screenshot":
+        return upload_pr_screenshot(
+            repo=repo,
+            pr_num=int(args.get("pr_number") or 0),
+            screenshot_path=str(args.get("screenshot_path", "")).strip(),
+            caption=str(args.get("caption", "")).strip(),
+            asset_branch=str(args.get("asset_branch", "") or "ghostteam-screenshots").strip(),
+            headers=headers,
+            api_base=api_base,
+            web_base=web_base,
+        )
     if action == "create":
         title = str(args.get("title", "")).strip()
         head = str(args.get("head", "")).strip()
         base = str(args.get("base", "main") or "main").strip()
         draft = bool(args.get("draft", False))
-        if not title or not head:
-            return {"error": "create requires title and head branch"}
-        url = f"https://api.github.com/repos/{repo}/pulls"
+        if not title or not head or not body.strip():
+            return {"error": "create requires title, head branch, and body"}
+        url = f"{api_base}/repos/{repo}/pulls"
         method = "POST"
         payload = {"title": title, "head": head, "base": base, "body": body, "draft": draft}
     elif action == "update_body":
         pr_num = int(args.get("pr_number") or 0)
-        if pr_num <= 0:
-            return {"error": "update_body requires pr_number > 0"}
-        url = f"https://api.github.com/repos/{repo}/pulls/{pr_num}"
+        if pr_num <= 0 or not body.strip():
+            return {"error": "update_body requires pr_number > 0 and body"}
+        url = f"{api_base}/repos/{repo}/pulls/{pr_num}"
         method = "PATCH"
         payload = {"body": body}
     elif action == "comment":
         pr_num = int(args.get("pr_number") or 0)
-        if pr_num <= 0:
-            return {"error": "comment requires pr_number > 0"}
-        url = f"https://api.github.com/repos/{repo}/issues/{pr_num}/comments"
+        if pr_num <= 0 or not body.strip():
+            return {"error": "comment requires pr_number > 0 and body"}
+        url = f"{api_base}/repos/{repo}/issues/{pr_num}/comments"
         method = "POST"
         payload = {"body": body}
     else:
@@ -342,35 +480,139 @@ def run_github_pr(args: dict) -> dict:
         return {"error": f"github HTTP {err.code}: {err_body}"}
 
 
-def run_playwright_inspect(url: str, screenshot_name: str, result_gcs_uri: str, screenshots_gcs: list) -> dict:
+def call_vertex_vision_qa(shot_file: pathlib.Path, url: str, viewport: str, dark_mode: bool) -> str:
+    """Run a concise multimodal Gemini visual QA check on a captured PNG screenshot."""
+    raw = shot_file.read_bytes()
+    if len(raw) > MAX_PR_SCREENSHOT_BYTES:
+        return "skipped: screenshot exceeds 4 MiB vision cap"
+    project = get_project_id()
+    location = os.environ.get("VERTEX_LOCATION", "global")
+    model = os.environ.get("VERTEX_NEON_MODEL", "gemini-4-neon")
+    origin = "https://aiplatform.googleapis.com" if location == "global" else f"https://{location}-aiplatform.googleapis.com"
+    endpoint = f"{origin}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
+    prompt = (
+        f"Inspect this full-page screenshot of {url} (viewport={viewport}, dark_mode={dark_mode}). "
+        "Report concisely in <= 4 bullet points: (1) overall visual craft & alignment, "
+        "(2) any clipped text, overlapping elements, broken tables/cards, or unreadable contrast, "
+        "(3) PASS or NEEDS_FIX verdict."
+    )
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": prompt},
+                    {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(raw).decode("ascii")}},
+                ],
+            }
+        ],
+        "generationConfig": {"temperature": 0.1, "thinkingConfig": {"thinkingLevel": "LOW"}},
+    }
+    tok = get_access_token()
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+    texts = [p.get("text", "").strip() for p in parts if p.get("text") and not p.get("thought")]
+    return "\n".join(texts).strip()
+
+
+def run_playwright_inspect(
+    url: str,
+    screenshot_name: str,
+    result_gcs_uri: str,
+    screenshots_gcs: list,
+    viewport: str = "desktop",
+    dark_mode: bool = False,
+    vision_check: bool = False,
+) -> dict:
     if not (url.startswith("https://") or url.startswith("http://127.0.0.1") or url.startswith("http://localhost")):
         return {"error": "url must be https:// or http://localhost"}
+    vp_norm = (viewport or "desktop").strip().lower()
+    if vp_norm not in ("desktop", "mobile"):
+        return {"error": "viewport must be 'desktop' or 'mobile'"}
+    width, height = (390, 844) if vp_norm == "mobile" else (1440, 900)
+    color_scheme = "dark" if dark_mode else "light"
+
     shot_file = WORKSPACE / (screenshot_name or "screenshot.png")
     shot_file = safe_path(str(shot_file))
+    shot_file.parent.mkdir(parents=True, exist_ok=True)
     node_script = """
 const { chromium } = require('playwright');
-const fs = require('fs');
 (async () => {
-  const [url, shotPath] = process.argv.slice(1);
+  const [url, shotPath, wStr, hStr, scheme] = process.argv.slice(1);
   const browser = await chromium.launch({ headless: true });
-  const errors = [];
+  const consoleErrors = [];
+  const pageErrors = [];
+  const failedRequests = [];
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-    page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
-    page.on('pageerror', e => errors.push(String(e)));
-    const resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await page.waitForTimeout(1500);
+    const context = await browser.newContext({
+      viewport: { width: Number(wStr), height: Number(hStr) },
+      colorScheme: scheme,
+      deviceScaleFactor: 2,
+    });
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+      window.__gtCspViolations = [];
+      document.addEventListener('securitypolicyviolation', (e) => {
+        window.__gtCspViolations.push({
+          directive: e.violatedDirective || e.effectiveDirective || '',
+          blockedURI: e.blockedURI || '',
+        });
+      });
+    });
+    page.on('console', m => { if (m.type() === 'error') consoleErrors.push(m.text()); });
+    page.on('pageerror', e => pageErrors.push(String(e)));
+    page.on('response', r => { if (r.status() >= 400) failedRequests.push({ status: r.status(), url: r.url() }); });
+    page.on('requestfailed', req => failedRequests.push({ status: 0, url: req.url(), failure: (req.failure() || {}).errorText || 'failed' }));
+    const resp = await page.goto(url, { waitUntil: 'networkidle', timeout: 30000 }).catch(() =>
+      page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 })
+    );
+    await page.waitForTimeout(1000);
     await page.screenshot({ path: shotPath, fullPage: true });
-    const title = await page.title();
-    const text = await page.evaluate(() => (document.body ? document.body.innerText : '').slice(0, 8000));
-    console.log(JSON.stringify({ status: resp ? resp.status() : 0, title, console_errors: errors, text }));
+    const metrics = await page.evaluate(() => {
+      const docEl = document.documentElement;
+      const scrollW = docEl ? docEl.scrollWidth : 0;
+      const innerW = window.innerWidth || 0;
+      const imgs = Array.from(document.querySelectorAll('img'));
+      const brokenImgs = imgs.filter(img => !img.complete || img.naturalWidth === 0).length;
+      const svgs = Array.from(document.querySelectorAll('svg'));
+      const emptySvgs = svgs.filter(svg => {
+        const r = svg.getBoundingClientRect();
+        return r.width === 0 || r.height === 0;
+      }).length;
+      return {
+        title: document.title || '',
+        text: (document.body ? document.body.innerText : '').slice(0, 6000),
+        scroll_width: scrollW,
+        inner_width: innerW,
+        horizontal_overflow_px: Math.max(0, scrollW - innerW),
+        broken_images: brokenImgs,
+        empty_svgs: emptySvgs,
+        csp_violations: Array.isArray(window.__gtCspViolations) ? window.__gtCspViolations.slice(0, 20) : [],
+      };
+    });
+    console.log(JSON.stringify({
+      status: resp ? resp.status() : 0,
+      viewport: `${wStr}x${hStr}`,
+      color_scheme: scheme,
+      console_errors: consoleErrors.slice(0, 20),
+      page_errors: pageErrors.slice(0, 20),
+      failed_requests: failedRequests.slice(0, 20),
+      ...metrics,
+    }));
   } finally {
     await browser.close();
   }
 })().catch(e => { console.error(String(e)); process.exit(1); });
 """
     proc = subprocess.run(
-        ["node", "-e", node_script, url, str(shot_file)],
+        ["node", "-e", node_script, url, str(shot_file), str(width), str(height), color_scheme],
         cwd=str(WORKSPACE),
         capture_output=True,
         text=True,
@@ -379,16 +621,23 @@ const fs = require('fs');
     if proc.returncode != 0:
         return {"error": (proc.stderr or proc.stdout)[-2000:]}
     data = json.loads(proc.stdout.strip().splitlines()[-1])
-    if shot_file.exists() and result_gcs_uri.startswith("gs://"):
-        prefix = result_gcs_uri.rsplit("/", 1)[0]
-        dst = f"{prefix}/{shot_file.name}"
-        try:
-            upload_to_gcs(shot_file, dst, "image/png")
-            data["screenshot_gcs_uri"] = dst
-            with STATE_LOCK:
-                screenshots_gcs.append(dst)
-        except Exception as exc:
-            data["screenshot_upload_error"] = str(exc)
+    if shot_file.exists():
+        data["screenshot_path"] = str(shot_file.relative_to(WORKSPACE))
+        if result_gcs_uri.startswith("gs://"):
+            prefix = result_gcs_uri.rsplit("/", 1)[0]
+            dst = f"{prefix}/{shot_file.name}"
+            try:
+                upload_to_gcs(shot_file, dst, "image/png")
+                data["screenshot_gcs_uri"] = dst
+                with STATE_LOCK:
+                    screenshots_gcs.append(dst)
+            except Exception as exc:
+                data["screenshot_upload_error"] = str(exc)
+        if vision_check:
+            try:
+                data["vision_qa"] = call_vertex_vision_qa(shot_file, url, vp_norm, dark_mode)
+            except Exception as exc:
+                data["vision_qa_error"] = str(exc)
     return data
 
 
@@ -484,6 +733,9 @@ def execute_tool(name: str, args: dict, state: dict) -> dict:
                 str(args.get("screenshot_name") or "screenshot.png"),
                 state["result_gcs_uri"],
                 state["screenshots_gcs"],
+                viewport=str(args.get("viewport") or "desktop"),
+                dark_mode=bool(args.get("dark_mode", False)),
+                vision_check=bool(args.get("vision_check", False)),
             )
         return {"error": f"unknown tool: {name}"}
     except Exception as exc:
@@ -600,7 +852,8 @@ def main() -> int:
         "You are an autonomous GhostTeam sandbox engineering and browser-verification agent running inside an isolated Linux container (/workspace). "
         "You have bash, file read/write/edit, native github_pr, git, buf, ffmpeg, and headless Playwright Chromium tools. "
         "EFFICIENCY RULE: Batch independent read_file and grep/shell tool calls in parallel within a single turn (multiple tool calls execute concurrently). "
-        "Use the native github_pr tool to create Ready-for-Review PRs, update PR bodies, and post PR comments instead of writing ad-hoc curl or Python HTTP scripts. "
+        "Use the native github_pr tool to create Ready-for-Review PRs, update PR bodies, post PR comments, and upload Visual QA PNG screenshots (`action='upload_screenshot'`) to an orphan asset branch instead of writing ad-hoc curl or Python HTTP scripts. "
+        "For UI/template/CSS/web route changes, run `playwright_inspect` with desktop, mobile, and `dark_mode=true` plus `vision_check=true` against a local server, verify zero console errors, zero CSP violations, and zero horizontal overflow, then embed uploaded screenshots in the PR. "
         "Manage your turn budget proactively: reserve the final 5 to 8 turns to run full verification tests, commit, push the branch, and open the GitHub PR before running out of turns. "
         "Verify every claim by executing commands or inspecting rendered pages before reporting completion. "
         "When finished, return a concise, concrete final report summarizing what you verified, changed, or discovered."
