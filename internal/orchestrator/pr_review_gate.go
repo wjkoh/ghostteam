@@ -22,8 +22,8 @@ const (
 	prReviewGeminiWaitMax        = 4 * time.Minute
 	prReviewFixWaitMax           = 25 * time.Minute
 	prReviewMaxFixRounds         = 2
-	prReviewMaxHumanFixRounds    = 2
-	prReviewMaxSpendUSD          = 2.00
+	prReviewMaxHumanFixRounds    = 8
+	prReviewMaxSpendUSD          = 25.00
 	prReviewBlindRoundEstUSD     = 0.15
 	prReviewWorkerDispatchEstUSD = 0.45
 	prReviewStaleAfter           = 7 * 24 * time.Hour
@@ -747,6 +747,9 @@ func (o *Orchestrator) collectNewHumanFeedback(snap builder.PRSnapshot, after ti
 		if strings.EqualFold(c.State, "APPROVED") && strings.TrimSpace(c.Body) == "" {
 			continue
 		}
+		if strings.Contains(c.Body, prPreviewCommentMarker) || strings.Contains(c.Body, githubIssueBotStatusMarker) {
+			continue
+		}
 		if c.CreatedAt.After(latest) {
 			latest = c.CreatedAt
 		}
@@ -785,6 +788,7 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 		}
 		_ = o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber,
 			fmt.Sprintf("### ✅ Follow-Up Push Verified\n\nCommit `%s` finished CI with status `%s`. Ready for your review.", shortSHA, snap.CIStatus))
+		o.maybeDeployPRPreview(ctx, *item, snap, snap.Diff)
 		return true, true
 	}
 
@@ -920,7 +924,7 @@ func (o *Orchestrator) dispatchHumanFeedbackFix(ctx context.Context, item tracke
 		"pr_number": item.PRNumber,
 		"mode":      "self_improve_pr_fix",
 		"submode":   "human_feedback",
-		"max_turns": 16,
+		"max_turns": 40,
 	}
 	if authorName != "" && authorEmail != "" {
 		payloadMap["git_author_name"] = authorName

@@ -648,7 +648,7 @@ func TestPRReviewGatePerPRSpendCapHaltsFurtherAutoDispatches(t *testing.T) {
 		ReadyForHumanAt:     t0,
 		LastReviewedSHA:     "sha_77",
 		LastHumanFeedbackAt: t0,
-		EstimatedSpendUSD:   1.90, // Next $0.45 worker dispatch exceeds $2.00 cap.
+		EstimatedSpendUSD:   24.90, // Next $0.45 worker dispatch exceeds $25.00 cap.
 	}}
 	b, _ := json.Marshal(queue)
 	_ = st.SetRuntimeValue(context.Background(), prReviewGateQueueKey, string(b))
@@ -681,7 +681,7 @@ func TestPRReviewGatePerPRSpendCapHaltsFurtherAutoDispatches(t *testing.T) {
 
 	_ = orch.ReconcileOpenPRReviews(context.Background(), t0.Add(5*time.Minute))
 	if len(cr.dispatched) != 0 {
-		t.Fatalf("expected 0 worker dispatches over $2.00 per-PR spend cap, got %d", len(cr.dispatched))
+		t.Fatalf("expected 0 worker dispatches over $25.00 per-PR spend cap, got %d", len(cr.dispatched))
 	}
 	if len(gh.comments) != 1 || !strings.Contains(gh.comments[0], "Per-PR Automation Cap Reached") {
 		t.Fatalf("expected single spend-cap notice comment, got %+v", gh.comments)
