@@ -760,3 +760,77 @@ func TestSelfImproveFilesGitHubIssueAndHumanLabelTriggersPR(t *testing.T) {
 		t.Fatalf("expected in-progress label removed on merge, got %v", gh.issues[issueNum].Labels)
 	}
 }
+
+func TestDevWorkerIncompleteRemovesInProgressAndNotifiesIssue(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostbook"}
+	wl.GitHubIssuePollMinutes = 1
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	gh := newFakeGitHubIssueClient()
+	cr := &fakeDevTaskCloudRun{results: make(map[string][]byte)}
+	t0 := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+
+	gh.issues[1] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "ghostbook",
+		Number:    1,
+		URL:       "https://github.com/acme/ghostbook/issues/1",
+		Title:     "Add ontology graph",
+		Body:      "Build native graph index.",
+		State:     "open",
+		Author:    "alice",
+		Labels:    []string{"enhancement", "ghostteam"},
+		CreatedAt: t0.Add(-5 * time.Minute),
+		UpdatedAt: t0.Add(-1 * time.Minute),
+	}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    policy.New(wl, st),
+		PRGitHub:  gh,
+		CloudRun:  cr,
+	})
+
+	if _, _, err := orch.RunGitHubIssueIngestSweep(context.Background(), t0); err != nil {
+		t.Fatalf("RunGitHubIssueIngestSweep: %v", err)
+	}
+	if !hasIssueLabel(gh.issues[1].Labels, "in-progress") {
+		t.Fatalf("expected in-progress label after dispatch, got %v", gh.issues[1].Labels)
+	}
+
+	adminID := wl.AdminUsers()[0].TelegramID
+	tasks, _ := st.ListDevTasks(context.Background(), adminID, 5)
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 dev task, got %d", len(tasks))
+	}
+	// Worker hits max_turns and exits with status "incomplete" and no PR URL.
+	cr.results["gs://test-bucket/results/"+tasks[0].ID+".json"] = []byte(`{
+		"status": "incomplete",
+		"summary": "Worker reached max_turns (75) before opening a PR (modified 13 files)."
+	}`)
+	if done := orch.ReconcileCloudRunPRJobs(context.Background(), t0.Add(10*time.Minute)); done != 1 {
+		t.Fatalf("expected 1 reconciled job, got %d", done)
+	}
+	if hasIssueLabel(gh.issues[1].Labels, "in-progress") {
+		t.Fatalf("expected stuck in-progress label removed on incomplete worker exit, got %v", gh.issues[1].Labels)
+	}
+	if len(gh.issueComments[1]) < 2 || !strings.Contains(gh.issueComments[1][len(gh.issueComments[1])-1], "stopped before opening a pull request") {
+		t.Fatalf("expected incomplete status comment on issue #1, got %+v", gh.issueComments[1])
+	}
+	updatedTasks, _ := st.ListDevTasks(context.Background(), adminID, 5)
+	if len(updatedTasks) != 1 || updatedTasks[0].Status != "failed" {
+		t.Fatalf("expected dev task marked failed when no PR opened, got %+v", updatedTasks)
+	}
+}

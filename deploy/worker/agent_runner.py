@@ -565,7 +565,7 @@ def main() -> int:
     objective = str(payload.get("objective", "")).strip()
     if not objective:
         raise SystemExit("agent_task requires payload.objective")
-    max_turns = min(max(int(payload.get("max_turns") or 20), 1), 40)
+    max_turns = min(max(int(payload.get("max_turns") or 40), 1), 90)
     model = os.environ.get("VERTEX_NEON_MODEL", "gemini-4-neon")
     location = os.environ.get("VERTEX_LOCATION", "global")
     project = get_project_id()
@@ -575,10 +575,10 @@ def main() -> int:
 
     system_prompt = (
         "You are an autonomous GhostTeam sandbox engineering and browser-verification agent running inside an isolated Linux container (/workspace). "
-        "You have bash, file read/write/edit, native github_pr, git, ffmpeg, and headless Playwright Chromium tools. "
+        "You have bash, file read/write/edit, native github_pr, git, buf, ffmpeg, and headless Playwright Chromium tools. "
         "EFFICIENCY RULE: Batch independent read_file and grep/shell tool calls in parallel within a single turn (multiple tool calls execute concurrently). "
         "Use the native github_pr tool to create Ready-for-Review PRs, update PR bodies, and post PR comments instead of writing ad-hoc curl or Python HTTP scripts. "
-        "Aim to finish focused code changes cleanly in <= 10 turns. "
+        "Manage your turn budget proactively: reserve the final 5 to 8 turns to run full verification tests, commit, push the branch, and open the GitHub PR before running out of turns. "
         "Verify every claim by executing commands or inspecting rendered pages before reporting completion. "
         "When finished, return a concise, concrete final report summarizing what you verified, changed, or discovered."
     )
@@ -595,6 +595,7 @@ def main() -> int:
 
     final_text = ""
     turns_used = 0
+    exhausted_turns = False
     for turn in range(1, max_turns + 1):
         turns_used = turn
         resp = call_vertex(project, location, model, system_prompt, contents)
@@ -629,17 +630,38 @@ def main() -> int:
                 args = fc.get("args") or {}
                 res = execute_tool(name, args, state)
                 fn_responses.append({"functionResponse": {"name": name, "response": res}})
+
+        remaining = max_turns - turn
+        if remaining in (8, 3):
+            fn_responses.append({
+                "text": (
+                    f"TURN BUDGET NOTICE: Only {remaining} turns remaining out of {max_turns}. "
+                    "Finish verification tests, git commit, git push, and open the GitHub PR via github_pr now so your work is not lost."
+                )
+            })
+        elif remaining == 0:
+            exhausted_turns = True
         contents.append({"role": "user", "parts": fn_responses})
 
+    status = "ok"
+    err_msg = ""
+    files_written = sorted(set(state["files_written"]))
+    if exhausted_turns and not final_text:
+        status = "incomplete"
+        err_msg = f"Worker reached max_turns ({max_turns}) before completing final summary/PR (modified {len(files_written)} files)."
+        final_text = err_msg
+
     output = {
-        "status": "ok",
+        "status": status,
+        "error": err_msg,
         "task_id": task_id,
         "kind": "agent_task",
         "model": model,
         "turns_used": turns_used,
+        "max_turns": max_turns,
         "summary": final_text,
         "commands_run": state["commands_run"],
-        "files_written": sorted(set(state["files_written"])),
+        "files_written": files_written,
         "screenshots_gcs": state["screenshots_gcs"],
     }
     result_file.write_text(json.dumps(output, indent=2), encoding="utf-8")

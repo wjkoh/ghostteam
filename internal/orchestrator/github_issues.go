@@ -745,6 +745,43 @@ func (o *Orchestrator) notifyIssuesPROpened(ctx context.Context, repo string, is
 	}
 }
 
+func (o *Orchestrator) notifyIssuesDevIncomplete(ctx context.Context, repo string, issueNums []int, taskID, branch, reason string) {
+	gh := o.issueGitHub()
+	if gh == nil || len(issueNums) == 0 {
+		return
+	}
+	owner, repoName, ok := splitRepoSlug(repo)
+	if !ok {
+		return
+	}
+	triggerLabel := o.githubIssueTriggerLabel()
+	cleanReason := strings.TrimSpace(reason)
+	if cleanReason == "" {
+		cleanReason = "The sandbox worker exited before opening a pull request."
+	}
+	if !o.isGitHubRepoPrivate(ctx, owner, repoName) {
+		if _, safe := scanPublicGitHubComment(cleanReason, owner, o.wl, ""); !safe {
+			cleanReason = "The sandbox worker exited before opening a pull request."
+		}
+	}
+	for _, num := range issueNums {
+		_ = gh.RemoveIssueLabel(ctx, owner, repoName, num, defaultGitHubIssueInProgLabel)
+		dedupKey := fmt.Sprintf("%sincomplete:%s#%d:%s", githubIssueCommentedPrefix, strings.ToLower(repo), num, taskID)
+		if seen, exists, _ := o.store.GetRuntimeValue(ctx, dedupKey); exists && seen != "" {
+			continue
+		}
+		body := fmt.Sprintf(
+			"Task `%s` on branch `%s` stopped before opening a pull request: %s\n\nRemoved `%s` so this issue is not stuck. Re-apply `%s` when ready to retry.\n\n%s",
+			taskID, branch, truncateRunes(cleanReason, 280), defaultGitHubIssueInProgLabel, triggerLabel, githubIssueBotStatusMarker,
+		)
+		if err := gh.PostIssueComment(ctx, owner, repoName, num, body); err != nil {
+			o.log.Warn("failed to post dev-incomplete comment on github issue", "repo", repo, "issue", num, "err", err)
+			continue
+		}
+		_ = o.store.SetRuntimeValue(ctx, dedupKey, time.Now().UTC().Format(time.RFC3339))
+	}
+}
+
 func (o *Orchestrator) closeLinkedIssuesOnPRMerge(ctx context.Context, owner, repoName string, prURL string, trackedIssues []int, prBody string, primaryAdminID int64) {
 	gh := o.issueGitHub()
 	if gh == nil {

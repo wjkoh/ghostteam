@@ -874,9 +874,17 @@ func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Tim
 			prURL = githubPRURLRe.FindString(string(data))
 		}
 
+		isIncompleteOrFailed := strings.EqualFold(status, "error") ||
+			strings.EqualFold(status, "failed") ||
+			strings.EqualFold(status, "incomplete") ||
+			prURL == ""
+
 		var msg strings.Builder
 		if strings.EqualFold(status, "error") || strings.EqualFold(status, "failed") {
 			fmt.Fprintf(&msg, "<b>PR Worker Failed</b>\n\n<code>%s</code>\n• <b>%s</b>",
+				html.EscapeString(job.Repo), html.EscapeString(job.Title))
+		} else if prURL == "" || strings.EqualFold(status, "incomplete") {
+			fmt.Fprintf(&msg, "<b>PR Worker Incomplete (No PR Opened)</b>\n\n<code>%s</code>\n• <b>%s</b>",
 				html.EscapeString(job.Repo), html.EscapeString(job.Title))
 		} else {
 			fmt.Fprintf(&msg, "<b>PR Worker Finished</b>\n\n<code>%s</code>\n• <b>%s</b>",
@@ -915,10 +923,12 @@ func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Tim
 					})
 				}
 			}
+		} else if len(job.LinkedIssues) > 0 {
+			o.notifyIssuesDevIncomplete(ctx, job.Repo, job.LinkedIssues, job.TaskID, job.Branch, summary)
 		}
 		if job.DevTaskID != "" {
 			devStatus := "completed"
-			if strings.EqualFold(status, "error") || strings.EqualFold(status, "failed") {
+			if isIncompleteOrFailed {
 				devStatus = "failed"
 			}
 			_, _ = o.store.UpdateDevTask(ctx, store.DevTask{

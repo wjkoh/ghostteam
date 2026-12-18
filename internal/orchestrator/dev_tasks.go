@@ -94,7 +94,7 @@ func (o *Orchestrator) SubmitDevTask(ctx context.Context, ownerUserID int64, rep
 		"task_id":   task.ID,
 		"objective": taskPrompt,
 		"mode":      "self_improve_pr",
-		"max_turns": 30,
+		"max_turns": 75,
 	}
 	if authorName, authorEmail := parseNameEmail(o.wl.PRCommitAuthor); authorName != "" && authorEmail != "" {
 		payloadMap["git_author_name"] = authorName

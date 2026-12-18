@@ -13,12 +13,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
   && rm -rf /var/lib/apt/lists/*
 
-# Install Go 1.26.2 toolchain so self-improvement agent tasks can run go vet and go test -race natively.
-RUN curl -fsSL https://go.dev/dl/go1.26.2.linux-amd64.tar.gz | tar -C /usr/local -xzf -
-ENV PATH="/usr/local/go/bin:${PATH}"
+# Install Go 1.26.2 toolchain and buf CLI + Go protobuf/Connect plugins so agent tasks run go vet, go test -race, and buf generate natively.
+RUN curl -fsSL https://go.dev/dl/go1.26.2.linux-amd64.tar.gz | tar -C /usr/local -xzf - \
+  && curl -fsSL https://github.com/bufbuild/buf/releases/download/v1.54.0/buf-Linux-x86_64 -o /usr/local/bin/buf \
+  && chmod 0755 /usr/local/bin/buf
 ENV GOPATH="/go"
 ENV GOCACHE="/root/.cache/go-build"
+ENV PATH="/go/bin:/usr/local/go/bin:${PATH}"
 ENV CGO_ENABLED=0
+RUN go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12 \
+  && go install connectrpc.com/connect/cmd/protoc-gen-connect-go@v1.21.1
 
 # Pre-warm Go stdlib (-race + static) and core module caches so cold PR containers run go test -race in seconds.
 RUN mkdir -p /tmp/gowarm /go/pkg/mod /root/.cache/go-build && cd /tmp/gowarm \

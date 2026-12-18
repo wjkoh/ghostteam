@@ -346,7 +346,7 @@ func (o *Orchestrator) RunWeeklyCodebaseAudit(ctx context.Context, now time.Time
 			ThinkingLevel: "HIGH",
 			SystemPrompt:  systemPrompt,
 			UserPrompt:    fmt.Sprintf("Audit `%s` starting from the repository root and key source files.", repoSlug),
-			MaxTurns:      8,
+			MaxTurns:      12,
 			Tools:         o.buildAgentTools(true),
 			Execute: func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
 				return o.executeAgentTool(tctx, true, adminUser, name, args)

@@ -152,26 +152,33 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 				},
 			})
 		}
-		if turn == maxTurns {
-			responseParts = append(responseParts, map[string]any{
-				"text": "Tool-calling budget is complete. Do not request any further tool calls. Synthesize and return your complete final answer now based strictly on the tool results already gathered above.",
-			})
-		}
 		contents = append(contents, map[string]any{
 			"role":  "user",
 			"parts": responseParts,
 		})
 	}
 
-	// If maxTurns was reached on tool calls, ask once with function calling explicitly disabled (mode=NONE)
-	// so Gemini cannot emit ignored functionCall parts and must produce a grounded text synthesis.
+	// If maxTurns was reached on tool calls, close the tool loop with an explicit model/user handoff
+	// and disable function calling (mode=NONE) so Vertex always accepts the turn structure and
+	// synthesizes a grounded final text response instead of emitting ignored functionCall parts.
 	if out.Text == "" {
+		finalContents := append([]any(nil), contents...)
+		finalContents = append(finalContents,
+			map[string]any{
+				"role":  "model",
+				"parts": []map[string]any{{"text": "Tool inspection is complete. Preparing the final response now."}},
+			},
+			map[string]any{
+				"role":  "user",
+				"parts": []map[string]any{{"text": "Provide your complete final answer now based strictly on the tool results gathered above. Do not request any further tools."}},
+			},
+		)
 		genCfg := map[string]any{"temperature": 0.2}
 		if strings.Contains(strings.ToLower(model), "neon") || strings.Contains(strings.ToLower(model), "gemini-3") {
 			genCfg["thinkingConfig"] = map[string]any{"thinkingLevel": thinking}
 		}
 		payload := map[string]any{
-			"contents":         contents,
+			"contents":         finalContents,
 			"generationConfig": genCfg,
 		}
 		if strings.TrimSpace(req.SystemPrompt) != "" {
