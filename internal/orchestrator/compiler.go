@@ -100,10 +100,12 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		return out, nil
 	}
 
-	var toc, styleGuide, recentBriefing string
+	var toc, styleGuide, recentBriefing, relatedBookContext string
 	if o.book != nil {
+		var rawTOC string
 		if t, err := o.book.TableOfContents(ctx); err == nil {
-			toc = truncateRunes(strings.TrimSpace(t), 4500)
+			rawTOC = t
+			toc = truncateRunes(extractCompactTOC(t), 8000)
 			if latestBrief := extractLatestBriefingSlug(t); latestBrief != "" {
 				if rawB, bErr := o.book.ReadChapter(ctx, latestBrief); bErr == nil {
 					recentBriefing = fmt.Sprintf("Latest briefing (%s):\n%s", latestBrief, truncateRunes(extractChapterMarkdown(rawB), 4500))
@@ -113,6 +115,21 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		if rawSG, err := o.book.ReadChapter(ctx, "STYLE_GUIDE"); err == nil {
 			styleGuide = truncateRunes(extractChapterMarkdown(rawSG), 6500)
 		}
+		var rb strings.Builder
+		if dirSnippet := o.readDirectorySnippet(ctx, rawTOC, 4500); dirSnippet != "" {
+			fmt.Fprintf(&rb, "Canonical Team & Partner Directory (match exact spellings and titles):\n%s\n", dirSnippet)
+		}
+		if q := strings.TrimSpace(title); q != "" {
+			if hits, sErr := o.book.Search(ctx, q); sErr == nil {
+				if trimmed := strings.TrimSpace(hits); trimmed != "" && trimmed != `{"matches":[]}` {
+					if rb.Len() > 0 {
+						rb.WriteString("\n")
+					}
+					fmt.Fprintf(&rb, "Existing Master Book Search Matches for %q:\n%s", truncateRunes(q, 80), truncateRunes(trimmed, 2500))
+				}
+			}
+		}
+		relatedBookContext = strings.TrimSpace(rb.String())
 	}
 	tickets, _ := o.store.ListAllTickets(ctx)
 	var tb strings.Builder
@@ -141,18 +158,19 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 	}
 
 	res, err := o.compiler.CompileKnowledge(ctx, CompileKnowledgeRequest{
-		SourceKind:     sourceKind,
-		SourceRef:      sourceRef,
-		Title:          title,
-		EventDate:      eventDate,
-		Participants:   meta.Participants,
-		RawContent:     rawContent,
-		BookTOC:        toc,
-		StyleGuide:     styleGuide,
-		RecentBriefing: recentBriefing,
-		TicketsSummary: tb.String(),
-		ExistingDrafts: db.String(),
-		GhostbookURL:   o.wl.GhostbookURL,
+		SourceKind:         sourceKind,
+		SourceRef:          sourceRef,
+		Title:              title,
+		EventDate:          eventDate,
+		Participants:       meta.Participants,
+		RawContent:         rawContent,
+		BookTOC:            toc,
+		StyleGuide:         styleGuide,
+		RecentBriefing:     recentBriefing,
+		RelatedBookContext: relatedBookContext,
+		TicketsSummary:     tb.String(),
+		ExistingDrafts:     db.String(),
+		GhostbookURL:       o.wl.GhostbookURL,
 	})
 	if err != nil {
 		return out, err
@@ -413,7 +431,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 				BookTOC:         toc,
 				StyleGuide:      styleGuide,
 				RecentBriefing:  recentBriefing,
-				ExistingChapter: truncateRunes(existingMD, 18000),
+				ExistingChapter: truncateRunes(existingMD, 36000),
 				RawContent:      rawContent,
 				DraftSeed:       newText,
 				RelatedLinks:    out.UpdatedLinks,
@@ -544,6 +562,10 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		// Only unresolved contradictions or opinion conflicts escalate to the Approval Inbox.
 		if o.wl.AutoPatchMasterBook || strings.EqualFold(strings.TrimSpace(patch.Risk), "low") {
 			if err := o.applyPatchToGhostbook(ctx, patch, citation); err != nil {
+				if errors.Is(err, ErrSurgicalPatchAlreadyApplied) {
+					o.log.Info("skipping already-applied surgical patch", "chapter", chapter)
+					continue
+				}
 				if o.wl.AutoPatchMasterBook {
 					o.log.Warn("compiler auto-patch failed; skipping approval queue under auto_patch_master_book", "chapter", chapter, "err", err)
 					_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
@@ -658,8 +680,8 @@ func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterP
 		commitMsg = fmt.Sprintf("ghostteam(compiler): %s", truncateRunes(strings.TrimSpace(patch.Summary), 72))
 	}
 	if o.book != nil {
-		patched := false
 		var rawChap string
+		var readErr error
 		if rc, err := o.book.ReadChapter(ctx, chapter); err == nil {
 			rawChap = rc
 			if moved := extractMovedToSlug(rawChap); moved != "" && moved != chapter {
@@ -667,19 +689,34 @@ func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterP
 				chapter = moved
 				if rc2, err2 := o.book.ReadChapter(ctx, chapter); err2 == nil {
 					rawChap = rc2
+				} else {
+					readErr = err2
+					rawChap = ""
 				}
 			}
+		} else {
+			readErr = err
 		}
-		if strings.TrimSpace(patch.OldText) != "" && rawChap != "" {
-			// Try surgical replacement when the chapter SHA can be read; otherwise fall back to PatchChapter.
+		if oldText := strings.TrimSpace(patch.OldText); oldText != "" {
+			// Fail closed for surgical replacements: never fall back to PatchChapter append when OldText is set.
+			if readErr != nil || strings.TrimSpace(rawChap) == "" {
+				if readErr != nil {
+					return fmt.Errorf("surgical patch aborted for %s: failed reading chapter: %w", chapter, readErr)
+				}
+				return fmt.Errorf("surgical patch aborted for %s: empty chapter content", chapter)
+			}
+			curMD := extractChapterMarkdown(rawChap)
+			if !strings.Contains(curMD, oldText) {
+				if strings.Contains(curMD, citedNew) {
+					return ErrSurgicalPatchAlreadyApplied
+				}
+				return fmt.Errorf("surgical patch aborted for %s: old_text not found in current chapter", chapter)
+			}
 			sha := extractRevisionSHA(rawChap)
-			if sha != "" {
-				if err := o.book.PatchChapterSurgical(ctx, chapter, commitMsg, sha, patch.OldText, citedNew); err == nil {
-					patched = true
-				}
+			if err := o.book.PatchChapterSurgical(ctx, chapter, commitMsg, sha, oldText, citedNew); err != nil {
+				return fmt.Errorf("surgical patch failed for %s: %w", chapter, err)
 			}
-		}
-		if !patched {
+		} else {
 			if err := o.book.PatchChapter(ctx, chapter, commitMsg, citedNew); err != nil {
 				return err
 			}
@@ -901,9 +938,120 @@ func appendUniqueSlug(list []string, raw string) []string {
 // QueueGroupRecapApproval routes a completed meeting recap or staging release to the single most appropriate
 // approval_gated_post Telegram group (per meeting/release context) and queues a 1-tap approval card on the
 
-var ErrMissingCompiler = errors.New("orchestrator: knowledge compiler not configured")
+var (
+	ErrMissingCompiler             = errors.New("orchestrator: knowledge compiler not configured")
+	ErrSurgicalPatchAlreadyApplied = errors.New("orchestrator: surgical patch already applied")
+)
 
 var briefingSlugRE = regexp.MustCompile(`briefing-\d{4}-\d{2}-\d{2}-[a-z0-9-]+`)
+var mdLinkSlugRE = regexp.MustCompile(`\(([a-z0-9-]+)\.md\)`)
+
+// extractCompactTOC parses GhostBook's get_table_of_contents JSON and returns its compact summary_markdown
+// (or a synthesized Markdown list of chapter slugs) so callers see 100% of the book instead of truncating
+// raw 30KB+ JSON metadata mid-way through early chapters. Falls back to raw text for plain Markdown inputs.
+func extractCompactTOC(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "{") {
+		return trimmed
+	}
+	var parsed struct {
+		SummaryMarkdown string `json:"summary_markdown"`
+		Chapters        []struct {
+			Slug      string `json:"slug"`
+			Title     string `json:"title"`
+			PartTitle string `json:"part_title"`
+			Depth     int    `json:"depth"`
+		} `json:"chapters"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return trimmed
+	}
+	if sm := strings.TrimSpace(parsed.SummaryMarkdown); sm != "" {
+		return sm
+	}
+	if len(parsed.Chapters) == 0 {
+		return trimmed
+	}
+	var b strings.Builder
+	lastPart := ""
+	for _, ch := range parsed.Chapters {
+		slug := strings.TrimSpace(ch.Slug)
+		if slug == "" {
+			continue
+		}
+		if pt := strings.TrimSpace(ch.PartTitle); pt != "" && pt != lastPart {
+			if b.Len() > 0 {
+				b.WriteString("\n")
+			}
+			fmt.Fprintf(&b, "# %s\n", pt)
+			lastPart = pt
+		}
+		title := strings.TrimSpace(ch.Title)
+		if title == "" {
+			title = slug
+		}
+		indent := ""
+		if ch.Depth > 0 {
+			indent = "  "
+		}
+		fmt.Fprintf(&b, "%s- [%s](%s.md)\n", indent, title, slug)
+	}
+	if out := strings.TrimSpace(b.String()); out != "" {
+		return out
+	}
+	return trimmed
+}
+
+// extractDirectorySlug dynamically locates a tenant's team/partner directory chapter slug from TOC JSON or Markdown
+// without hardcoding organization-specific chapter slugs.
+func extractDirectorySlug(toc string) string {
+	var parsed struct {
+		Chapters []struct {
+			Slug string `json:"slug"`
+		} `json:"chapters"`
+	}
+	var candidates []string
+	if strings.HasPrefix(strings.TrimSpace(toc), "{") && json.Unmarshal([]byte(toc), &parsed) == nil {
+		for _, ch := range parsed.Chapters {
+			if s := strings.TrimSpace(ch.Slug); s != "" {
+				candidates = append(candidates, s)
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		for _, m := range mdLinkSlugRE.FindAllStringSubmatch(toc, -1) {
+			if len(m) == 2 {
+				candidates = append(candidates, m[1])
+			}
+		}
+	}
+	fallback := ""
+	for _, s := range candidates {
+		low := strings.ToLower(s)
+		if strings.Contains(low, "team-directory") {
+			return s
+		}
+		if fallback == "" && strings.Contains(low, "directory") && !strings.Contains(low, "market") {
+			fallback = s
+		}
+	}
+	return fallback
+}
+
+func (o *Orchestrator) readDirectorySnippet(ctx context.Context, rawTOC string, maxRunes int) string {
+	if o.book == nil || strings.TrimSpace(rawTOC) == "" || maxRunes <= 0 {
+		return ""
+	}
+	dirSlug := extractDirectorySlug(rawTOC)
+	if dirSlug == "" {
+		return ""
+	}
+	raw, err := o.book.ReadChapter(ctx, dirSlug)
+	if err != nil {
+		return ""
+	}
+	return truncateRunes(extractChapterMarkdown(raw), maxRunes)
+}
 
 // extractLatestBriefingSlug parses the Master Book TOC JSON or Markdown and returns the lexicographically
 // newest briefing-YYYY-MM-DD-* slug so Pass 1 can maintain continuity with the most recent session briefing.

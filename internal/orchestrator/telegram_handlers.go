@@ -320,7 +320,7 @@ func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.Use
 		}
 		if toc, err := o.book.TableOfContents(ctx); err == nil && strings.TrimSpace(toc) != "" {
 			gb.WriteString("Table of contents:\n")
-			gb.WriteString(truncateRunes(strings.TrimSpace(toc), 2000))
+			gb.WriteString(truncateRunes(extractCompactTOC(toc), 4000))
 		}
 	}
 

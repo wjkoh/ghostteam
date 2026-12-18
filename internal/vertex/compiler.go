@@ -87,6 +87,9 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 	if strings.TrimSpace(req.RecentBriefing) != "" {
 		fmt.Fprintf(&b, "\nMost Recent Appendix G Briefing (reconcile continuity and surface strategic tensions):\n%s\n", truncateRunes(strings.TrimSpace(req.RecentBriefing), 4500))
 	}
+	if strings.TrimSpace(req.RelatedBookContext) != "" {
+		fmt.Fprintf(&b, "\nRelated Master Book Context (use exact name spellings and avoid duplicating existing sections):\n%s\n", truncateRunes(strings.TrimSpace(req.RelatedBookContext), 7000))
+	}
 	if strings.TrimSpace(req.TicketsSummary) != "" {
 		fmt.Fprintf(&b, "\nOpen /board gap tickets:\n%s\n", req.TicketsSummary)
 	}
@@ -160,7 +163,7 @@ func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.Ed
 		fmt.Fprintf(&b, "\nMaster Book STYLE_GUIDE (obey every rule strictly):\n%s\n", truncateRunes(strings.TrimSpace(req.StyleGuide), 6000))
 	}
 	if strings.TrimSpace(req.BookTOC) != "" {
-		fmt.Fprintf(&b, "\nMaster Book Table of Contents (use valid /chapters/<slug> links):\n%s\n", truncateRunes(strings.TrimSpace(req.BookTOC), 3500))
+		fmt.Fprintf(&b, "\nMaster Book Table of Contents (use valid /chapters/<slug> links):\n%s\n", truncateRunes(strings.TrimSpace(req.BookTOC), 6000))
 	}
 	if strings.TrimSpace(req.RecentBriefing) != "" {
 		fmt.Fprintf(&b, "\nMost Recent Appendix G Briefing (connect relevant strategic threads):\n%s\n", truncateRunes(strings.TrimSpace(req.RecentBriefing), 3500))

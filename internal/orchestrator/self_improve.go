@@ -314,7 +314,7 @@ func (o *Orchestrator) collectSelfImproveSignals(ctx context.Context) (fingerpri
 	// 1. Master Book latest commit SHA and recent diffs.
 	if o.book != nil {
 		if toc, err := o.book.TableOfContents(ctx); err == nil {
-			bookTOC = truncateRunes(strings.TrimSpace(toc), 3500)
+			bookTOC = truncateRunes(extractCompactTOC(toc), 5000)
 		}
 		if watcher, ok := o.book.(ghostbook.BookWatcher); ok {
 			if commits, err := watcher.ListRecentChanges(ctx, 5); err == nil && len(commits) > 0 {

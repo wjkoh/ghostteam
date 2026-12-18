@@ -14,11 +14,12 @@ import (
 
 // ServerConfig configures one external Streamable HTTP MCP server.
 type ServerConfig struct {
-	Name         string   `json:"name"`
-	URL          string   `json:"url"`
-	BearerToken  string   `json:"bearer_token,omitempty"`
-	ReadOnly     bool     `json:"read_only,omitempty"`
-	AllowedTools []string `json:"allowed_tools,omitempty"`
+	Name           string   `json:"name"`
+	URL            string   `json:"url"`
+	BearerToken    string   `json:"bearer_token,omitempty"`
+	ReadOnly       bool     `json:"read_only,omitempty"`
+	AllowedTools   []string `json:"allowed_tools,omitempty"`
+	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
 }
 
 // Tool describes one dynamically discovered MCP tool normalized for Vertex AI function declarations.
@@ -54,9 +55,19 @@ func NewClient(cfg ServerConfig) *Client {
 			allowed[n] = struct{}{}
 		}
 	}
+	timeout := 75 * time.Second
+	if cfg.TimeoutSeconds > 0 {
+		secs := cfg.TimeoutSeconds
+		if secs < 5 {
+			secs = 5
+		} else if secs > 180 {
+			secs = 180
+		}
+		timeout = time.Duration(secs) * time.Second
+	}
 	return &Client{
 		cfg:     cfg,
-		http:    &http.Client{Timeout: 30 * time.Second},
+		http:    &http.Client{Timeout: timeout},
 		allowed: allowed,
 	}
 }

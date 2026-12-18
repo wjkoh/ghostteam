@@ -319,18 +319,19 @@ func (s TemplateSynthesizer) SummarizeMeeting(_ context.Context, req MeetingSumm
 
 // CompileKnowledgeRequest supplies raw meeting, email, or Scout material to the high-thinking Knowledge Compiler.
 type CompileKnowledgeRequest struct {
-	SourceKind     string
-	SourceRef      string
-	Title          string
-	EventDate      string
-	Participants   []string
-	RawContent     string
-	BookTOC        string
-	StyleGuide     string
-	RecentBriefing string
-	TicketsSummary string
-	ExistingDrafts string
-	GhostbookURL   string
+	SourceKind         string
+	SourceRef          string
+	Title              string
+	EventDate          string
+	Participants       []string
+	RawContent         string
+	BookTOC            string
+	StyleGuide         string
+	RecentBriefing     string
+	RelatedBookContext string
+	TicketsSummary     string
+	ExistingDrafts     string
+	GhostbookURL       string
 }
 
 // ChapterCreateProposal creates a new standalone chapter (for example a dedicated Appendix G meeting briefing).

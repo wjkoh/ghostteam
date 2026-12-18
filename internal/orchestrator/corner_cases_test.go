@@ -3,12 +3,16 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/ghostbook"
 	"github.com/wjkoh/ghostteam/internal/persona"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
@@ -480,5 +484,395 @@ func TestCornerCaseEditorialGateEnforceFixesAmbiguousTimingAndCasingBeforeWrite(
 	if strings.Contains(written, "this year") || strings.Contains(written, "alphaNEX") ||
 		!strings.Contains(written, "2027 roadmap cycle") || !strings.Contains(written, "Alpha Nex") {
 		t.Fatalf("Master Book must receive only the revised patch, got %q", written)
+	}
+}
+
+type failClosedSurgicalBook struct {
+	fakeBookClient
+	appendCalls       int
+	surgicalCalls     int
+	failSurgicalError error
+}
+
+func (b *failClosedSurgicalBook) ReadChapter(_ context.Context, slug string) (string, error) {
+	if md, ok := b.patches[slug]; ok {
+		return `{"content_markdown":` + strconv.Quote(md) + `,"revision_sha":"sha_fc_1"}`, nil
+	}
+	return "", errors.New("not found")
+}
+
+func (b *failClosedSurgicalBook) PatchChapter(_ context.Context, slug, msg, content string) error {
+	b.appendCalls++
+	return b.fakeBookClient.PatchChapter(context.Background(), slug, msg, content)
+}
+
+func (b *failClosedSurgicalBook) PatchChapterSurgical(_ context.Context, slug, _, _, oldText, newText string) error {
+	b.surgicalCalls++
+	if b.failSurgicalError != nil {
+		return b.failSurgicalError
+	}
+	cur := b.patches[slug]
+	if !strings.Contains(cur, oldText) {
+		return errors.New("old_text not found")
+	}
+	b.patches[slug] = strings.Replace(cur, oldText, newText, 1)
+	return nil
+}
+
+func TestSurgicalPatchFailClosedNeverAppendsOnMissOrDuplicate(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.AutoPatchMasterBook = true
+	st, err := store.Open(filepath.Join(t.TempDir(), "fc.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+
+	// Case 1: Duplicate already-applied typo fix (old_text gone, new_text already present) must skip cleanly without appending to EOF.
+	book := &failClosedSurgicalBook{
+		fakeBookClient: fakeBookClient{
+			patches: map[string]string{
+				"briefing-2026-12-17-acme": "# Briefing\n\nBeta handles tokenization cleanly.",
+			},
+		},
+	}
+	comp := &fakeCompiler{
+		res: CompilationResult{
+			BookPatches: []ChapterPatchProposal{
+				{
+					Chapter:  "briefing-2026-12-17-acme",
+					Risk:     "low",
+					OldText:  "Bta",
+					NewText:  "Beta",
+					Summary:  "Fix duplicate spelling typo",
+					Citation: "Editorial consistency",
+				},
+			},
+		},
+	}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, GhostBook: book, Compiler: comp})
+	out, err := orch.CompileAndApply(context.Background(), "goal", "dup_fix", 10001, "Fix typo", "Beta spelling")
+	if err != nil {
+		t.Fatalf("CompileAndApply duplicate: %v", err)
+	}
+	if out.AutoPatched != 0 || book.appendCalls != 0 || book.surgicalCalls != 0 {
+		t.Fatalf("duplicate surgical patch must skip without append or write, got out=%+v append=%d surgical=%d", out, book.appendCalls, book.surgicalCalls)
+	}
+	if strings.HasSuffix(book.patches["briefing-2026-12-17-acme"], "\nBeta") {
+		t.Fatalf("corrupted EOF detected: %q", book.patches["briefing-2026-12-17-acme"])
+	}
+
+	// Case 2: Missing old_text not already applied must fail closed without appending.
+	comp.res.BookPatches = []ChapterPatchProposal{
+		{
+			Chapter:  "briefing-2026-12-17-acme",
+			Risk:     "low",
+			OldText:  "Nonexistent sentence.",
+			NewText:  "Replacement sentence.",
+			Summary:  "Update nonexistent block",
+			Citation: "Editorial check",
+		},
+	}
+	out2, err := orch.CompileAndApply(context.Background(), "goal", "miss_fix", 10001, "Update", "Update")
+	if err != nil {
+		t.Fatalf("CompileAndApply miss: %v", err)
+	}
+	if out2.AutoPatched != 0 || book.appendCalls != 0 {
+		t.Fatalf("missing old_text must fail closed without append, got out=%+v append=%d", out2, book.appendCalls)
+	}
+
+	// Case 3: Surgical MCP error (e.g. revision conflict) must fail closed without falling back to append.
+	book.failSurgicalError = errors.New("revision conflict")
+	comp.res.BookPatches = []ChapterPatchProposal{
+		{
+			Chapter:  "briefing-2026-12-17-acme",
+			Risk:     "low",
+			OldText:  "Beta handles tokenization cleanly.",
+			NewText:  "Beta handles multi-chain tokenization cleanly.",
+			Summary:  "Update tokenization note",
+			Citation: "Editorial check",
+		},
+	}
+	out3, err := orch.CompileAndApply(context.Background(), "goal", "conflict_fix", 10001, "Update", "Update")
+	if err != nil {
+		t.Fatalf("CompileAndApply conflict: %v", err)
+	}
+	if out3.AutoPatched != 0 || book.appendCalls != 0 || book.surgicalCalls != 1 {
+		t.Fatalf("surgical error must fail closed without append, got out=%+v append=%d surgical=%d", out3, book.appendCalls, book.surgicalCalls)
+	}
+}
+
+type capturingLongChapterCompiler struct {
+	fakeCompiler
+	gotExisting string
+}
+
+func (c *capturingLongChapterCompiler) DraftSurgicalPatch(_ context.Context, req EditorialDraftRequest) (SurgicalPatchResult, error) {
+	c.gotExisting = req.ExistingChapter
+	return SurgicalPatchResult{
+		OldText: "Section 4 target: January 2027 launch.",
+		NewText: "Section 4 target: Q1 2027 launch.",
+	}, nil
+}
+
+func TestSurgicalPatchPassesFullChapterUpTo36KRunes(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.AutoPatchMasterBook = true
+	st, err := store.Open(filepath.Join(t.TempDir(), "long.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+
+	// Build a 24,000-rune chapter where Section 4 starts past the old 18,000-rune cutoff.
+	padding := strings.Repeat("Acme platform details and partner schedules fill this canonical appendix. ", 270)
+	longChapter := "# Appendix C: Partner Rails\n\n" + padding + "\n\n## 4. Retail Hub\n\nSection 4 target: January 2027 launch."
+	if len(longChapter) < 19500 {
+		t.Fatalf("expected test chapter > 19500 chars, got %d", len(longChapter))
+	}
+
+	book := &failClosedSurgicalBook{
+		fakeBookClient: fakeBookClient{
+			patches: map[string]string{
+				"appendix-c-partner-rails": longChapter,
+			},
+		},
+	}
+	comp := &capturingLongChapterCompiler{
+		fakeCompiler: fakeCompiler{
+			res: CompilationResult{
+				BookPatches: []ChapterPatchProposal{
+					{
+						Chapter:  "appendix-c-partner-rails",
+						Risk:     "low",
+						Summary:  "Align Section 4 launch date to Q1 2027",
+						Citation: "Partner update",
+						NewText:  "Section 4 launch moved to Q1 2027.",
+					},
+				},
+			},
+		},
+	}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, GhostBook: book, Compiler: comp})
+	out, err := orch.CompileAndApply(context.Background(), "book_guardian", "commit_1", 10001, "Launch sync", "Launch moved to Q1 2027.")
+	if err != nil {
+		t.Fatalf("CompileAndApply: %v", err)
+	}
+	if !strings.Contains(comp.gotExisting, "Section 4 target: January 2027 launch.") {
+		t.Fatalf("DraftSurgicalPatch truncated Section 4 beyond 18K runes (got %d chars)", len(comp.gotExisting))
+	}
+	if out.AutoPatched != 1 || !strings.Contains(book.patches["appendix-c-partner-rails"], "Section 4 target: Q1 2027 launch.") {
+		t.Fatalf("expected surgical update inside Section 4, got out=%+v", out)
+	}
+}
+
+type tocGroundingBook struct {
+	fakeBookClient
+	tocJSON     string
+	searchReply string
+}
+
+func (b *tocGroundingBook) TableOfContents(_ context.Context) (string, error) {
+	return b.tocJSON, nil
+}
+
+func (b *tocGroundingBook) Search(_ context.Context, _ string) (string, error) {
+	return b.searchReply, nil
+}
+
+type capturingCompileReqCompiler struct {
+	gotReq CompileKnowledgeRequest
+}
+
+func (c *capturingCompileReqCompiler) CompileKnowledge(_ context.Context, req CompileKnowledgeRequest) (CompilationResult, error) {
+	c.gotReq = req
+	return CompilationResult{}, nil
+}
+
+func TestExtractCompactTOCAndDirectoryGroundingInCompiler(t *testing.T) {
+	// Build a realistic 30KB+ get_table_of_contents JSON blob where late appendices sit far past byte 4500.
+	type tocEntry struct {
+		Slug        string `json:"slug"`
+		Title       string `json:"title"`
+		PartTitle   string `json:"part_title"`
+		LiveURL     string `json:"live_url"`
+		Permalink   string `json:"permalink_url"`
+		LastUpdated string `json:"last_updated_iso"`
+	}
+	var chapters []tocEntry
+	for i := 1; i <= 35; i++ {
+		slug := fmt.Sprintf("%02d-chapter-topic-%02d", i, i)
+		chapters = append(chapters, tocEntry{
+			Slug:        slug,
+			Title:       fmt.Sprintf("Chapter %d: Topic %d", i, i),
+			PartTitle:   "Part I: Core",
+			LiveURL:     "https://book.example.com/chapters/" + slug + "/" + strings.Repeat("x", 350),
+			Permalink:   "https://book.example.com/chapters/" + slug + "/rev/" + strings.Repeat("a", 350),
+			LastUpdated: "2026-12-17T00:00:00Z",
+		})
+	}
+	chapters = append(chapters,
+		tocEntry{Slug: "appendix-d-team-directory", Title: "Appendix D: Team Directory", PartTitle: "Part V: Reference"},
+		tocEntry{Slug: "appendix-m-adoption", Title: "Appendix M: Agent Adoption", PartTitle: "Part V: Reference"},
+	)
+	summaryMD := "# Summary\n- [Chapter 1: Topic 1](01-chapter-topic-01.md)\n- [Appendix D: Team Directory](appendix-d-team-directory.md)\n- [Appendix M: Agent Adoption](appendix-m-adoption.md)\n"
+	rawTOCBytes, err := json.Marshal(map[string]any{
+		"chapters":         chapters,
+		"summary_markdown": summaryMD,
+	})
+	if err != nil {
+		t.Fatalf("marshal TOC: %v", err)
+	}
+	rawTOC := string(rawTOCBytes)
+	if len(rawTOC) < 25000 {
+		t.Fatalf("expected raw TOC JSON > 25000 bytes, got %d", len(rawTOC))
+	}
+
+	compact := extractCompactTOC(rawTOC)
+	if !strings.Contains(compact, "appendix-m-adoption.md") || len(compact) > 500 {
+		t.Fatalf("extractCompactTOC must return compact summary_markdown with late appendices, got len=%d content=%q", len(compact), compact)
+	}
+	if dirSlug := extractDirectorySlug(rawTOC); dirSlug != "appendix-d-team-directory" {
+		t.Fatalf("expected appendix-d-team-directory, got %q", dirSlug)
+	}
+
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "toc_grounding.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+
+	book := &tocGroundingBook{
+		tocJSON:     rawTOC,
+		searchReply: `{"matches":[{"slug":"appendix-c-rails","snippet":"Acme Retail Hub targets Q1 2027 launch"}]}`,
+		fakeBookClient: fakeBookClient{
+			patches: map[string]string{
+				"appendix-d-team-directory": "# Appendix D: Team Directory\n| **Alice Smith** | Alice Smith, Alice | Acme Corp, VP |",
+			},
+		},
+	}
+	comp := &capturingCompileReqCompiler{}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, GhostBook: book, Compiler: comp})
+	if _, err := orch.CompileAndApply(context.Background(), "meeting_transcript", "mtg-1", 10001, "Acme Retail Hub", "Alice Smith reviewed Q1 2027."); err != nil {
+		t.Fatalf("CompileAndApply: %v", err)
+	}
+	if !strings.Contains(comp.gotReq.BookTOC, "appendix-m-adoption.md") {
+		t.Fatalf("CompileKnowledge BookTOC missing late appendix: %q", comp.gotReq.BookTOC)
+	}
+	if !strings.Contains(comp.gotReq.RelatedBookContext, "Alice Smith") ||
+		!strings.Contains(comp.gotReq.RelatedBookContext, "Acme Retail Hub targets Q1 2027 launch") {
+		t.Fatalf("CompileKnowledge RelatedBookContext missing directory or search hits: %q", comp.gotReq.RelatedBookContext)
+	}
+}
+
+type burstWatcherBook struct {
+	fakeBookClient
+	commits   []ghostbook.CommitSummary
+	diffs     map[string]string
+	inspected []string
+}
+
+func (b *burstWatcherBook) ListRecentChanges(_ context.Context, limit int) ([]ghostbook.CommitSummary, error) {
+	if limit > 0 && len(b.commits) > limit {
+		return b.commits[:limit], nil
+	}
+	return b.commits, nil
+}
+
+func (b *burstWatcherBook) GetCommitDiff(_ context.Context, commitSHA string) (string, error) {
+	b.inspected = append(b.inspected, commitSHA)
+	return b.diffs[commitSHA], nil
+}
+
+func TestBookGuardianDrainsBurstOfSevenCommitsWithoutSkipping(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "guardian_burst.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+
+	// Seed last seen at sha0; 7 new commits arrived (sha7 newest -> sha1 oldest).
+	ctx := context.Background()
+	if err := st.SetRuntimeValue(ctx, "last_seen_book_sha", "sha0"); err != nil {
+		t.Fatalf("SetRuntimeValue: %v", err)
+	}
+	var commits []ghostbook.CommitSummary
+	diffs := make(map[string]string)
+	for i := 7; i >= 1; i-- {
+		sha := fmt.Sprintf("sha%d", i)
+		commits = append(commits, ghostbook.CommitSummary{
+			CommitSHA:     sha,
+			FullSHA:       sha,
+			AuthorName:    "Alice Smith",
+			AuthorEmail:   "alice@example.com",
+			CommitMessage: fmt.Sprintf("Update section %d", i),
+			FilesChanged:  []string{"src/01-overview.md"},
+		})
+		diffs[sha] = fmt.Sprintf("+Updated metric %d", i)
+	}
+	commits = append(commits, ghostbook.CommitSummary{CommitSHA: "sha0", FullSHA: "sha0", AuthorName: "Alice Smith", AuthorEmail: "alice@example.com"})
+
+	book := &burstWatcherBook{commits: commits, diffs: diffs}
+	comp := &fakeCompiler{}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, GhostBook: book, Compiler: comp})
+
+	// Tick 1: processes oldest 5 (sha1..sha5) and advances cursor to sha5 (not sha7).
+	res1, err := orch.RunBookGuardian(ctx)
+	if err != nil {
+		t.Fatalf("RunBookGuardian tick 1: %v", err)
+	}
+	if res1.CommitsInspected != 5 {
+		t.Fatalf("tick 1 expected 5 commits inspected, got %d", res1.CommitsInspected)
+	}
+	if got := strings.Join(book.inspected, ","); got != "sha1,sha2,sha3,sha4,sha5" {
+		t.Fatalf("tick 1 expected chronological sha1..sha5, got %s", got)
+	}
+	cursor1, _, _ := st.GetRuntimeValue(ctx, "last_seen_book_sha")
+	if cursor1 != "sha5" {
+		t.Fatalf("tick 1 cursor expected sha5, got %q", cursor1)
+	}
+
+	// Tick 2: drains remaining 2 (sha6, sha7) and advances cursor to sha7.
+	res2, err := orch.RunBookGuardian(ctx)
+	if err != nil {
+		t.Fatalf("RunBookGuardian tick 2: %v", err)
+	}
+	if res2.CommitsInspected != 2 {
+		t.Fatalf("tick 2 expected 2 commits inspected, got %d", res2.CommitsInspected)
+	}
+	if got := strings.Join(book.inspected, ","); got != "sha1,sha2,sha3,sha4,sha5,sha6,sha7" {
+		t.Fatalf("tick 2 expected all 7 commits in order, got %s", got)
+	}
+	cursor2, _, _ := st.GetRuntimeValue(ctx, "last_seen_book_sha")
+	if cursor2 != "sha7" {
+		t.Fatalf("tick 2 cursor expected sha7, got %q", cursor2)
+	}
+
+	// Tick 3: idle with 0 commits inspected.
+	res3, err := orch.RunBookGuardian(ctx)
+	if err != nil || res3.CommitsInspected != 0 {
+		t.Fatalf("tick 3 expected 0 commits, got %+v err=%v", res3, err)
 	}
 }

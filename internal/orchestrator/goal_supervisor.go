@@ -387,7 +387,7 @@ func (o *Orchestrator) maybePromptAdminForGoal(ctx context.Context, now time.Tim
 	var bookTOC string
 	if o.book != nil {
 		if toc, err := o.book.TableOfContents(ctx); err == nil {
-			bookTOC = truncateRunes(strings.TrimSpace(toc), 1200)
+			bookTOC = truncateRunes(extractCompactTOC(toc), 3500)
 		}
 	}
 	for _, admin := range admins {

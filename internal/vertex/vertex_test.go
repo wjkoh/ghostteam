@@ -762,7 +762,7 @@ func TestCompilerEntityCasingAndDateAnchoringPrompts(t *testing.T) {
 }
 
 func TestCompilerEnforcesSingleOwnerDistillationTicketBanAnd36KWindow(t *testing.T) {
-	var seenSingleOwner, seenTicketBanCompile, seenTicketBanSurgical, seenPast18K bool
+	var seenSingleOwner, seenTicketBanCompile, seenRelatedContext, seenTicketBanSurgical, seenPast18K bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		s := string(raw)
@@ -774,6 +774,9 @@ func TestCompilerEnforcesSingleOwnerDistillationTicketBanAnd36KWindow(t *testing
 			}
 			if strings.Contains(s, "NEVER expose internal ticket or task IDs") {
 				seenTicketBanCompile = true
+			}
+			if strings.Contains(s, "Related Master Book Context") && strings.Contains(s, "Directory: Alice Smith") {
+				seenRelatedContext = true
 			}
 			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"new_chapters\":[],\"book_patches\":[],\"private_notes\":[],\"opinion_conflicts\":[],\"resolved_tickets\":[],\"promoted_tasks\":[],\"new_goals\":[]}"}]}}]}`))
 		case strings.Contains(s, "senior technical editor integrating newly verified field evidence"):
@@ -796,12 +799,13 @@ func TestCompilerEnforcesSingleOwnerDistillationTicketBanAnd36KWindow(t *testing
 	ctx := context.Background()
 
 	if _, err := comp.CompileKnowledge(ctx, orchestrator.CompileKnowledgeRequest{
-		SourceKind: "meeting_transcript",
-		SourceRef:  "mtg-1",
-		Title:      "Partner sync",
-		RawContent: "Alice shared Q1 2027 launch details.",
-	}); err != nil || !seenSingleOwner || !seenTicketBanCompile {
-		t.Fatalf("CompileKnowledge missing rules: singleOwner=%v ticketBan=%v err=%v", seenSingleOwner, seenTicketBanCompile, err)
+		SourceKind:         "meeting_transcript",
+		SourceRef:          "mtg-1",
+		Title:              "Partner sync",
+		RelatedBookContext: "Canonical Team & Partner Directory: Alice Smith",
+		RawContent:         "Alice shared Q1 2027 launch details.",
+	}); err != nil || !seenSingleOwner || !seenTicketBanCompile || !seenRelatedContext {
+		t.Fatalf("CompileKnowledge missing rules: singleOwner=%v ticketBan=%v related=%v err=%v", seenSingleOwner, seenTicketBanCompile, seenRelatedContext, err)
 	}
 
 	longExisting := strings.Repeat("Acme chapter prose line with verified metrics. ", 450) + "SECTION_FOUR_TAIL_MARKER"

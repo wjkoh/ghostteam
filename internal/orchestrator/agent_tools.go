@@ -128,6 +128,24 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 		},
 	}
 
+	if o.scout != nil {
+		tools = append(tools, AgentToolSpec{
+			Name:        "lookup_public_registry",
+			Description: "Query free public financial and regulatory registries (sec for US SEC EDGAR Form D/filings, mas for Singapore MAS Financial Institutions Directory, acra for Singapore ACRA business registry, ofac for US Treasury OFAC sanctions).",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"provider": map[string]any{
+						"type":        "STRING",
+						"enum":        []string{scout.ProviderSEC, scout.ProviderMAS, scout.ProviderACRA, scout.ProviderOFAC},
+						"description": "Public registry provider to query",
+					},
+					"query": map[string]any{"type": "STRING", "description": "Entity, fund, or institution name to verify"},
+				},
+				"required": []string{"provider", "query"},
+			},
+		})
+	}
 	if o.scout != nil && o.scout.BrightDataEnabled() {
 		tools = append(tools, AgentToolSpec{
 			Name:        "search_web_brightdata",
@@ -380,6 +398,29 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		snap.RecentLogs = nil
 		return map[string]any{"telemetry": snap}, nil
 
+	case "lookup_public_registry":
+		if o.scout == nil {
+			return map[string]any{"error": "scout registry lookups not enabled"}, nil
+		}
+		provider := strings.ToLower(strArg("provider"))
+		switch provider {
+		case scout.ProviderSEC, scout.ProviderMAS, scout.ProviderACRA, scout.ProviderOFAC:
+		default:
+			return map[string]any{"error": "provider must be one of sec, mas, acra, or ofac"}, nil
+		}
+		q := strArg("query")
+		if q == "" {
+			return map[string]any{"error": "query is required"}, nil
+		}
+		dossier, err := o.scout.PrecheckAndEnrich(ctx, q, []string{provider})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"provider": provider,
+			"findings": dossier.Findings,
+		}, nil
+
 	case "search_web_brightdata":
 		if o.scout == nil || !o.scout.BrightDataEnabled() {
 			return map[string]any{"error": "brightdata search not enabled"}, nil
@@ -572,7 +613,7 @@ func (o *Orchestrator) runGoalWithAgentLoop(ctx context.Context, goal store.Goal
 		return "", 0, nil, false
 	}
 	sysPrompt := "You are the autonomous GhostTeam Research and Execution Agent working a tracked team goal in a bounded multi-turn tool loop. " +
-		"Investigate the goal thoroughly using search_book, read_chapter, list_recent_meetings, list_open_gaps, list_private_notes, search_chat_history, search_web_brightdata, and any configured MCP tools. " +
+		"Investigate the goal thoroughly using search_book, read_chapter, list_recent_meetings, list_open_gaps, list_private_notes, search_chat_history, lookup_public_registry, search_web_brightdata, and any configured MCP tools. " +
 		"You may store early/sensitive findings via save_private_note, launch heavy coding/Playwright checks via dispatch_sandbox_agent when genuinely needed, or queue an approval-gated teammate question via queue_teammate_outreach only when a concrete human binary decision is required. " +
 		"Return a crisp, citation-backed synthesis of verified facts discovered in this cycle so the Knowledge Compiler can decide whether Master Book chapters need updates."
 

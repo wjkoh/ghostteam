@@ -660,7 +660,10 @@ func (o *Orchestrator) transcribeMP3File(ctx context.Context, botID, title strin
 	var toc string
 	if o.book != nil {
 		if t, tErr := o.book.TableOfContents(ctx); tErr == nil {
-			toc = truncateRunes(strings.TrimSpace(t), 2000)
+			toc = truncateRunes(extractCompactTOC(t), 4000)
+			if dir := o.readDirectorySnippet(ctx, t, 2500); dir != "" {
+				toc = strings.TrimSpace(toc + "\n\nCanonical Team & Partner Name Spellings:\n" + dir)
+			}
 		}
 	}
 	req := MeetingAudioRequest{

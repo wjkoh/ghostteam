@@ -6,11 +6,14 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/scout"
 	"github.com/wjkoh/ghostteam/internal/store"
 	"github.com/wjkoh/ghostteam/internal/telemetry"
 )
@@ -165,5 +168,74 @@ func TestDispatchSandboxAgentTelemetryAndGCSTracking(t *testing.T) {
 		"objective": "Nil telemetry success",
 	}); err != nil {
 		t.Fatalf("unexpected error with nil telemetry: %v", err)
+	}
+}
+
+func TestLookupPublicRegistryToolExposedAndFailClosed(t *testing.T) {
+	secSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"hits":{"total":{"value":1},"hits":[{"_source":{"display_names":["Acme Credit Partners LP"],"form":"D"}}]}}`))
+	}))
+	defer secSrv.Close()
+
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "reg.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	sc := scout.New(&fakeBookClient{}, st, scout.Config{SECEndpoint: secSrv.URL})
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Scout:     sc,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	// 1. Exposed even in read-only DM mode.
+	found := false
+	for _, spec := range orch.buildAgentTools(true) {
+		if spec.Name == "lookup_public_registry" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected lookup_public_registry in read-only agent tools when scout is configured")
+	}
+
+	ctx := context.Background()
+	caller := config.User{TelegramID: 10002, DisplayName: "Bob", Tier: config.TierProactivePilot}
+
+	// 2. Valid SEC lookup succeeds at $0.00 spend.
+	res, err := orch.executeAgentTool(ctx, true, caller, "lookup_public_registry", map[string]any{
+		"provider": "sec",
+		"query":    "Acme Credit Partners",
+	})
+	if err != nil {
+		t.Fatalf("lookup_public_registry sec: %v", err)
+	}
+	if res["provider"] != "sec" {
+		t.Fatalf("unexpected provider in response: %+v", res)
+	}
+	findings, ok := res["findings"].([]scout.Finding)
+	if !ok || len(findings) != 1 || findings[0].CostUSD != 0 {
+		t.Fatalf("expected 1 free SEC finding, got %+v", res["findings"])
+	}
+
+	// 3. Disallowed provider (e.g. paid brightdata or unknown) fails closed.
+	badRes, err := orch.executeAgentTool(ctx, true, caller, "lookup_public_registry", map[string]any{
+		"provider": "brightdata",
+		"query":    "Acme Credit Partners",
+	})
+	if err != nil {
+		t.Fatalf("expected error map rather than transport error: %v", err)
+	}
+	if _, hasErr := badRes["error"]; !hasErr {
+		t.Fatalf("expected fail-closed error for non-registry provider, got %+v", badRes)
 	}
 }

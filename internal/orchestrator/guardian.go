@@ -37,7 +37,7 @@ func (o *Orchestrator) RunBookGuardian(ctx context.Context) (GuardianResult, err
 		return res, policy.ErrSystemPaused
 	}
 
-	commits, err := watcher.ListRecentChanges(ctx, 10)
+	commits, err := watcher.ListRecentChanges(ctx, 20)
 	if err != nil || len(commits) == 0 {
 		return res, err
 	}
@@ -62,7 +62,9 @@ func (o *Orchestrator) RunBookGuardian(ctx context.Context) (GuardianResult, err
 		return res, nil
 	}
 
-	// Collect unseen commits oldest-first (capped at 5 per tick).
+	// Collect all unseen commits until lastSeen, reverse to chronological oldest-first,
+	// and process up to 5 per tick while advancing last_seen_book_sha only to the last commit processed
+	// so bursts of 6+ human commits drain completely on subsequent ticks without silent skips.
 	var unseen []ghostbook.CommitSummary
 	for _, c := range commits {
 		sha := strings.TrimSpace(c.FullSHA)
@@ -73,16 +75,30 @@ func (o *Orchestrator) RunBookGuardian(ctx context.Context) (GuardianResult, err
 			break
 		}
 		unseen = append(unseen, c)
-		if len(unseen) >= 5 {
-			break
-		}
 	}
-	// Reverse to process chronologically.
+	if len(unseen) == 0 {
+		_ = o.store.SetRuntimeValue(ctx, "last_seen_book_sha", latestSHA)
+		return res, nil
+	}
+	// Reverse to process chronologically (oldest unseen first).
 	for i, j := 0, len(unseen)-1; i < j; i, j = i+1, j-1 {
 		unseen[i], unseen[j] = unseen[j], unseen[i]
 	}
+	const maxCommitsPerTick = 5
+	batch := unseen
+	if len(batch) > maxCommitsPerTick {
+		batch = batch[:maxCommitsPerTick]
+	}
 
-	for _, c := range unseen {
+	lastProcessedSHA := ""
+	for _, c := range batch {
+		fullOrShort := strings.TrimSpace(c.FullSHA)
+		if fullOrShort == "" {
+			fullOrShort = strings.TrimSpace(c.CommitSHA)
+		}
+		if fullOrShort != "" {
+			lastProcessedSHA = fullOrShort
+		}
 		// Prevent self-editing loops: skip commits authored by this agent.
 		if strings.EqualFold(strings.TrimSpace(c.AuthorEmail), strings.TrimSpace(o.wl.EmailAddress)) ||
 			strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.CommitMessage)), "ghostteam") {
@@ -141,6 +157,10 @@ func (o *Orchestrator) RunBookGuardian(ctx context.Context) (GuardianResult, err
 			shareLink)
 	}
 
-	_ = o.store.SetRuntimeValue(ctx, "last_seen_book_sha", latestSHA)
+	if lastProcessedSHA != "" {
+		_ = o.store.SetRuntimeValue(ctx, "last_seen_book_sha", lastProcessedSHA)
+	} else {
+		_ = o.store.SetRuntimeValue(ctx, "last_seen_book_sha", latestSHA)
+	}
 	return res, nil
 }

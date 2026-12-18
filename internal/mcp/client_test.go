@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMCPRegistryDiscoverAndCall(t *testing.T) {
@@ -118,5 +119,21 @@ func TestMCPStatefulSessionHandshake(t *testing.T) {
 	}
 	if !sawSessionOnList || !sawSessionOnCall {
 		t.Fatalf("expected Mcp-Session-Id sent on list=%v and call=%v", sawSessionOnList, sawSessionOnCall)
+	}
+}
+
+func TestMCPClientDefaultAndClampedTimeout(t *testing.T) {
+	t.Parallel()
+	if got := NewClient(ServerConfig{Name: "bd", URL: "https://mcp.example.com"}).http.Timeout; got != 75*time.Second {
+		t.Fatalf("expected default 75s timeout, got %v", got)
+	}
+	if got := NewClient(ServerConfig{Name: "bd", URL: "https://mcp.example.com", TimeoutSeconds: 90}).http.Timeout; got != 90*time.Second {
+		t.Fatalf("expected custom 90s timeout, got %v", got)
+	}
+	if got := NewClient(ServerConfig{Name: "bd", URL: "https://mcp.example.com", TimeoutSeconds: 1}).http.Timeout; got != 5*time.Second {
+		t.Fatalf("expected clamped 5s min timeout, got %v", got)
+	}
+	if got := NewClient(ServerConfig{Name: "bd", URL: "https://mcp.example.com", TimeoutSeconds: 999}).http.Timeout; got != 180*time.Second {
+		t.Fatalf("expected clamped 180s max timeout, got %v", got)
 	}
 }
