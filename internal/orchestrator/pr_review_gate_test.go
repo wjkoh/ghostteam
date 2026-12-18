@@ -141,8 +141,8 @@ func TestPRReviewGateWaitForCIGeminiAndRecommendApprove(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dispatchAutonomousImprovePR: %v", err)
 	}
-	if !strings.Contains(cr.dispatched[0].PayloadJSON, `\"draft\": false`) {
-		t.Fatalf("expected Ready-for-Review PR (draft: false), got %s", cr.dispatched[0].PayloadJSON)
+	if !strings.Contains(cr.dispatched[0].PayloadJSON, `\"draft\": true`) {
+		t.Fatalf("expected Draft-until-GO PR (draft: true), got %s", cr.dispatched[0].PayloadJSON)
 	}
 	orch.trackCloudRunPRJob(ctx, exec, "acme/ghostteam", "Add telemetry counter", branch, t0)
 	cr.results[exec.ResultGCSURI], _ = json.Marshal(map[string]any{
@@ -690,12 +690,39 @@ func TestPRReviewGatePerPRSpendCapHaltsFurtherAutoDispatches(t *testing.T) {
 
 type fakePRGitHubWithBodyUpdater struct {
 	*fakePRGitHub
-	bodyUpdates []string
+	bodyUpdates   []string
+	readyPromoted []string
+	activeLabels  map[string]bool
+	labelHistory  []string
 }
 
 func (f *fakePRGitHubWithBodyUpdater) UpdatePullRequestBody(_ context.Context, _, _ string, _ int, body string) error {
 	f.bodyUpdates = append(f.bodyUpdates, body)
 	f.snap.Body = body
+	return nil
+}
+
+func (f *fakePRGitHubWithBodyUpdater) MarkPullRequestReady(_ context.Context, _, _ string, _ int, nodeID string) error {
+	f.readyPromoted = append(f.readyPromoted, nodeID)
+	f.snap.Draft = false
+	return nil
+}
+
+func (f *fakePRGitHubWithBodyUpdater) AddIssueLabels(_ context.Context, _, _ string, _ int, labels []string) error {
+	if f.activeLabels == nil {
+		f.activeLabels = make(map[string]bool)
+	}
+	for _, l := range labels {
+		f.activeLabels[l] = true
+		f.labelHistory = append(f.labelHistory, "+"+l)
+	}
+	return nil
+}
+
+func (f *fakePRGitHubWithBodyUpdater) RemoveIssueLabel(_ context.Context, _, _ string, _ int, label string) error {
+	if f.activeLabels != nil {
+		delete(f.activeLabels, label)
+	}
 	return nil
 }
 
@@ -881,41 +908,173 @@ func TestPRReviewGateMaintainsLiveStatusBlockAcrossLifecycle(t *testing.T) {
 	if !orch.EnqueuePRForReview(ctx, "acme/ghostteam", gh.snap.Title, gh.snap.HeadRef, gh.snap.URL, "task-42", "summary", t0) {
 		t.Fatalf("EnqueuePRForReview failed")
 	}
+	if len(gh.bodyUpdates) != 1 || !strings.Contains(gh.snap.Body, "> [!WARNING]") || !strings.Contains(gh.snap.Body, "Pending CI and 3-Persona Review") {
+		t.Fatalf("expected initial enqueue status block with WARNING banner, got updates=%d body:\n%s", len(gh.bodyUpdates), gh.snap.Body)
+	}
 
-	// Round 1: request_fix -> status block prepended with Fix Round 1 and commit aaaaaaa.
+	// Round 1: request_fix -> status block updated with Fix Round 1 and commit aaaaaaa.
 	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(2*time.Minute)); n != 1 {
 		t.Fatalf("expected 1 processed PR in round 1, got %d", n)
 	}
-	if len(gh.bodyUpdates) != 1 {
-		t.Fatalf("expected 1 PR body update after round 1, got %d", len(gh.bodyUpdates))
+	if len(gh.bodyUpdates) != 2 {
+		t.Fatalf("expected 2 PR body updates after round 1, got %d", len(gh.bodyUpdates))
 	}
-	if !strings.Contains(gh.snap.Body, "Fix Round 1 of 2 Dispatched") || !strings.Contains(gh.snap.Body, "`aaaaaaa`") {
+	if !strings.Contains(gh.snap.Body, "Fix Round 1 of 2 Dispatched") || !strings.Contains(gh.snap.Body, "`aaaaaaa`") || !strings.Contains(gh.snap.Body, "AUTO-FIX IN PROGRESS") {
 		t.Fatalf("unexpected round 1 status block:\n%s", gh.snap.Body)
 	}
 	if !strings.HasSuffix(gh.snap.Body, authorBody) {
 		t.Fatalf("expected author body preserved after round 1:\n%s", gh.snap.Body)
 	}
 
-	// Round 2: new commit bbbbbbb -> recommend_approve replaces status block cleanly.
+	// Round 2: new commit bbbbbbb -> recommend_approve replaces status block cleanly with green GOLD banner.
 	gh.snap.HeadSHA = "bbbbbbb2222222"
 	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(6*time.Minute)); n != 1 {
 		t.Fatalf("expected 1 processed PR in round 2, got %d", n)
 	}
-	if len(gh.bodyUpdates) != 2 {
-		t.Fatalf("expected 2 PR body updates after round 2, got %d", len(gh.bodyUpdates))
+	if len(gh.bodyUpdates) != 3 {
+		t.Fatalf("expected 3 PR body updates after round 2, got %d", len(gh.bodyUpdates))
 	}
-	if !strings.Contains(gh.snap.Body, "GO for Merge (Round 2)") || !strings.Contains(gh.snap.Body, "`bbbbbbb`") {
+	if !strings.Contains(gh.snap.Body, "GO for Merge (Round 2)") || !strings.Contains(gh.snap.Body, "`bbbbbbb`") || !strings.Contains(gh.snap.Body, "> [!TIP]") || !strings.Contains(gh.snap.Body, "GOLD: READY TO MERGE") {
 		t.Fatalf("unexpected round 2 status block:\n%s", gh.snap.Body)
 	}
 	if strings.Count(gh.snap.Body, prStatusBlockStart) != 1 || !strings.HasSuffix(gh.snap.Body, authorBody) {
 		t.Fatalf("expected single status block and preserved author body:\n%s", gh.snap.Body)
 	}
 
-	// Stale close after 7 days updates status block to Closed (Stale after 7d).
+	// Stale close after 7 days updates status block to Closed (Stale after 7d) with red CAUTION banner.
 	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(8*24*time.Hour)); n != 1 {
 		t.Fatalf("expected 1 processed PR on stale close, got %d", n)
 	}
-	if len(gh.bodyUpdates) != 3 || !strings.Contains(gh.snap.Body, "Closed (Stale after 7d)") {
-		t.Fatalf("expected stale-closed status block update, got updates=%d body:\n%s", len(gh.bodyUpdates), gh.snap.Body)
+	if len(gh.bodyUpdates) != 4 || !strings.Contains(gh.snap.Body, "Closed (Stale after 7d)") || !strings.Contains(gh.snap.Body, "> [!CAUTION]") {
+		t.Fatalf("expected stale-closed status block update with CAUTION banner, got updates=%d body:\n%s", len(gh.bodyUpdates), gh.snap.Body)
+	}
+}
+
+func TestPRReviewGateDraftUntilGOAndWorkflowLabels(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.PRReviewers = []string{"alice"}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "pr_draft_until_go.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	t0 := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	gh := &fakePRGitHubWithBodyUpdater{
+		fakePRGitHub: &fakePRGitHub{
+			snap: builder.PRSnapshot{
+				NodeID:    "PR_kwDOdraft99",
+				Owner:     "acme",
+				Repo:      "ghostteam",
+				Number:    99,
+				URL:       "https://github.com/acme/ghostteam/pull/99",
+				Title:     "Promote Draft PR only on GO",
+				Body:      "## 1. Why\nReduce premature merge risk.",
+				State:     "open",
+				Draft:     true,
+				Author:    "acme-agent-team[bot]",
+				HeadRef:   "agent/pr-99",
+				HeadSHA:   "1111111aaaa",
+				CIStatus:  "success",
+				CISummary: "test: success",
+			},
+		},
+	}
+	panel := &fakePRReviewPanel{
+		results: []PRDiffReviewResult{
+			{
+				Reviews: []PRPersonaVerdict{
+					{Persona: "architect_security", Score: 0.70, Verdict: "request_changes", Findings: "Missing bounds check."},
+					{Persona: "simplicity_roi", Score: 0.88, Verdict: "approve", Findings: "Clean."},
+					{Persona: "product_operator", Score: 0.86, Verdict: "approve", Findings: "Clear."},
+				},
+				Decision:        "request_fix",
+				Summary:         "Add bounds check.",
+				FixInstructions: "Add bounds check.",
+			},
+			{
+				Reviews: []PRPersonaVerdict{
+					{Persona: "architect_security", Score: 0.94, Verdict: "approve", Findings: "Bounds check verified."},
+					{Persona: "simplicity_roi", Score: 0.92, Verdict: "approve", Findings: "Focused."},
+					{Persona: "product_operator", Score: 0.93, Verdict: "approve", Findings: "Ready."},
+				},
+				Decision: "recommend_approve",
+				Summary:  "All checks passed.",
+			},
+		},
+	}
+	cr := &fakeCloudRunFeedbackAndBackup{results: make(map[string][]byte)}
+	orch := New(Dependencies{
+		Whitelist:  wl,
+		Store:      st,
+		Policy:     policy.New(wl, st),
+		Telegram:   &fakeTG{pol: policy.New(wl, st), store: st},
+		CloudRun:   cr,
+		PRGitHub:   gh,
+		PRReviewer: panel,
+	})
+	ctx := context.Background()
+
+	// 1. Enqueue Draft PR -> ai-reviewing label applied, human reviewer notification deferred while Draft.
+	if !orch.EnqueuePRForReview(ctx, "acme/ghostteam", gh.snap.Title, gh.snap.HeadRef, gh.snap.URL, "task-99", "summary", t0) {
+		t.Fatalf("EnqueuePRForReview failed")
+	}
+	if len(gh.requested) != 0 {
+		t.Fatalf("expected human reviewer request deferred while PR is Draft, got %+v", gh.requested)
+	}
+	if !gh.activeLabels[prStatusLabelReviewing] || gh.activeLabels[prStatusLabelReady] {
+		t.Fatalf("expected only ai-reviewing label on enqueue, got %+v", gh.activeLabels)
+	}
+
+	// 2. Round 1 request_fix -> stays Draft, swaps label to ai-fixing, Coordinator comment shows amber WARNING cue.
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(2*time.Minute)); n != 1 {
+		t.Fatalf("expected round 1 processed, got %d", n)
+	}
+	if !gh.snap.Draft || len(gh.readyPromoted) != 0 || len(gh.requested) != 0 {
+		t.Fatalf("expected PR to stay Draft with no reviewer ping during fix round, draft=%v promoted=%v req=%v", gh.snap.Draft, gh.readyPromoted, gh.requested)
+	}
+	if !gh.activeLabels[prStatusLabelFixing] || gh.activeLabels[prStatusLabelReviewing] || gh.activeLabels[prStatusLabelReady] {
+		t.Fatalf("expected only ai-fixing label during fix round, got %+v", gh.activeLabels)
+	}
+	lastCoordR1 := gh.comments[len(gh.comments)-1]
+	if !strings.Contains(lastCoordR1, "> [!WARNING]") || !strings.Contains(lastCoordR1, "DO NOT MERGE YET: AUTO-FIX IN PROGRESS") {
+		t.Fatalf("expected amber WARNING visual cue in Round 1 coordinator comment, got:\n%s", lastCoordR1)
+	}
+
+	// 3. Round 2 GO -> promotes Draft PR to Ready for Review, requests alice, swaps label to ready-to-merge, posts green TIP cue.
+	gh.snap.HeadSHA = "2222222bbbb"
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(6*time.Minute)); n != 1 {
+		t.Fatalf("expected round 2 GO processed, got %d", n)
+	}
+	if gh.snap.Draft || len(gh.readyPromoted) != 1 || gh.readyPromoted[0] != "PR_kwDOdraft99" {
+		t.Fatalf("expected Draft PR promoted via GraphQL on GO, draft=%v promoted=%v", gh.snap.Draft, gh.readyPromoted)
+	}
+	if len(gh.requested) != 1 || len(gh.requested[0]) != 1 || gh.requested[0][0] != "alice" {
+		t.Fatalf("expected alice requested as reviewer on GO promotion, got %+v", gh.requested)
+	}
+	if !gh.activeLabels[prStatusLabelReady] || gh.activeLabels[prStatusLabelFixing] || gh.activeLabels[prStatusLabelReviewing] {
+		t.Fatalf("expected only ready-to-merge label on GO, got %+v", gh.activeLabels)
+	}
+	lastCoordR2 := gh.comments[len(gh.comments)-1]
+	if !strings.Contains(lastCoordR2, "> [!TIP]") || !strings.Contains(lastCoordR2, "GOLD: READY TO MERGE") {
+		t.Fatalf("expected green TIP GOLD visual cue in Round 2 coordinator comment, got:\n%s", lastCoordR2)
+	}
+
+	// 4. Merging the PR clears all GhostTeam workflow labels cleanly.
+	gh.snap.State = "closed"
+	gh.snap.Merged = true
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(10*time.Minute)); n != 1 {
+		t.Fatalf("expected merged PR reconciliation, got %d", n)
+	}
+	if len(gh.activeLabels) != 0 {
+		t.Fatalf("expected all PR workflow labels cleared on merge, got %+v", gh.activeLabels)
 	}
 }

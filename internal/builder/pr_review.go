@@ -44,6 +44,7 @@ type PRSnapshot struct {
 	Owner          string
 	Repo           string
 	Number         int
+	NodeID         string
 	URL            string
 	Title          string
 	Body           string
@@ -126,6 +127,7 @@ func (c *PRReviewClient) GetPullRequest(ctx context.Context, owner, repo string,
 	}
 	var prResp struct {
 		Number         int       `json:"number"`
+		NodeID         string    `json:"node_id"`
 		HTMLURL        string    `json:"html_url"`
 		Title          string    `json:"title"`
 		Body           string    `json:"body"`
@@ -149,6 +151,7 @@ func (c *PRReviewClient) GetPullRequest(ctx context.Context, owner, repo string,
 		Owner:          owner,
 		Repo:           repo,
 		Number:         prResp.Number,
+		NodeID:         strings.TrimSpace(prResp.NodeID),
 		URL:            strings.TrimSpace(prResp.HTMLURL),
 		Title:          strings.TrimSpace(prResp.Title),
 		Body:           prResp.Body,
@@ -263,6 +266,61 @@ func (c *PRReviewClient) UpdatePullRequestBody(ctx context.Context, owner, repo 
 	}
 	if status < 200 || status >= 300 {
 		return fmt.Errorf("github update PR body %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
+// MarkPullRequestReady promotes a Draft GitHub Pull Request to Ready for Review via GitHub GraphQL.
+func (c *PRReviewClient) MarkPullRequestReady(ctx context.Context, owner, repo string, number int, nodeID string) error {
+	if !c.Enabled() {
+		return ErrNotConfigured
+	}
+	id := strings.TrimSpace(nodeID)
+	if id == "" {
+		prURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", c.apiBase, owner, repo, number)
+		status, raw, err := c.do(ctx, http.MethodGet, prURL, "application/vnd.github+json", nil, 128<<10)
+		if err != nil {
+			return err
+		}
+		if status < 200 || status >= 300 {
+			return fmt.Errorf("github fetch PR node_id %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
+		}
+		var prResp struct {
+			NodeID string `json:"node_id"`
+			Draft  bool   `json:"draft"`
+		}
+		if err := json.Unmarshal(raw, &prResp); err != nil {
+			return fmt.Errorf("decode PR node_id %s/%s#%d: %w", owner, repo, number, err)
+		}
+		if !prResp.Draft {
+			return nil
+		}
+		id = strings.TrimSpace(prResp.NodeID)
+	}
+	if id == "" {
+		return fmt.Errorf("missing GraphQL node_id for %s/%s#%d", owner, repo, number)
+	}
+	gqlURL := strings.TrimRight(c.apiBase, "/") + "/graphql"
+	payload := map[string]any{
+		"query": `mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }`,
+		"variables": map[string]any{
+			"id": id,
+		},
+	}
+	status, raw, err := c.do(ctx, http.MethodPost, gqlURL, "application/json", payload, 64<<10)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("github mark PR ready %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
+	}
+	var gqlResp struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if json.Unmarshal(raw, &gqlResp) == nil && len(gqlResp.Errors) > 0 {
+		return fmt.Errorf("github graphql mark PR ready %s/%s#%d: %s", owner, repo, number, strings.TrimSpace(gqlResp.Errors[0].Message))
 	}
 	return nil
 }

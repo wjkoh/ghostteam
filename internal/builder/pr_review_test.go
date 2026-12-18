@@ -208,3 +208,83 @@ func TestPRReviewClientUpdatePullRequestBody(t *testing.T) {
 		t.Fatalf("expected ErrNotConfigured when client is disabled")
 	}
 }
+
+func TestPRReviewClientMarkPullRequestReady(t *testing.T) {
+	var seenNodeIDs []string
+	returnGQLError := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/ghostteam/pulls/21":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"node_id":  "PR_kwDOtest21",
+				"number":   21,
+				"html_url": "https://github.com/acme/ghostteam/pull/21",
+				"title":    "Draft PR",
+				"state":    "open",
+				"draft":    true,
+				"head":     map[string]any{"ref": "agent/pr-21", "sha": "sha21"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			var req struct {
+				Query     string         `json:"query"`
+				Variables map[string]any `json:"variables"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if !strings.Contains(req.Query, "markPullRequestReadyForReview") {
+				http.Error(w, "unexpected graphql query", http.StatusBadRequest)
+				return
+			}
+			if id, ok := req.Variables["id"].(string); ok {
+				seenNodeIDs = append(seenNodeIDs, id)
+			}
+			if returnGQLError {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"errors": []map[string]any{{"message": "Pull request is not a draft"}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"markPullRequestReadyForReview": map[string]any{
+						"pullRequest": map[string]any{"isDraft": false},
+					},
+				},
+			})
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	client := NewPRReviewClient("gh-tok", srv.URL)
+	ctx := context.Background()
+
+	snap, err := client.GetPullRequest(ctx, "acme", "ghostteam", 21)
+	if err != nil {
+		t.Fatalf("GetPullRequest: %v", err)
+	}
+	if snap.NodeID != "PR_kwDOtest21" || !snap.Draft {
+		t.Fatalf("expected Draft=true and NodeID=PR_kwDOtest21, got draft=%v nodeID=%q", snap.Draft, snap.NodeID)
+	}
+
+	// Direct promotion with explicit node_id.
+	if err := client.MarkPullRequestReady(ctx, "acme", "ghostteam", 21, snap.NodeID); err != nil {
+		t.Fatalf("MarkPullRequestReady explicit node_id: %v", err)
+	}
+	// Fallback promotion fetching node_id via GET /pulls/21.
+	if err := client.MarkPullRequestReady(ctx, "acme", "ghostteam", 21, ""); err != nil {
+		t.Fatalf("MarkPullRequestReady auto-fetched node_id: %v", err)
+	}
+	if len(seenNodeIDs) != 2 || seenNodeIDs[0] != "PR_kwDOtest21" || seenNodeIDs[1] != "PR_kwDOtest21" {
+		t.Fatalf("expected 2 GraphQL promotions for PR_kwDOtest21, got %v", seenNodeIDs)
+	}
+
+	// GraphQL errors array returns a descriptive error.
+	returnGQLError = true
+	if err := client.MarkPullRequestReady(ctx, "acme", "ghostteam", 21, "PR_kwDOtest21"); err == nil || !strings.Contains(err.Error(), "not a draft") {
+		t.Fatalf("expected GraphQL error to propagate, got %v", err)
+	}
+}

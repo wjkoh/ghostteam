@@ -612,7 +612,7 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 			"2) Create feature branch %s (NEVER commit or push to main, NEVER merge).\n"+
 			"3) Implement the approved change cleanly with full unit tests and zero real PII, emails, tokens, or organization names.\n"+
 			"4) Run full repository verification and verify green.\n"+
-			"5) Push branch %s and open a Ready-for-Review GitHub Pull Request (\"draft\": false via GitHub REST API POST https://api.github.com/repos/%s/pulls using Authorization: Bearer ${GITHUB_TOKEN}) so GitHub Actions CI and Gemini Code Assist run immediately.\n"+
+			"5) Push branch %s and open a Draft GitHub Pull Request (\"draft\": true via GitHub REST API POST https://api.github.com/repos/%s/pulls using Authorization: Bearer ${GITHUB_TOKEN}) so GitHub Actions CI runs while GhostTeam completes blind review and auto-promotes to Ready for Review on GO.\n"+
 			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.%s\n\n%s",
 		repo, strings.TrimSpace(apr.Body), repo, branchName, branchName, repo, repo, issueCloseNote, o.prAuthorshipAndBodyRules(),
 	)
@@ -699,7 +699,7 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 		issueCloseNote = fmt.Sprintf("\n7) Include these exact closing lines in the Pull Request body so GitHub links and auto-closes the issue on merge:\n%s\n", closes)
 	}
 	taskPrompt := fmt.Sprintf(
-		"Autonomous multi-persona self-improvement READY-FOR-REVIEW PR for repository https://github.com/%s.git.\n"+
+		"Autonomous multi-persona self-improvement DRAFT PR for repository https://github.com/%s.git.\n"+
 			"Title: %s\n"+
 			"Trigger source: %s\n"+
 			"Evidence: %s\n"+
@@ -710,7 +710,7 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 			"2) Create feature branch %s (NEVER commit or push to main, NEVER merge).\n"+
 			"3) Implement the change cleanly with full unit tests and zero real PII, emails, tokens, or organization names.\n"+
 			"4) Run full repository verification (go vet, go test -race, static build or repo verify scripts) and verify green.\n"+
-			"5) Push branch %s and open a Ready-for-Review GitHub Pull Request (\"draft\": false via GitHub REST API POST https://api.github.com/repos/%s/pulls using Bearer ${GITHUB_TOKEN}) so GitHub Actions CI and Gemini Code Assist run immediately.\n"+
+			"5) Push branch %s and open a Draft GitHub Pull Request (\"draft\": true via GitHub REST API POST https://api.github.com/repos/%s/pulls using Bearer ${GITHUB_TOKEN}) so GitHub Actions CI runs while GhostTeam completes blind review and auto-promotes to Ready for Review on GO.\n"+
 			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.%s\n\n%s",
 		repo, prop.Title, prop.TriggerSource, prop.ProblemEvidence, prop.ProposedChange,
 		eval.MinScore, eval.AvgScore, scorecard, repo, branchName, branchName, repo, repo, issueCloseNote, o.prAuthorshipAndBodyRules(),

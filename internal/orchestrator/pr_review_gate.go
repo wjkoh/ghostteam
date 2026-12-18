@@ -31,7 +31,16 @@ const (
 	prReviewMildDissentMin       = 0.65
 	prStatusBlockStart           = "<!-- ghostteam-pr-status:start -->"
 	prStatusBlockEnd             = "<!-- ghostteam-pr-status:end -->"
+	prStatusLabelReviewing       = "ai-reviewing"
+	prStatusLabelFixing          = "ai-fixing"
+	prStatusLabelReady           = "ready-to-merge"
 )
+
+var allPRWorkflowLabels = []string{
+	prStatusLabelReviewing,
+	prStatusLabelFixing,
+	prStatusLabelReady,
+}
 
 type trackedPRReview struct {
 	Repo                string    `json:"repo"`
@@ -125,6 +134,54 @@ func findStandaloneMarkerLine(s, marker string, from int) (lineStart, lineEnd in
 	return 0, 0, false
 }
 
+func renderPRVisualCue(verdict, ciStatus string) string {
+	ciStep := "⬜ CI"
+	switch strings.ToLower(strings.TrimSpace(ciStatus)) {
+	case "success":
+		ciStep = "✅ CI"
+	case "failure":
+		ciStep = "❌ CI"
+	case "pending":
+		ciStep = "⏳ CI"
+	}
+
+	v := strings.ToLower(strings.TrimSpace(verdict))
+	switch {
+	case strings.Contains(v, "closed") || strings.Contains(v, "rejected"):
+		return fmt.Sprintf(
+			"> [!CAUTION]\n"+
+				"> **🔴 DO NOT MERGE: CLOSED**\n"+
+				"> GhostTeam closed this pull request automatically. Do not merge.\n\n"+
+				"`✅ Build → %s → 🛑 Closed`",
+			ciStep,
+		)
+	case (strings.Contains(v, "go for merge") || strings.Contains(v, "follow-up push verified") || strings.Contains(v, "ready to merge")) && !strings.EqualFold(strings.TrimSpace(ciStatus), "failure"):
+		return fmt.Sprintf(
+			"> [!TIP]\n"+
+				"> **🟢 GOLD: READY TO MERGE**\n"+
+				"> All automated checks and 3-persona reviews passed. Safe for human merge.\n\n"+
+				"`✅ Build → %s → ✅ 3-Persona Review → 🟢 Ready to Merge`",
+			ciStep,
+		)
+	case strings.Contains(v, "fix") || strings.Contains(v, "rebase") || strings.Contains(v, "ci failed"):
+		return fmt.Sprintf(
+			"> [!WARNING]\n"+
+				"> **🟡 DO NOT MERGE YET: AUTO-FIX IN PROGRESS**\n"+
+				"> GhostTeam is applying fixes and re-running CI and review. Wait for the green GOLD banner.\n\n"+
+				"`✅ Build → %s → 🔧 Auto-Fix Running → ⬜ Ready to Merge`",
+			ciStep,
+		)
+	default:
+		return fmt.Sprintf(
+			"> [!WARNING]\n"+
+				"> **🟡 DO NOT MERGE YET: REVIEW IN PROGRESS**\n"+
+				"> Waiting for CI and 3-persona blind review. GhostTeam promotes this PR out of Draft once GOLD.\n\n"+
+				"`✅ Build → %s → ⏳ 3-Persona Review → ⬜ Ready to Merge`",
+			ciStep,
+		)
+	}
+}
+
 // RenderPRStatusBlock formats a deterministic, marker-delimited Merge Status summary block for the top of a PR description.
 func RenderPRStatusBlock(st PRMergeStatus) string {
 	verdict := sanitizeMarkdownTableCell(st.Verdict)
@@ -159,6 +216,7 @@ func RenderPRStatusBlock(st PRMergeStatus) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\n", prStatusBlockStart)
 	fmt.Fprintf(&b, "### GhostTeam Merge Status\n\n")
+	fmt.Fprintf(&b, "%s\n\n", renderPRVisualCue(verdict, st.CIStatus))
 	fmt.Fprintf(&b, "| Field | Value |\n| :--- | :--- |\n")
 	fmt.Fprintf(&b, "| **Verdict** | %s |\n", verdict)
 	if shortSHA != "" {
@@ -223,6 +281,44 @@ func (o *Orchestrator) updatePRStatusBlock(ctx context.Context, item trackedPRRe
 	return updatedBody
 }
 
+func (o *Orchestrator) setPRWorkflowLabel(ctx context.Context, owner, repoName string, prNumber int, activeLabel string) {
+	if o == nil || o.prGitHub == nil || prNumber <= 0 {
+		return
+	}
+	lm, ok := o.prGitHub.(PRLabelManager)
+	if !ok || lm == nil {
+		return
+	}
+	for _, lbl := range allPRWorkflowLabels {
+		if lbl == activeLabel {
+			continue
+		}
+		_ = lm.RemoveIssueLabel(ctx, owner, repoName, prNumber, lbl)
+	}
+	if strings.TrimSpace(activeLabel) != "" {
+		if err := lm.AddIssueLabels(ctx, owner, repoName, prNumber, []string{activeLabel}); err != nil {
+			o.log.Warn("failed adding PR workflow label", "repo", owner+"/"+repoName, "pr", prNumber, "label", activeLabel, "err", err)
+		}
+	}
+}
+
+func (o *Orchestrator) markPRReadyForReview(ctx context.Context, item trackedPRReview, snap *builder.PRSnapshot) bool {
+	if snap == nil || !snap.Draft || o == nil || o.prGitHub == nil {
+		return false
+	}
+	marker, ok := o.prGitHub.(PRReadyMarker)
+	if !ok || marker == nil {
+		return false
+	}
+	if err := marker.MarkPullRequestReady(ctx, item.Owner, item.RepoName, item.PRNumber, snap.NodeID); err != nil {
+		o.log.Warn("failed promoting draft PR to ready for review", "repo", item.Repo, "pr", item.PRNumber, "err", err)
+		return false
+	}
+	snap.Draft = false
+	o.log.Info("promoted draft PR to ready for review", "repo", item.Repo, "pr", item.PRNumber)
+	return true
+}
+
 func (o *Orchestrator) prReviewPanel() PRReviewPanel {
 	if o.prReviewer != nil {
 		return o.prReviewer
@@ -258,11 +354,12 @@ func (o *Orchestrator) EnqueuePRForReview(ctx context.Context, repo, title, bran
 		}
 	}
 
-	// Best-effort reviewer assignment when configured (skips PR author automatically so PAT-authored PRs never 422).
-	if o.prGitHub != nil && len(o.wl.PRReviewers) > 0 {
-		author := ""
-		if snap, err := o.prGitHub.GetPullRequest(ctx, owner, repoName, number); err == nil {
-			author = snap.Author
+	var snap builder.PRSnapshot
+	var hasSnap bool
+	if o.prGitHub != nil {
+		if s, err := o.prGitHub.GetPullRequest(ctx, owner, repoName, number); err == nil {
+			snap = s
+			hasSnap = true
 			if strings.TrimSpace(branch) == "" {
 				branch = snap.HeadRef
 			}
@@ -270,14 +367,21 @@ func (o *Orchestrator) EnqueuePRForReview(ctx context.Context, repo, title, bran
 				title = snap.Title
 			}
 		}
-		if requested, err := o.prGitHub.RequestReviewers(ctx, owner, repoName, number, author, o.wl.PRReviewers); err != nil {
-			o.log.Warn("github request reviewers warning", "repo", canonicalRepo, "pr", number, "err", err)
-		} else if len(requested) > 0 {
-			o.log.Info("requested github PR reviewers", "repo", canonicalRepo, "pr", number, "reviewers", requested)
+		// Defer human reviewer notifications on Draft PRs until GhostTeam promotes the PR to Ready for Review on GO.
+		if len(o.wl.PRReviewers) > 0 && (!hasSnap || !snap.Draft) {
+			author := ""
+			if hasSnap {
+				author = snap.Author
+			}
+			if requested, err := o.prGitHub.RequestReviewers(ctx, owner, repoName, number, author, o.wl.PRReviewers); err != nil {
+				o.log.Warn("github request reviewers warning", "repo", canonicalRepo, "pr", number, "err", err)
+			} else if len(requested) > 0 {
+				o.log.Info("requested github PR reviewers", "repo", canonicalRepo, "pr", number, "reviewers", requested)
+			}
 		}
 	}
 
-	queue = append(queue, trackedPRReview{
+	newItem := trackedPRReview{
 		Repo:         canonicalRepo,
 		Owner:        owner,
 		RepoName:     repoName,
@@ -289,9 +393,21 @@ func (o *Orchestrator) EnqueuePRForReview(ctx context.Context, repo, title, bran
 		Summary:      truncateRunes(strings.TrimSpace(summary), 900),
 		LinkedIssues: mergeUniqueInts(linkedIssues),
 		EnqueuedAt:   now.UTC(),
-	})
+	}
+	queue = append(queue, newItem)
 	if b, err := json.Marshal(queue); err == nil {
 		_ = o.store.SetRuntimeValue(ctx, prReviewGateQueueKey, string(b))
+	}
+
+	o.setPRWorkflowLabel(ctx, owner, repoName, number, prStatusLabelReviewing)
+	if hasSnap {
+		o.updatePRStatusBlock(ctx, newItem, snap, PRMergeStatus{
+			Verdict:   "⏳ Pending CI and 3-Persona Review",
+			HeadSHA:   snap.HeadSHA,
+			CIStatus:  snap.CIStatus,
+			CISummary: snap.CISummary,
+			UpdatedAt: now,
+		})
 	}
 
 	var primaryAdminID int64
@@ -390,6 +506,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 					})
 				}
 				_ = o.store.CancelPendingApprovalsForTicket(ctx, reviewTicket, closeReason)
+				o.setPRWorkflowLabel(ctx, item.Owner, item.RepoName, item.PRNumber, "")
 				o.cleanupPRPreviewIfConfigured(ctx, item.Repo, item.PRNumber)
 				processed++
 				continue
@@ -506,11 +623,21 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 			switch review.Decision {
 			case "recommend_approve":
 				item.EstimatedSpendUSD += prReviewBlindRoundEstUSD
+				wasDraft := snap.Draft
+				o.markPRReadyForReview(ctx, item, &snap)
+				if wasDraft && len(o.wl.PRReviewers) > 0 {
+					if requested, err := o.prGitHub.RequestReviewers(ctx, item.Owner, item.RepoName, item.PRNumber, snap.Author, o.wl.PRReviewers); err != nil {
+						o.log.Warn("github request reviewers on GO warning", "repo", item.Repo, "pr", item.PRNumber, "err", err)
+					} else if len(requested) > 0 {
+						o.log.Info("requested github PR reviewers on GO", "repo", item.Repo, "pr", item.PRNumber, "reviewers", requested)
+					}
+				}
+				o.setPRWorkflowLabel(ctx, item.Owner, item.RepoName, item.PRNumber, prStatusLabelReady)
 				if previewURL, deployed := o.maybeDeployPRPreview(ctx, item, snap, snap.Diff); deployed && strings.TrimSpace(previewURL) != "" {
 					item.PreviewURL = strings.TrimSpace(previewURL)
 				}
 				snap.Body = o.updatePRStatusBlock(ctx, item, snap, PRMergeStatus{
-					Verdict:    fmt.Sprintf("✅ GO for Merge (Round %d)", reviewRound),
+					Verdict:    fmt.Sprintf("🟢 GOLD: GO for Merge (Round %d)", reviewRound),
 					HeadSHA:    snap.HeadSHA,
 					CIStatus:   snap.CIStatus,
 					CISummary:  snap.CISummary,
@@ -543,8 +670,9 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 						item.LastReviewedSHA = snap.HeadSHA
 						item.FixDispatchedAt = now.UTC()
 						item.GeminiNudged = false
+						o.setPRWorkflowLabel(ctx, item.Owner, item.RepoName, item.PRNumber, prStatusLabelFixing)
 						snap.Body = o.updatePRStatusBlock(ctx, item, snap, PRMergeStatus{
-							Verdict:    fmt.Sprintf("🔧 Fix Round %d of %d Dispatched", item.FixRounds, prReviewMaxFixRounds),
+							Verdict:    fmt.Sprintf("🟡 Fix Round %d of %d Dispatched", item.FixRounds, prReviewMaxFixRounds),
 							HeadSHA:    snap.HeadSHA,
 							CIStatus:   snap.CIStatus,
 							CISummary:  snap.CISummary,
@@ -777,8 +905,9 @@ func (o *Orchestrator) rejectAndClosePR(ctx context.Context, item trackedPRRevie
 	if scores == "" {
 		scores = item.LastScores
 	}
+	o.setPRWorkflowLabel(ctx, item.Owner, item.RepoName, item.PRNumber, "")
 	snap.Body = o.updatePRStatusBlock(ctx, item, snap, PRMergeStatus{
-		Verdict:    "🛑 Closed (Agent-Rejected)",
+		Verdict:    "🔴 Closed (Agent-Rejected)",
 		HeadSHA:    snap.HeadSHA,
 		CIStatus:   snap.CIStatus,
 		CISummary:  snap.CISummary,
@@ -883,14 +1012,17 @@ func formatPersonaReviewComment(r PRPersonaVerdict, round int, headSHA string) s
 }
 
 func formatMasterCoordinatorComment(review PRDiffReviewResult, snap builder.PRSnapshot, round, priorFixRounds int) string {
-	var heading string
+	var heading, cueVerdict string
 	switch review.Decision {
 	case "recommend_approve":
 		heading = fmt.Sprintf("### ✅ Master Coordinator, Round %d: GO for Merge", round)
+		cueVerdict = "GO for Merge"
 	case "request_fix":
 		heading = fmt.Sprintf("### 🔧 Master Coordinator, Round %d: Fix Round %d of %d", round, priorFixRounds+1, prReviewMaxFixRounds)
+		cueVerdict = "Fix Round"
 	default:
 		heading = fmt.Sprintf("### 🛑 Master Coordinator, Round %d: Closed", round)
+		cueVerdict = "Closed"
 	}
 	shortSHA := strings.TrimSpace(snap.HeadSHA)
 	if len(shortSHA) > 7 {
@@ -908,6 +1040,7 @@ func formatMasterCoordinatorComment(review PRDiffReviewResult, snap builder.PRSn
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\n\n", heading)
+	fmt.Fprintf(&b, "%s\n\n", renderPRVisualCue(cueVerdict, snap.CIStatus))
 	fmt.Fprintf(&b, "| Check | Result |\n| :--- | :--- |\n")
 	if strings.TrimSpace(review.QuorumLabel) != "" {
 		fmt.Fprintf(&b, "| **Quorum** | %s, min %.2f, avg %.2f |\n", review.QuorumLabel, review.MinScore, review.AvgScore)
@@ -1021,13 +1154,21 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 		if len(shortSHA) > 7 {
 			shortSHA = shortSHA[:7]
 		}
-		_ = o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber,
-			fmt.Sprintf("### ✅ Follow-Up Push Verified\n\nCommit `%s` finished CI with status `%s`. Ready for your review.", shortSHA, snap.CIStatus))
+		followUpVerdict := "🟢 GOLD: Follow-Up Push Verified"
+		followUpComment := fmt.Sprintf("### ✅ Follow-Up Push Verified\n\n%s\n\nCommit `%s` finished CI with status `%s`. Safe to merge.", renderPRVisualCue(followUpVerdict, snap.CIStatus), shortSHA, snap.CIStatus)
+		if strings.EqualFold(strings.TrimSpace(snap.CIStatus), "failure") {
+			followUpVerdict = "🟡 Follow-Up Push CI Failed"
+			followUpComment = fmt.Sprintf("### ⚠️ Follow-Up Push Needs CI Fix\n\n%s\n\nCommit `%s` finished CI with status `%s`. Do not merge yet.", renderPRVisualCue(followUpVerdict, snap.CIStatus), shortSHA, snap.CIStatus)
+			o.setPRWorkflowLabel(ctx, item.Owner, item.RepoName, item.PRNumber, prStatusLabelFixing)
+		} else {
+			o.setPRWorkflowLabel(ctx, item.Owner, item.RepoName, item.PRNumber, prStatusLabelReady)
+		}
+		_ = o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber, followUpComment)
 		if previewURL, deployed := o.maybeDeployPRPreview(ctx, *item, snap, snap.Diff); deployed && strings.TrimSpace(previewURL) != "" {
 			item.PreviewURL = strings.TrimSpace(previewURL)
 		}
 		snap.Body = o.updatePRStatusBlock(ctx, *item, snap, PRMergeStatus{
-			Verdict:    "✅ Follow-Up Push Verified",
+			Verdict:    followUpVerdict,
 			HeadSHA:    snap.HeadSHA,
 			CIStatus:   snap.CIStatus,
 			CISummary:  snap.CISummary,
@@ -1051,8 +1192,9 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 			item.LastReviewedSHA = snap.HeadSHA
 			item.FixDispatchedAt = now.UTC()
 			item.EstimatedSpendUSD += prReviewWorkerDispatchEstUSD
+			o.setPRWorkflowLabel(ctx, item.Owner, item.RepoName, item.PRNumber, prStatusLabelFixing)
 			snap.Body = o.updatePRStatusBlock(ctx, *item, snap, PRMergeStatus{
-				Verdict:    "🔀 Auto-Rebase Dispatched",
+				Verdict:    "🟡 Auto-Rebase Dispatched",
 				HeadSHA:    snap.HeadSHA,
 				CIStatus:   snap.CIStatus,
 				CISummary:  snap.CISummary,
@@ -1086,8 +1228,9 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 			item.LastReviewedSHA = snap.HeadSHA
 			item.FixDispatchedAt = now.UTC()
 			item.EstimatedSpendUSD += prReviewWorkerDispatchEstUSD
+			o.setPRWorkflowLabel(ctx, item.Owner, item.RepoName, item.PRNumber, prStatusLabelFixing)
 			snap.Body = o.updatePRStatusBlock(ctx, *item, snap, PRMergeStatus{
-				Verdict:    fmt.Sprintf("🔧 Human Feedback Fix Round %d Dispatched", item.HumanFixRounds),
+				Verdict:    fmt.Sprintf("🟡 Human Feedback Fix Round %d Dispatched", item.HumanFixRounds),
 				HeadSHA:    snap.HeadSHA,
 				CIStatus:   snap.CIStatus,
 				CISummary:  snap.CISummary,
@@ -1115,8 +1258,9 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 		lastActivity = item.LastHumanFeedbackAt
 	}
 	if !lastActivity.IsZero() && now.Sub(lastActivity) >= prReviewStaleAfter {
+		o.setPRWorkflowLabel(ctx, item.Owner, item.RepoName, item.PRNumber, "")
 		snap.Body = o.updatePRStatusBlock(ctx, *item, snap, PRMergeStatus{
-			Verdict:    "🧹 Closed (Stale after 7d)",
+			Verdict:    "🔴 Closed (Stale after 7d)",
 			HeadSHA:    snap.HeadSHA,
 			CIStatus:   snap.CIStatus,
 			CISummary:  snap.CISummary,

@@ -589,6 +589,21 @@ type PRBodyUpdater interface {
 	UpdatePullRequestBody(ctx context.Context, owner, repo string, number int, body string) error
 }
 
+// PRReadyMarker is an optional extension of PRGitHubClient that promotes a Draft pull request
+// to Ready for Review once GhostTeam's CI and 3-persona blind review gates pass.
+// *builder.PRReviewClient satisfies this interface automatically.
+type PRReadyMarker interface {
+	MarkPullRequestReady(ctx context.Context, owner, repo string, number int, nodeID string) error
+}
+
+// PRLabelManager is an optional extension of PRGitHubClient that manages PR workflow labels
+// (ai-reviewing, ai-fixing, ready-to-merge) via GitHub's issue labels API.
+// *builder.PRReviewClient satisfies this interface automatically.
+type PRLabelManager interface {
+	AddIssueLabels(ctx context.Context, owner, repo string, number int, labels []string) error
+	RemoveIssueLabel(ctx context.Context, owner, repo string, number int, label string) error
+}
+
 // GitHubIssueClient abstracts GitHub REST issue listing, reading, creating, labeling, commenting, and closing.
 // *builder.PRReviewClient satisfies both PRGitHubClient and GitHubIssueClient automatically.
 type GitHubIssueClient interface {
