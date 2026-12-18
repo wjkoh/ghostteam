@@ -485,7 +485,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		logger.Info("web approval dashboard enabled at /")
 	}
 
-	registerMCPAndA2A(mux, wl, st, crRunner, strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")))
+	registerMCPAndA2A(mux, wl, st, crRunner, strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")), orch)
 
 	if workCtx == nil {
 		workCtx = context.Background()
@@ -495,20 +495,25 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	}
 
 	audioIngestToken := config.SecretEnv("GHOSTTEAM_AUDIO_INGEST_TOKEN")
-	requireAudioAuth := func(w http.ResponseWriter, r *http.Request) bool {
-		if audioIngestToken == "" {
-			http.Error(w, "audio ingest disabled", http.StatusNotFound)
-			return false
-		}
+	resolveAudioOwner := func(w http.ResponseWriter, r *http.Request) (int64, bool) {
 		provided := ""
 		if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
 			provided = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 		}
-		if subtle.ConstantTimeCompare([]byte(provided), []byte(audioIngestToken)) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return false
+		if provided != "" {
+			if tokRec, tErr := st.VerifyUserAPIToken(r.Context(), provided, "audio_upload"); tErr == nil {
+				return tokRec.UserID, true
+			}
+			if audioIngestToken != "" && subtle.ConstantTimeCompare([]byte(provided), []byte(audioIngestToken)) == 1 {
+				var ownerID int64
+				if admins := wl.AdminUsers(); len(admins) > 0 {
+					ownerID = admins[0].TelegramID
+				}
+				return ownerID, true
+			}
 		}
-		return true
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return 0, false
 	}
 
 	mux.HandleFunc("/api/audio/check", func(w http.ResponseWriter, r *http.Request) {
@@ -516,7 +521,8 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !requireAudioAuth(w, r) {
+		ownerUserID, ok := resolveAudioOwner(w, r)
+		if !ok {
 			return
 		}
 		var req audiowatch.CheckRequest
@@ -524,7 +530,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 			http.Error(w, "invalid json payload", http.StatusBadRequest)
 			return
 		}
-		dec, err := orch.CheckLocalAudio(r.Context(), req)
+		dec, err := orch.CheckLocalAudioForUser(r.Context(), ownerUserID, req)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -538,7 +544,8 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !requireAudioAuth(w, r) {
+		ownerUserID, ok := resolveAudioOwner(w, r)
+		if !ok {
 			return
 		}
 		sha := strings.ToLower(strings.TrimSpace(r.Header.Get(audiowatch.HeaderAudioSHA256)))
@@ -549,7 +556,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		durSec, _ := strconv.Atoi(strings.TrimSpace(r.Header.Get(audiowatch.HeaderDurationSec)))
 		manual := strings.EqualFold(strings.TrimSpace(r.Header.Get(audiowatch.HeaderManual)), "true")
 
-		resolvedMode, resolvedUID, vErr := orch.ValidateLocalAudioUpload(r.Context(), sha, reqMode, reqUID, manual)
+		resolvedMode, resolvedUID, vErr := orch.ValidateLocalAudioUploadForUser(r.Context(), ownerUserID, sha, reqMode, reqUID, manual)
 		if vErr != nil {
 			http.Error(w, vErr.Error(), http.StatusForbidden)
 			return
@@ -590,6 +597,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 			AudioPath:   tmpPath,
 			AudioBytes:  written,
 			Manual:      manual,
+			OwnerUserID: ownerUserID,
 		}
 		startWorker(func() {
 			jobCtx, cancel := context.WithTimeout(workCtx, 10*time.Minute)

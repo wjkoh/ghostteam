@@ -171,6 +171,9 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 		if strings.HasPrefix(text, "/improve") {
 			return o.handleSelfImproveCommand(ctx, user, text)
 		}
+		if strings.HasPrefix(text, "/dev") {
+			return o.handleDevCommand(ctx, user, text)
+		}
 	}
 
 	if strings.HasPrefix(text, "/start") || strings.HasPrefix(text, "/help") {

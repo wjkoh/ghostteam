@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -337,6 +338,60 @@ func (s *Store) ListRecentMeetingArtifacts(ctx context.Context, limit int) ([]Me
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// ListUnpurgedMeetingArtifacts returns meeting artifacts that still retain raw audio or unpurged personal transcripts.
+func (s *Store) ListUnpurgedMeetingArtifacts(ctx context.Context, limit int) ([]MeetingArtifact, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at
+		FROM meeting_artifacts
+		WHERE raw_purged_at = '' AND (audio_path != '' OR visibility = 'uploader_only')
+		ORDER BY created_at ASC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []MeetingArtifact
+	for rows.Next() {
+		var a MeetingArtifact
+		var chatRaw, partRaw, attRaw, createdRaw, updatedRaw string
+		var ccInt int
+		if err := rows.Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &a.SourceKind, &a.OwnerUserID, &attRaw, &a.Visibility, &a.RawExpiresAt, &a.RawPurgedAt, &a.ExportedAt, &createdRaw, &updatedRaw); err != nil {
+			return nil, err
+		}
+		a.ConflictChecked = ccInt == 1
+		_ = json.Unmarshal([]byte(chatRaw), &a.ChatMessages)
+		_ = json.Unmarshal([]byte(partRaw), &a.Participants)
+		_ = json.Unmarshal([]byte(attRaw), &a.AttendeeEmails)
+		a.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+		a.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// MarkMeetingArtifactRawPurged clears raw audio metadata and optionally scrubs the raw transcript once TTL expires.
+func (s *Store) MarkMeetingArtifactRawPurged(ctx context.Context, botID string, now time.Time, scrubTranscript bool) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ts := now.UTC().Format(time.RFC3339)
+	if scrubTranscript {
+		_, err := s.db.ExecContext(ctx, `
+			UPDATE meeting_artifacts
+			SET audio_path='', audio_bytes=0, transcript='', raw_purged_at=?, updated_at=?
+			WHERE bot_id=?`, ts, ts, strings.TrimSpace(botID))
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE meeting_artifacts
+		SET audio_path='', audio_bytes=0, raw_purged_at=?, updated_at=?
+		WHERE bot_id=?`, ts, ts, strings.TrimSpace(botID))
+	return err
 }
 
 func mergeChatMessages(existing, incoming []MeetingChatMessage) []MeetingChatMessage {

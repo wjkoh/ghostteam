@@ -702,6 +702,7 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 
 type trackedWorkerJob struct {
 	TaskID       string    `json:"task_id"`
+	DevTaskID    string    `json:"dev_task_id,omitempty"`
 	Repo         string    `json:"repo"`
 	Title        string    `json:"title"`
 	Branch       string    `json:"branch"`
@@ -710,6 +711,10 @@ type trackedWorkerJob struct {
 }
 
 func (o *Orchestrator) trackCloudRunPRJob(ctx context.Context, exec cloudrun.Execution, repo, title, branch string, now time.Time) {
+	o.trackCloudRunPRJobWithDevTask(ctx, exec, repo, title, branch, "", now)
+}
+
+func (o *Orchestrator) trackCloudRunPRJobWithDevTask(ctx context.Context, exec cloudrun.Execution, repo, title, branch, devTaskID string, now time.Time) {
 	if strings.TrimSpace(exec.ResultGCSURI) == "" || strings.TrimSpace(exec.TaskID) == "" {
 		return
 	}
@@ -724,6 +729,7 @@ func (o *Orchestrator) trackCloudRunPRJob(ctx context.Context, exec cloudrun.Exe
 	}
 	jobs = append(jobs, trackedWorkerJob{
 		TaskID:       exec.TaskID,
+		DevTaskID:    strings.TrimSpace(devTaskID),
 		Repo:         strings.TrimSpace(repo),
 		Title:        strings.TrimSpace(title),
 		Branch:       strings.TrimSpace(branch),
@@ -771,6 +777,13 @@ func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Tim
 		if rErr != nil {
 			if errors.Is(rErr, os.ErrNotExist) {
 				if !job.DispatchedAt.IsZero() && now.Sub(job.DispatchedAt) > 2*time.Hour {
+					if job.DevTaskID != "" {
+						_, _ = o.store.UpdateDevTask(ctx, store.DevTask{
+							ID:      job.DevTaskID,
+							Status:  "failed",
+							Summary: "Worker timed out after 2 hours without publishing a result.",
+						})
+					}
 					o.notifyAdminsHTML(ctx, fmt.Sprintf(
 						"<b>PR Worker Timed Out</b>\n\n<code>%s</code>\n• <b>%s</b>\n• Task <code>%s</code> did not publish a GCS result within 2 hours.",
 						html.EscapeString(job.Repo), html.EscapeString(job.Title), html.EscapeString(job.TaskID),
@@ -860,6 +873,18 @@ func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Tim
 					})
 				}
 			}
+		}
+		if job.DevTaskID != "" {
+			devStatus := "completed"
+			if strings.EqualFold(status, "error") || strings.EqualFold(status, "failed") {
+				devStatus = "failed"
+			}
+			_, _ = o.store.UpdateDevTask(ctx, store.DevTask{
+				ID:      job.DevTaskID,
+				Status:  devStatus,
+				PRURL:   prURL,
+				Summary: truncateRunes(summary, 900),
+			})
 		}
 		o.notifyAdminsHTML(ctx, msg.String())
 		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{

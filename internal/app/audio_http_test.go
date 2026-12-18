@@ -116,5 +116,34 @@ func TestAudioIngestEndpoints_AuthCheckAndStreamedUpload(t *testing.T) {
 	if upResp.StatusCode != http.StatusAccepted || upOut.Status != "accepted" || upOut.SHA256 != sha {
 		t.Fatalf("expected 202 accepted, status=%d out=%+v", upResp.StatusCode, upOut)
 	}
+
+	// 5. Per-user scoped audio_upload token authenticates independently and binds immutable owner_user_id.
+	bobTok, _, err := rt.Store.MintUserAPIToken(context.Background(), 10002, "bob-laptop", []string{"audio_upload"})
+	if err != nil {
+		t.Fatalf("MintUserAPIToken: %v", err)
+	}
+	bobSHA := "11112222333344445555666677778888"
+	bobCheckBody, _ := json.Marshal(audiowatch.CheckRequest{
+		SHA256:      bobSHA,
+		StartUTC:    time.Date(2026, 12, 18, 19, 0, 0, 0, time.UTC),
+		EndUTC:      time.Date(2026, 12, 18, 19, 20, 0, 0, time.UTC),
+		DurationSec: 1200,
+		Device:      "bob-laptop",
+	})
+	bobChkReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/audio/check", bytes.NewReader(bobCheckBody))
+	bobChkReq.Header.Set("Authorization", "Bearer "+bobTok)
+	bobChkReq.Header.Set("Content-Type", "application/json")
+	bobChkResp, err := http.DefaultClient.Do(bobChkReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bobChkResp.Body.Close()
+	if bobChkResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for Bob scoped audio_upload token, got %d", bobChkResp.StatusCode)
+	}
+	ing, err := rt.Store.GetAudioIngest(context.Background(), bobSHA)
+	if err != nil || ing.OwnerUserID != 10002 || ing.Visibility != "uploader_only" {
+		t.Fatalf("expected Bob audio ingest bound to owner 10002 uploader_only, got %+v err=%v", ing, err)
+	}
 	wg.Wait()
 }

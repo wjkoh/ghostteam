@@ -59,6 +59,7 @@ func NewDashboard(token string, wl *config.Whitelist, st *store.Store, orch *orc
 func (d *Dashboard) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/", d.handleIndex)
 	mux.HandleFunc("/approvals/decide", d.handleDecide)
+	mux.HandleFunc("/dev-tasks/submit", d.handleSubmitDevTask)
 	mux.HandleFunc("/runtime/pause", d.handlePause)
 	mux.HandleFunc("/api/telemetry", d.handleTelemetry)
 	mux.HandleFunc("/api/meetings/debrief", d.handleMeetingDebrief)
@@ -336,6 +337,16 @@ type activityView struct {
 	TimeLabel  string
 }
 
+type devTaskView struct {
+	ID           string
+	Repo         string
+	Objective    string
+	Status       string
+	PRURL        string
+	Summary      string
+	UpdatedLabel string
+}
+
 type dashboardData struct {
 	TeamID            string
 	GhostbookURL      string
@@ -343,6 +354,8 @@ type dashboardData struct {
 	Metrics           store.Metrics
 	Pending           []approvalView
 	ApprovalGroups    []config.GroupChat
+	SelfImproveRepos  []string
+	DevTasks          []devTaskView
 	GroupOnlyOutreach bool
 	Goals             []goalView
 	Activity          []activityView
@@ -470,6 +483,19 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	llmUsage, _ := d.store.LLMUsageSummary(ctx, time.Now().UTC(), 7)
+	devTasksRaw, _ := d.store.ListDevTasks(ctx, adminID, 10)
+	devTasks := make([]devTaskView, 0, len(devTasksRaw))
+	for _, dt := range devTasksRaw {
+		devTasks = append(devTasks, devTaskView{
+			ID:           dt.ID,
+			Repo:         dt.Repo,
+			Objective:    clipRunes(dt.Objective, 180),
+			Status:       dt.Status,
+			PRURL:        dt.PRURL,
+			Summary:      clipRunes(dt.Summary, 180),
+			UpdatedLabel: dt.UpdatedAt.In(loc).Format("Jan 02, 3:04 PM MST"),
+		})
+	}
 	data := dashboardData{
 		TeamID:            d.wl.TeamID,
 		GhostbookURL:      d.wl.GhostbookURL,
@@ -477,6 +503,8 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 		Metrics:           metrics,
 		Pending:           pending,
 		ApprovalGroups:    d.wl.ApprovalGroups(),
+		SelfImproveRepos:  d.wl.SelfImproveRepos,
+		DevTasks:          devTasks,
 		GroupOnlyOutreach: d.wl.GroupOnlyOutreach,
 		Goals:             goals,
 		Activity:          activity,
@@ -588,6 +616,38 @@ func (d *Dashboard) handleDecide(w http.ResponseWriter, r *http.Request) {
 		msg += " (feedback recorded)"
 	}
 	http.Redirect(w, r, "/?msg="+url.QueryEscape(msg), http.StatusSeeOther)
+}
+
+func (d *Dashboard) handleSubmitDevTask(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ok, redirected := d.authenticate(w, r)
+	if !ok || redirected {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.FormValue("csrf")), []byte(d.csrfToken())) != 1 {
+		http.Error(w, "invalid csrf token", http.StatusForbidden)
+		return
+	}
+	repo := strings.TrimSpace(r.FormValue("repo"))
+	objective := strings.TrimSpace(r.FormValue("objective"))
+	if repo == "" || objective == "" {
+		http.Redirect(w, r, "/?err="+url.QueryEscape("Select a repository and enter an engineering objective."), http.StatusSeeOther)
+		return
+	}
+	adminID, _ := d.primaryAdmin(r.Context())
+	task, err := d.orch.SubmitDevTask(r.Context(), adminID, repo, objective)
+	if err != nil {
+		http.Redirect(w, r, "/?err="+url.QueryEscape(fmt.Sprintf("Dev task failed: %v", err)), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/?msg="+url.QueryEscape(fmt.Sprintf("Dispatched %s for %s (%s).", task.ID, task.Repo, task.Status)), http.StatusSeeOther)
 }
 
 func (d *Dashboard) handlePause(w http.ResponseWriter, r *http.Request) {
@@ -895,6 +955,15 @@ func extractActivityLink(text string) (string, string) {
 		return u, "Open Pull Request on GitHub"
 	}
 	return "", ""
+}
+
+func clipRunes(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if max <= 0 || utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:max]) + "..."
 }
 
 //go:embed templates/dashboard.html

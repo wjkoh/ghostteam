@@ -110,6 +110,11 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		o.telemetry.RecordEvent("sqlite_backup", true)
 	}
 
+	// Step 0e: Raw media TTL auto-purge sweeper removes expired MP3 files and scrubs expired uploader_only transcripts.
+	if purgedMedia := o.PurgeExpiredRawMeetingMedia(ctx, now); purgedMedia > 0 {
+		o.log.Info("purged expired raw meeting media", "count", purgedMedia)
+	}
+
 	defer func() {
 		o.log.Info("supervisor tick finished",
 			"duration_ms", time.Since(tickStart).Milliseconds(),

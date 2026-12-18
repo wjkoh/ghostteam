@@ -272,6 +272,51 @@
   </div>
   {{end}}
 
+  {{if .SelfImproveRepos}}
+  <div class="section-head" id="dev-tasks">
+    <h2>Human-Triggered Engineering Tasks</h2>
+  </div>
+  <article class="card">
+    <form method="POST" action="/dev-tasks/submit">
+      <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+        <label style="font-size:13px;font-weight:600;color:var(--muted)" for="dev-repo">Repository</label>
+        <select id="dev-repo" name="repo" required style="padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font-size:13.5px">
+          {{range .SelfImproveRepos}}
+          <option value="{{.}}">{{.}}</option>
+          {{end}}
+        </select>
+      </div>
+      <textarea name="objective" rows="3" required placeholder="Describe a scoped PR task, acceptance criteria, and tests to run..." style="margin-bottom:10px"></textarea>
+      <div class="actions">
+        <button type="submit" class="btn-approve">Dispatch PR Worker</button>
+      </div>
+    </form>
+  </article>
+  {{if .DevTasks}}
+  <div class="table-card" style="margin-bottom:18px">
+    <table class="data-table">
+      <thead><tr><th>Task</th><th>Repo</th><th>Status</th><th>Objective &amp; Result</th><th>Updated</th></tr></thead>
+      <tbody>
+        {{range .DevTasks}}
+        <tr>
+          <td class="nowrap"><code>{{.ID}}</code></td>
+          <td class="nowrap"><code>{{.Repo}}</code></td>
+          <td class="nowrap"><span class="pill {{.Status}}">{{.Status}}</span></td>
+          <td>
+            <div>{{.Objective}}</div>
+            {{if .PRURL}}<div style="margin-top:4px"><a href="{{.PRURL}}" target="_blank" rel="noopener">Open Pull Request &#8599;</a></div>{{end}}
+            {{if .Summary}}<div style="margin-top:4px;color:var(--muted);font-size:12.5px">{{.Summary}}</div>{{end}}
+          </td>
+          <td class="nowrap">{{.UpdatedLabel}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{end}}
+  {{end}}
+
   {{if .Meetings}}
   <div class="section-head" id="memory">
     <h2>Recently Captured Meetings</h2>

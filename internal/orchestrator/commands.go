@@ -161,6 +161,43 @@ func (o *Orchestrator) handleSelfImproveCommand(ctx context.Context, admin confi
 	return err
 }
 
+// handleDevCommand submits a human-triggered PR engineering task via SubmitDevTask,
+// enforcing /pause, self_improve_repos allowlist, and full dev_tasks tracking.
+func (o *Orchestrator) handleDevCommand(ctx context.Context, admin config.User, text string) error {
+	parts := strings.Fields(strings.TrimSpace(text))
+	if len(parts) < 3 {
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   "Usage: /dev <owner/repo> <engineering objective>",
+		}, nil)
+		return err
+	}
+	repo := strings.TrimSpace(parts[1])
+	objective := strings.TrimSpace(strings.Join(parts[2:], " "))
+	task, err := o.SubmitDevTask(ctx, admin.TelegramID, repo, objective)
+	if err != nil {
+		_, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: admin.TelegramID,
+			Kind:   policy.KindAdminControl,
+			Text:   fmt.Sprintf("Dev task rejected: %v", err),
+		}, nil)
+		return sErr
+	}
+	msg := fmt.Sprintf("<b>Dev Task Dispatched</b>\n• Task: <code>%s</code>\n• Repo: <code>%s</code>\n• Status: <code>%s</code>\n• Objective: %s",
+		html.EscapeString(task.ID), html.EscapeString(task.Repo), html.EscapeString(task.Status), html.EscapeString(truncateRunes(task.Objective, 220)))
+	if task.ExecutionName != "" {
+		msg += fmt.Sprintf("\n• Execution: <code>%s</code>", html.EscapeString(task.ExecutionName))
+	}
+	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
+		ChatID:    admin.TelegramID,
+		Kind:      policy.KindAdminControl,
+		Text:      msg,
+		ParseMode: "HTML",
+	}, nil)
+	return err
+}
+
 func (o *Orchestrator) handleAskCommand(ctx context.Context, admin config.User, text string) error {
 	parts := strings.Fields(strings.TrimSpace(text))
 	if len(parts) < 2 {

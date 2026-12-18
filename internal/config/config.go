@@ -52,6 +52,7 @@ type Whitelist struct {
 	GroupOnlyOutreach            bool               `json:"group_only_outreach,omitempty"`
 	EnableAutonomousGoalLoops    bool               `json:"enable_autonomous_goal_loops,omitempty"`
 	UnscheduledAudioMode         string             `json:"unscheduled_audio_mode,omitempty"`
+	RawMediaRetentionDays        int                `json:"raw_media_retention_days,omitempty"`
 	EditorialPersonaGateMode     string             `json:"editorial_persona_gate_mode,omitempty"`
 	SelfImproveRepos             []string           `json:"self_improve_repos,omitempty"`
 	SelfImproveIntervalHours     int                `json:"self_improve_interval_hours,omitempty"`
@@ -169,6 +170,9 @@ func (w *Whitelist) Validate() error {
 	}
 	if w.OutreachImportanceThreshold <= 0 || w.OutreachImportanceThreshold > 1.0 {
 		w.OutreachImportanceThreshold = 0.90
+	}
+	if w.RawMediaRetentionDays <= 0 {
+		w.RawMediaRetentionDays = 30
 	}
 	w.UnscheduledAudioMode = strings.ToLower(strings.TrimSpace(w.UnscheduledAudioMode))
 	if w.UnscheduledAudioMode == "" {

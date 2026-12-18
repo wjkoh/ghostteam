@@ -108,7 +108,16 @@ func extractBearer(r *http.Request) string {
 	return ""
 }
 
-func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store, runner cloudrun.JobRunner, publicBaseURL string) {
+type mcpAgentPeer interface {
+	SubmitDevTask(ctx context.Context, ownerUserID int64, repo, objective string) (store.DevTask, error)
+	AnswerExternalAgentQuery(ctx context.Context, callerUserID int64, question string) (string, error)
+}
+
+func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store, runner cloudrun.JobRunner, publicBaseURL string, peers ...mcpAgentPeer) {
+	var peer mcpAgentPeer
+	if len(peers) > 0 {
+		peer = peers[0]
+	}
 	baseURL := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
 
 	isAllowedRepo := func(repo string) bool {
@@ -129,6 +138,9 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 	}
 
 	submitDevTask := func(ctx context.Context, ownerID int64, repo, objective string) (store.DevTask, error) {
+		if peer != nil {
+			return peer.SubmitDevTask(ctx, ownerID, repo, objective)
+		}
 		if paused, _ := st.IsPaused(ctx); paused {
 			return store.DevTask{}, errors.New("system is paused; dev task submission blocked fail-closed")
 		}
@@ -201,6 +213,11 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 					"description": "Accepts scoped coding objectives for allowlisted repositories, runs isolated sandbox verification, opens Ready-for-Review PRs, and enforces blind 3-persona diff reviews.",
 				},
 				{
+					"id":          "knowledge_query",
+					"name":        "Grounded Knowledge & Memory Query",
+					"description": "Answers scoped questions grounded in Master Book chapters, past team discussions, and caller-accessible working notes.",
+				},
+				{
 					"id":          "knowledge_export",
 					"name":        "Scoped Private Meeting and Note Export",
 					"description": "Exports owner-scoped meeting transcripts and private working-memory notes via /mcp.",
@@ -250,6 +267,7 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 		case "tasks/send":
 			var p struct {
 				Repo      string `json:"repo"`
+				Skill     string `json:"skill"`
 				Objective string `json:"objective"`
 				Message   struct {
 					Parts []struct {
@@ -260,8 +278,14 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 			}
 			_ = json.Unmarshal(req.Params, &p)
 			repo := strings.TrimSpace(p.Repo)
-			if repo == "" && p.Metadata != nil {
-				repo = strings.TrimSpace(p.Metadata["repo"])
+			skill := strings.ToLower(strings.TrimSpace(p.Skill))
+			if p.Metadata != nil {
+				if repo == "" {
+					repo = strings.TrimSpace(p.Metadata["repo"])
+				}
+				if skill == "" {
+					skill = strings.ToLower(strings.TrimSpace(p.Metadata["skill"]))
+				}
 			}
 			obj := strings.TrimSpace(p.Objective)
 			if obj == "" {
@@ -272,6 +296,23 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 					}
 				}
 				obj = strings.Join(texts, "\n")
+			}
+			if (skill == "knowledge_query" || (repo == "" && skill == "")) && peer != nil && obj != "" {
+				ans, qErr := peer.AnswerExternalAgentQuery(r.Context(), tokRec.UserID, obj)
+				if qErr != nil {
+					writeJSONRPCError(w, req.ID, -32000, qErr.Error())
+					return
+				}
+				writeJSONRPCResult(w, req.ID, map[string]any{
+					"id": "qry_" + strings.ReplaceAll(strings.TrimSpace(fmt.Sprintf("%v", req.ID)), " ", ""),
+					"status": map[string]any{
+						"state": "completed",
+					},
+					"artifacts": []map[string]any{
+						{"name": "answer", "parts": []map[string]any{{"type": "text", "text": ans}}},
+					},
+				})
+				return
 			}
 			task, sErr := submitDevTask(r.Context(), tokRec.UserID, repo, obj)
 			if sErr != nil {
@@ -344,22 +385,111 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 			})
 		case "tools/list":
+			isCallerAdmin := false
+			if u, ok := wl.LookupUser(tokRec.UserID); ok && u.Tier == config.TierPilotAdmin {
+				isCallerAdmin = true
+			}
 			tools := []map[string]any{}
 			if hasScope("mcp_read") {
 				tools = append(tools,
-					map[string]any{"name": "list_my_meetings", "description": "List meetings and personal uploads accessible strictly to the authenticated caller."},
-					map[string]any{"name": "get_my_meeting_bundle", "description": "Fetch full verbatim transcript and metadata for one authorized meeting artifact."},
-					map[string]any{"name": "list_my_private_notes", "description": "List private working-memory notes owned strictly by the caller."},
-					map[string]any{"name": "ack_private_export", "description": "Acknowledge local export and optionally scrub server-side raw transcript for caller-owned artifacts."},
+					map[string]any{
+						"name":        "ask_ghostteam",
+						"description": "Ask GhostTeam a grounded question across Master Book chapters, past team chats, and caller-accessible working notes.",
+						"inputSchema": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{"question": map[string]any{"type": "string", "description": "Question to ask GhostTeam"}},
+							"required":   []string{"question"},
+						},
+					},
+					map[string]any{
+						"name":        "list_my_meetings",
+						"description": "List meetings and personal uploads accessible strictly to the authenticated caller.",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+					},
+					map[string]any{
+						"name":        "get_my_meeting_bundle",
+						"description": "Fetch full verbatim transcript and metadata for one authorized meeting artifact.",
+						"inputSchema": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{"bot_id": map[string]any{"type": "string", "description": "Meeting artifact bot_id"}},
+							"required":   []string{"bot_id"},
+						},
+					},
+					map[string]any{
+						"name":        "list_my_private_notes",
+						"description": "List private working-memory notes owned strictly by the caller.",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+					},
+					map[string]any{
+						"name":        "ack_private_export",
+						"description": "Acknowledge local export and optionally scrub server-side raw transcript for caller-owned artifacts.",
+						"inputSchema": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"bot_id":    map[string]any{"type": "string", "description": "Meeting artifact bot_id"},
+								"purge_raw": map[string]any{"type": "boolean", "description": "If true, scrub raw transcript and audio path after export"},
+							},
+							"required": []string{"bot_id"},
+						},
+					},
 				)
+				if isCallerAdmin {
+					tools = append(tools, map[string]any{
+						"name":        "list_pending_approvals",
+						"description": "List pending Approval Inbox items (pilot_admin only).",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+					})
+				}
 			}
 			if hasScope("dev_task") {
 				tools = append(tools,
-					map[string]any{"name": "submit_dev_task", "description": "Submit an async autonomous PR coding task for an allowlisted repository."},
-					map[string]any{"name": "get_dev_task_status", "description": "Fetch status and PR artifacts for one caller-owned dev task."},
-					map[string]any{"name": "reply_dev_task", "description": "Reply to an input-required dev task."},
-					map[string]any{"name": "cancel_dev_task", "description": "Cancel a caller-owned dev task."},
-					map[string]any{"name": "list_dev_tasks", "description": "List recent dev tasks owned by the caller."},
+					map[string]any{
+						"name":        "submit_dev_task",
+						"description": "Submit an async autonomous PR coding task for an allowlisted repository.",
+						"inputSchema": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"repo":      map[string]any{"type": "string", "description": "Allowlisted repository slug (owner/repo)"},
+								"objective": map[string]any{"type": "string", "description": "Clear engineering objective and acceptance criteria"},
+							},
+							"required": []string{"repo", "objective"},
+						},
+					},
+					map[string]any{
+						"name":        "get_dev_task_status",
+						"description": "Fetch status and PR artifacts for one caller-owned dev task.",
+						"inputSchema": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{"task_id": map[string]any{"type": "string", "description": "Dev task ID"}},
+							"required":   []string{"task_id"},
+						},
+					},
+					map[string]any{
+						"name":        "reply_dev_task",
+						"description": "Reply to an input-required dev task.",
+						"inputSchema": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"task_id": map[string]any{"type": "string", "description": "Dev task ID"},
+								"answer":  map[string]any{"type": "string", "description": "Clarification answer"},
+							},
+							"required": []string{"task_id", "answer"},
+						},
+					},
+					map[string]any{
+						"name":        "cancel_dev_task",
+						"description": "Cancel a caller-owned dev task.",
+						"inputSchema": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{"task_id": map[string]any{"type": "string", "description": "Dev task ID"}},
+							"required":   []string{"task_id"},
+						},
+					},
+					map[string]any{
+						"name":        "list_dev_tasks",
+						"description": "List recent dev tasks owned by the caller.",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+					},
 				)
 			}
 			writeJSONRPCResult(w, req.ID, map[string]any{"tools": tools})
@@ -396,6 +526,29 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 			}
 			callerEmails := lookupCallerEmails(tokRec.UserID)
 			switch p.Name {
+			case "ask_ghostteam":
+				if !hasScope("mcp_read") {
+					replyTool(nil, errors.New("forbidden: missing mcp_read scope"))
+					return
+				}
+				if peer == nil {
+					replyTool(nil, errors.New("knowledge query engine unavailable"))
+					return
+				}
+				ans, qErr := peer.AnswerExternalAgentQuery(r.Context(), tokRec.UserID, strArg("question"))
+				replyTool(map[string]any{"answer": ans}, qErr)
+			case "list_pending_approvals":
+				if !hasScope("mcp_read") {
+					replyTool(nil, errors.New("forbidden: missing mcp_read scope"))
+					return
+				}
+				u, ok := wl.LookupUser(tokRec.UserID)
+				if !ok || u.Tier != config.TierPilotAdmin {
+					replyTool(nil, errors.New("forbidden: pilot_admin required"))
+					return
+				}
+				aprs, aErr := st.ListApprovals(r.Context(), "pending", 25)
+				replyTool(aprs, aErr)
 			case "list_my_meetings":
 				if !hasScope("mcp_read") {
 					replyTool(nil, errors.New("forbidden: missing mcp_read scope"))

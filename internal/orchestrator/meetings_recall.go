@@ -572,6 +572,76 @@ func (o *Orchestrator) DeliverMeetingDebrief(ctx context.Context, botID string, 
 	return groupResult, emailsSent, nil
 }
 
+func isPathWithinDir(target, dir string) bool {
+	if strings.TrimSpace(target) == "" || strings.TrimSpace(dir) == "" {
+		return false
+	}
+	absTarget, err1 := filepath.Abs(target)
+	absDir, err2 := filepath.Abs(dir)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absDir, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+// PurgeExpiredRawMeetingMedia deletes raw MP3 files from disk and marks meeting_artifacts purged
+// once raw_expires_at or raw_media_retention_days elapses, keeping Master Book chapters and summaries intact.
+// Personal uploader_only artifacts also have their raw transcript scrubbed upon expiry.
+func (o *Orchestrator) PurgeExpiredRawMeetingMedia(ctx context.Context, now time.Time) int {
+	if o.store == nil || o.wl == nil {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	retDays := o.wl.RawMediaRetentionDays
+	if retDays <= 0 {
+		retDays = 30
+	}
+	retention := time.Duration(retDays) * 24 * time.Hour
+
+	items, err := o.store.ListUnpurgedMeetingArtifacts(ctx, 100)
+	if err != nil || len(items) == 0 {
+		return 0
+	}
+	quarantineDir := filepath.Join(os.TempDir(), "ghostteam-quarantine")
+	purged := 0
+	for _, art := range items {
+		expired := false
+		if strings.TrimSpace(art.RawExpiresAt) != "" {
+			if expTS, pErr := time.Parse(time.RFC3339, strings.TrimSpace(art.RawExpiresAt)); pErr == nil && !now.Before(expTS) {
+				expired = true
+			}
+		} else if !art.CreatedAt.IsZero() && now.Sub(art.CreatedAt) >= retention {
+			expired = true
+		}
+		if !expired {
+			continue
+		}
+		if p := strings.TrimSpace(art.AudioPath); p != "" {
+			if isPathWithinDir(p, o.mediaDir) || isPathWithinDir(p, quarantineDir) {
+				_ = os.Remove(p)
+			}
+		}
+		scrubTranscript := strings.EqualFold(strings.TrimSpace(art.Visibility), "uploader_only")
+		if err := o.store.MarkMeetingArtifactRawPurged(ctx, art.BotID, now, scrubTranscript); err == nil {
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				ActorID:    art.OwnerUserID,
+				EventType:  "raw_media_ttl_purged",
+				BeforeText: fmt.Sprintf("bot_id=%s visibility=%s", art.BotID, art.Visibility),
+				AfterText:  fmt.Sprintf("scrub_transcript=%v retention_days=%d", scrubTranscript, retDays),
+				Decision:   "purged",
+			})
+			purged++
+		}
+	}
+	return purged
+}
+
 // ReconcileUncompiledMeetings self-heals completed meetings whose earlier webhook compilation failed or timed out,
 // processing at most one uncompiled team meeting per supervisor tick under the per-bot mutex.
 func (o *Orchestrator) ReconcileUncompiledMeetings(ctx context.Context, now time.Time) int {

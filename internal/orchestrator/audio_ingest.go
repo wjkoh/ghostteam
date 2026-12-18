@@ -16,6 +16,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/audiowatch"
 	"github.com/wjkoh/ghostteam/internal/calendar"
 	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
 )
 
@@ -48,6 +49,7 @@ type LocalAudioUploadInput struct {
 	AudioPath   string
 	AudioBytes  int64
 	Manual      bool
+	OwnerUserID int64
 }
 
 type audioUploadApprovalMeta struct {
@@ -80,6 +82,59 @@ type matchedCalendarCandidate struct {
 // CheckLocalAudio evaluates a dumb local watcher's metadata-only check request against GhostTeam's
 // calendar schedule, Recall.ai deduplication state, OPT-PARTICIPANT/opt-out markers, and whitelist policy.
 func (o *Orchestrator) CheckLocalAudio(ctx context.Context, req audiowatch.CheckRequest) (audiowatch.CheckResponse, error) {
+	return o.CheckLocalAudioForUser(ctx, 0, req)
+}
+
+func (o *Orchestrator) lookupUserEmails(ctx context.Context, userID int64) []string {
+	if userID <= 0 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		addr := strings.ToLower(strings.TrimSpace(raw))
+		if addr != "" && strings.Contains(addr, "@") && !seen[addr] {
+			seen[addr] = true
+			out = append(out, addr)
+		}
+	}
+	if o.wl != nil {
+		if u, ok := o.wl.LookupUser(userID); ok {
+			for _, em := range u.Emails {
+				add(em)
+			}
+		}
+	}
+	if o.store != nil {
+		if du, found, err := o.store.GetDynamicUser(ctx, userID); err == nil && found {
+			add(du.Email)
+		}
+	}
+	return out
+}
+
+func meetingIncludesAnyEmail(m store.Meeting, emails []string) bool {
+	if len(emails) == 0 {
+		return false
+	}
+	want := make(map[string]bool, len(emails))
+	for _, em := range emails {
+		want[strings.ToLower(strings.TrimSpace(em))] = true
+	}
+	if org := strings.ToLower(strings.TrimSpace(m.OrganizerEmail)); org != "" && want[org] {
+		return true
+	}
+	for _, att := range m.Attendees {
+		if want[strings.ToLower(strings.TrimSpace(att))] {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckLocalAudioForUser evaluates an authenticated uploader's local audio check request with
+// roster-verified calendar matching and immutable owner_user_id attribution.
+func (o *Orchestrator) CheckLocalAudioForUser(ctx context.Context, ownerUserID int64, req audiowatch.CheckRequest) (audiowatch.CheckResponse, error) {
 	sha := strings.ToLower(strings.TrimSpace(req.SHA256))
 	if sha == "" || len(sha) < 16 {
 		return audiowatch.CheckResponse{}, errors.New("valid sha256 is required")
@@ -90,6 +145,12 @@ func (o *Orchestrator) CheckLocalAudio(ctx context.Context, req audiowatch.Check
 
 	// 1. Deduplication & prior approval state check.
 	if existing, err := o.store.GetAudioIngest(ctx, sha); err == nil {
+		if existing.OwnerUserID > 0 && ownerUserID > 0 && existing.OwnerUserID != ownerUserID {
+			return audiowatch.CheckResponse{
+				Decision: audiowatch.DecisionIgnore,
+				Reason:   "owned_by_another_user",
+			}, nil
+		}
 		switch existing.Status {
 		case "uploaded", "purged", "ignored", "rejected":
 			return audiowatch.CheckResponse{
@@ -141,11 +202,31 @@ func (o *Orchestrator) CheckLocalAudio(ctx context.Context, req audiowatch.Check
 		return audiowatch.CheckResponse{}, err
 	}
 
+	// Roster-verified calendar matching: when uploader identity is known, never bind a personal upload
+	// to a concurrent calendar meeting unless the uploader appears on that meeting's invite roster.
+	rosterRejected := false
+	if ownerUserID > 0 && len(candidates) > 0 {
+		uploaderEmails := o.lookupUserEmails(ctx, ownerUserID)
+		if len(uploaderEmails) > 0 {
+			verified := make([]matchedCalendarCandidate, 0, len(candidates))
+			for _, c := range candidates {
+				hasRoster := len(c.Meeting.Attendees) > 0 || strings.TrimSpace(c.Meeting.OrganizerEmail) != ""
+				if !hasRoster || meetingIncludesAnyEmail(c.Meeting, uploaderEmails) {
+					verified = append(verified, c)
+				}
+			}
+			if len(verified) == 0 {
+				rosterRejected = true
+			}
+			candidates = verified
+		}
+	}
+
 	if len(candidates) > 0 {
 		// Multi-meeting bleed guardrail: if one recording spans >= 5m exact overlap across multiple
 		// distinct meetings where at least one is opt-out or sensitive, fail closed to quarantine.
 		if spansMixedMeetings(candidates) {
-			return o.routeUnscheduledAudio(ctx, sha, req, "multi_meeting_bleed_quarantine")
+			return o.routeUnscheduledAudioForUser(ctx, ownerUserID, sha, req, "multi_meeting_bleed_quarantine")
 		}
 
 		best := candidates[0]
@@ -160,6 +241,8 @@ func (o *Orchestrator) CheckLocalAudio(ctx context.Context, req audiowatch.Check
 				Device:      req.Device,
 				DurationSec: req.DurationSec,
 				Reason:      "already_captured_by_recall",
+				OwnerUserID: ownerUserID,
+				Visibility:  "attendees_only",
 			})
 			return audiowatch.CheckResponse{
 				Decision:   audiowatch.DecisionIgnore,
@@ -178,6 +261,8 @@ func (o *Orchestrator) CheckLocalAudio(ctx context.Context, req audiowatch.Check
 				Device:      req.Device,
 				DurationSec: req.DurationSec,
 				Reason:      "schedule_only_opt_out",
+				OwnerUserID: ownerUserID,
+				Visibility:  "uploader_only",
 			})
 			return audiowatch.CheckResponse{
 				Decision:   audiowatch.DecisionIgnore,
@@ -188,7 +273,7 @@ func (o *Orchestrator) CheckLocalAudio(ctx context.Context, req audiowatch.Check
 
 		// 6. Scheduled external / restricted sensitivity gate.
 		if best.Sensitive {
-			return o.queueAudioUploadApproval(ctx, sha, req, best.Meeting.UID, audiowatch.ModeMeeting, best.Meeting.Summary, best.SensitiveWhy)
+			return o.queueAudioUploadApprovalForUser(ctx, ownerUserID, sha, req, best.Meeting.UID, audiowatch.ModeMeeting, best.Meeting.Summary, best.SensitiveWhy)
 		}
 
 		// 7. Clean whitelisted scheduled in-person meeting -> auto-upload!
@@ -200,6 +285,8 @@ func (o *Orchestrator) CheckLocalAudio(ctx context.Context, req audiowatch.Check
 			Device:      req.Device,
 			DurationSec: req.DurationSec,
 			Reason:      "matched_whitelisted_in_person_meeting",
+			OwnerUserID: ownerUserID,
+			Visibility:  "attendees_only",
 		})
 		return audiowatch.CheckResponse{
 			Decision:   audiowatch.DecisionUpload,
@@ -210,10 +297,14 @@ func (o *Orchestrator) CheckLocalAudio(ctx context.Context, req audiowatch.Check
 	}
 
 	// 8. Unscheduled spontaneous recording routing (Design A default: ephemeral /tmp quarantine).
-	return o.routeUnscheduledAudio(ctx, sha, req, "unscheduled_spontaneous_recording")
+	reason := "unscheduled_spontaneous_recording"
+	if rosterRejected {
+		reason = "owner_not_on_meeting_roster"
+	}
+	return o.routeUnscheduledAudioForUser(ctx, ownerUserID, sha, req, reason)
 }
 
-func (o *Orchestrator) routeUnscheduledAudio(ctx context.Context, sha string, req audiowatch.CheckRequest, reason string) (audiowatch.CheckResponse, error) {
+func (o *Orchestrator) routeUnscheduledAudioForUser(ctx context.Context, ownerUserID int64, sha string, req audiowatch.CheckRequest, reason string) (audiowatch.CheckResponse, error) {
 	mode := strings.ToLower(strings.TrimSpace(o.wl.UnscheduledAudioMode))
 	if mode == "" {
 		mode = config.UnscheduledAudioQuarantine
@@ -227,6 +318,8 @@ func (o *Orchestrator) routeUnscheduledAudio(ctx context.Context, sha string, re
 			Device:      req.Device,
 			DurationSec: req.DurationSec,
 			Reason:      "unscheduled_ignored_by_policy",
+			OwnerUserID: ownerUserID,
+			Visibility:  "uploader_only",
 		})
 		return audiowatch.CheckResponse{
 			Decision: audiowatch.DecisionIgnore,
@@ -234,7 +327,7 @@ func (o *Orchestrator) routeUnscheduledAudio(ctx context.Context, sha string, re
 		}, nil
 	case config.UnscheduledAudioAskAdmin:
 		title := fmt.Sprintf("Unscheduled recording (%d min, %s)", (req.DurationSec+30)/60, req.StartUTC.UTC().Format("2006-01-02 15:04 UTC"))
-		return o.queueAudioUploadApproval(ctx, sha, req, "", audiowatch.ModeQuarantine, title, "unscheduled recording requires admin approval")
+		return o.queueAudioUploadApprovalForUser(ctx, ownerUserID, sha, req, "", audiowatch.ModeQuarantine, title, "unscheduled recording requires approval")
 	default: // quarantine (Design A)
 		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
 			SHA256:      sha,
@@ -243,6 +336,8 @@ func (o *Orchestrator) routeUnscheduledAudio(ctx context.Context, sha string, re
 			Device:      req.Device,
 			DurationSec: req.DurationSec,
 			Reason:      reason,
+			OwnerUserID: ownerUserID,
+			Visibility:  "uploader_only",
 		})
 		return audiowatch.CheckResponse{
 			Decision: audiowatch.DecisionUpload,
@@ -252,7 +347,7 @@ func (o *Orchestrator) routeUnscheduledAudio(ctx context.Context, sha string, re
 	}
 }
 
-func (o *Orchestrator) queueAudioUploadApproval(ctx context.Context, sha string, req audiowatch.CheckRequest, meetingUID, mode, title, why string) (audiowatch.CheckResponse, error) {
+func (o *Orchestrator) queueAudioUploadApprovalForUser(ctx context.Context, ownerUserID int64, sha string, req audiowatch.CheckRequest, meetingUID, mode, title, why string) (audiowatch.CheckResponse, error) {
 	metaBytes, _ := json.Marshal(audioUploadApprovalMeta{
 		SHA256:      sha,
 		MeetingUID:  meetingUID,
@@ -268,8 +363,13 @@ func (o *Orchestrator) queueAudioUploadApproval(ctx context.Context, sha string,
 	mins := (req.DurationSec + 30) / 60
 	body := fmt.Sprintf("Upload local recording to GhostTeam?\nMeeting: %s\nDuration: %d min · Device: %s\nGate: %s",
 		label, mins, strings.TrimSpace(req.Device), strings.TrimSpace(why))
+	vis := "attendees_only"
+	if mode == audiowatch.ModeQuarantine {
+		vis = "uploader_only"
+	}
 	aprID, err := o.store.CreateApproval(ctx, store.Approval{
 		Kind:         "audio_upload",
+		TargetUserID: ownerUserID,
 		TicketID:     "audio:" + sha[:12],
 		Body:         body,
 		MetadataJSON: string(metaBytes),
@@ -286,8 +386,21 @@ func (o *Orchestrator) queueAudioUploadApproval(ctx context.Context, sha string,
 		Device:      req.Device,
 		DurationSec: req.DurationSec,
 		Reason:      why,
+		OwnerUserID: ownerUserID,
+		Visibility:  vis,
 	})
-	o.notifyAdminsApproval(ctx, aprID, "Local Audio Upload", body)
+	// Keep personal/unscheduled quarantine approval prompts scoped strictly to the uploader when identified.
+	if mode == audiowatch.ModeQuarantine && ownerUserID > 0 && o.tg != nil {
+		if u, ok := o.wl.LookupUser(ownerUserID); ok && u.Tier != config.TierNeverDM {
+			_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
+				ChatID: ownerUserID,
+				Kind:   policy.KindDirectReply,
+				Text:   truncateRunes(fmt.Sprintf("[Audio Upload Approval %s]\n%s", aprID, body), o.directReplyLimit()),
+			}, nil)
+		}
+	} else {
+		o.notifyAdminsApproval(ctx, aprID, "Local Audio Upload", body)
+	}
 	return audiowatch.CheckResponse{
 		Decision:      audiowatch.DecisionPending,
 		Mode:          mode,
@@ -299,6 +412,11 @@ func (o *Orchestrator) queueAudioUploadApproval(ctx context.Context, sha string,
 
 // ValidateLocalAudioUpload re-verifies server-side authorization before accepting streamed MP3 bytes.
 func (o *Orchestrator) ValidateLocalAudioUpload(ctx context.Context, sha256Hex, mode, meetingUID string, manual bool) (string, string, error) {
+	return o.ValidateLocalAudioUploadForUser(ctx, 0, sha256Hex, mode, meetingUID, manual)
+}
+
+// ValidateLocalAudioUploadForUser re-verifies authorization and immutable uploader ownership before accepting MP3 bytes.
+func (o *Orchestrator) ValidateLocalAudioUploadForUser(ctx context.Context, ownerUserID int64, sha256Hex, mode, meetingUID string, manual bool) (string, string, error) {
 	sha := strings.ToLower(strings.TrimSpace(sha256Hex))
 	if sha == "" || len(sha) < 16 {
 		return "", "", errors.New("valid sha256 is required")
@@ -312,6 +430,9 @@ func (o *Orchestrator) ValidateLocalAudioUpload(ctx context.Context, sha256Hex, 
 	existing, err := o.store.GetAudioIngest(ctx, sha)
 	if err != nil {
 		return "", "", errors.New("audio sha256 not pre-authorized via /api/audio/check")
+	}
+	if existing.OwnerUserID > 0 && ownerUserID > 0 && existing.OwnerUserID != ownerUserID {
+		return "", "", errors.New("audio sha256 is owned by another user")
 	}
 	if existing.Status != "approved" {
 		return "", "", fmt.Errorf("audio sha256 status %q is not approved for upload", existing.Status)
@@ -352,12 +473,17 @@ func (o *Orchestrator) ingestScheduledMeetingAudio(ctx context.Context, sha stri
 
 	title := strings.TrimSpace(in.Title)
 	var participants []string
+	var attendeeEmails []string
 	if in.MeetingUID != "" {
 		if m, err := o.store.GetMeeting(ctx, in.MeetingUID); err == nil {
 			if title == "" {
 				title = m.Summary
 			}
 			participants = o.resolveParticipantNames(ctx, m.Attendees)
+			attendeeEmails = append(attendeeEmails, m.Attendees...)
+			if strings.TrimSpace(m.OrganizerEmail) != "" {
+				attendeeEmails = append(attendeeEmails, m.OrganizerEmail)
+			}
 		}
 	}
 	if title == "" {
@@ -380,14 +506,23 @@ func (o *Orchestrator) ingestScheduledMeetingAudio(ctx context.Context, sha stri
 		}
 	}
 
+	retDays := 30
+	if o.wl != nil && o.wl.RawMediaRetentionDays > 0 {
+		retDays = o.wl.RawMediaRetentionDays
+	}
 	art, err := o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
-		BotID:        botID,
-		MeetingUID:   in.MeetingUID,
-		Title:        title,
-		Participants: participants,
-		AudioPath:    finalPath,
-		AudioBytes:   in.AudioBytes,
-		LastEvent:    "local_audio.uploaded",
+		BotID:          botID,
+		MeetingUID:     in.MeetingUID,
+		Title:          title,
+		Participants:   participants,
+		AttendeeEmails: attendeeEmails,
+		AudioPath:      finalPath,
+		AudioBytes:     in.AudioBytes,
+		SourceKind:     "http_upload",
+		OwnerUserID:    in.OwnerUserID,
+		Visibility:     "attendees_only",
+		RawExpiresAt:   time.Now().UTC().Add(time.Duration(retDays) * 24 * time.Hour).Format(time.RFC3339),
+		LastEvent:      "local_audio.uploaded",
 	})
 	if err != nil {
 		return audiowatch.UploadResponse{}, err
@@ -509,6 +644,9 @@ func (o *Orchestrator) ingestQuarantineAudio(ctx context.Context, sha string, in
 			Title:              title,
 			Transcript:         strings.TrimSpace(transcript),
 			AudioBytes:         in.AudioBytes,
+			SourceKind:         "local_quarantine",
+			OwnerUserID:        in.OwnerUserID,
+			Visibility:         "attendees_only",
 			LastEvent:          "local_quarantine.promoted",
 			AudioTranscribedAt: time.Now().UTC().Format(time.RFC3339),
 		})
@@ -567,6 +705,7 @@ func (o *Orchestrator) ingestQuarantineAudio(ctx context.Context, sha string, in
 	})
 	aprID, err := o.store.CreateApproval(ctx, store.Approval{
 		Kind:         "quarantine_brief",
+		TargetUserID: in.OwnerUserID,
 		TicketID:     "qbrief:" + sha[:12],
 		Body:         strings.TrimSpace(sanitized),
 		MetadataJSON: string(metaBytes),
@@ -581,11 +720,23 @@ func (o *Orchestrator) ingestQuarantineAudio(ctx context.Context, sha string, in
 		ApprovalID:  aprID,
 		Device:      in.Device,
 		DurationSec: in.DurationSec,
+		OwnerUserID: in.OwnerUserID,
+		Visibility:  "uploader_only",
 		Reason:      fmt.Sprintf("sanitized_pending_approval (rel=%.2f exec=%.2f priv=%.2f)", scores.ProjectRelevant, scores.ConfidentialExec, scores.PersonalPrivate),
 	})
 	preview := fmt.Sprintf("Raw audio purged. Review sanitized takeaways (%d min, rel=%.2f exec=%.2f):\n\n%s",
 		(in.DurationSec+30)/60, scores.ProjectRelevant, scores.ConfidentialExec, truncateRunes(sanitized, 900))
-	o.notifyAdminsApproval(ctx, aprID, "Sanitized Spontaneous Brief", preview)
+	if in.OwnerUserID > 0 && o.tg != nil {
+		if u, ok := o.wl.LookupUser(in.OwnerUserID); ok && u.Tier != config.TierNeverDM {
+			_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
+				ChatID: in.OwnerUserID,
+				Kind:   policy.KindDirectReply,
+				Text:   truncateRunes(fmt.Sprintf("[Sanitized Brief %s]\n%s", aprID, preview), o.directReplyLimit()),
+			}, nil)
+		}
+	} else {
+		o.notifyAdminsApproval(ctx, aprID, "Sanitized Spontaneous Brief", preview)
+	}
 	return audiowatch.UploadResponse{
 		Status: "purged",
 		SHA256: sha,
@@ -737,6 +888,17 @@ func (o *Orchestrator) finalizeMeetingArtifact(ctx context.Context, art store.Me
 			Summary:    recap,
 			NotifiedAt: time.Now().UTC().Format(time.RFC3339),
 		})
+		if strings.EqualFold(strings.TrimSpace(art.Visibility), "uploader_only") {
+			if art.OwnerUserID > 0 && o.tg != nil {
+				_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
+					ChatID:    art.OwnerUserID,
+					Kind:      policy.KindDirectReply,
+					Text:      truncateRunes(recap, o.directReplyLimit()),
+					ParseMode: "HTML",
+				}, nil)
+			}
+			return nil
+		}
 		o.notifyAdminsHTML(ctx, recap)
 
 		if art.CompiledAt == "" && combinedText != "" && o.compiler != nil {
