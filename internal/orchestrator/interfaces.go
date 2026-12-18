@@ -657,6 +657,29 @@ type ServiceObserver interface {
 	ProbeService(ctx context.Context, svc config.MonitoredService, now time.Time) observability.ServiceReport
 }
 
+// PublisherModel represents one official model entry returned by an authenticated provider catalog API.
+type PublisherModel struct {
+	ID          string `json:"id"`
+	LaunchStage string `json:"launch_stage,omitempty"`
+}
+
+// ModelSmokeTestResult summarizes a minimal 1-token live verification probe against a newly listed model.
+type ModelSmokeTestResult struct {
+	ModelID    string `json:"model_id"`
+	OK         bool   `json:"ok"`
+	ThinkingOK bool   `json:"thinking_ok"`
+	LatencyMS  int64  `json:"latency_ms"`
+	Error      string `json:"error,omitempty"`
+}
+
+// ModelCatalogClient queries authenticated provider model registries (Tier 1 ground truth) and
+// runs minimal live smoke tests on newly discovered candidate models.
+type ModelCatalogClient interface {
+	ActiveModel() string
+	ListPublisherModels(ctx context.Context) ([]PublisherModel, error)
+	SmokeTestModel(ctx context.Context, modelID string) ModelSmokeTestResult
+}
+
 // PRPreviewClient optionally deploys and cleans up ephemeral per-PR Cloud Run tagged previews.
 // *cloudrun.Client satisfies this interface automatically when Cloud Run is configured.
 type PRPreviewClient interface {

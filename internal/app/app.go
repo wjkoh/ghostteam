@@ -280,11 +280,13 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	var selfImprove orchestrator.SelfImprovementPanel
 	var prReviewer orchestrator.PRReviewPanel
 	var agentLoop orchestrator.AgentLoopRunner
+	var modelCatalog orchestrator.ModelCatalogClient
 	vCfg := vertex.ConfigFromEnv()
 	if vCfg.Enabled() {
 		vClient := vertex.NewClient(vCfg)
 		vClient.SetTelemetry(col, logger)
 		vClient.SetUsageRecorder(st)
+		modelCatalog = vClient
 		vGate := vertex.NewDecisionGate(vClient)
 		vGate.SetInvariants(wl.DomainInvariants)
 		gate = vGate
@@ -418,6 +420,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		MCPRegistry:     mcpRegistry,
 		Telemetry:       col,
 		Observer:        serviceObserver,
+		ModelCatalog:    modelCatalog,
 		Logger:          logger,
 	})
 	if n, err := orch.SeedInitialGaps(context.Background()); err == nil {

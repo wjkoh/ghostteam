@@ -121,6 +121,16 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		o.log.Warn("weekly codebase audit error", "err", aErr)
 	}
 
+	// Step 0b7: Daily official Model Radar queries authenticated provider model registries (Tier 1 ground truth),
+	// smoke-tests newly GA flagship models, and queues deduplicated Inbox upgrade evaluations.
+	if radarQueued, mrErr := o.RunModelRadarSweep(ctx, now); mrErr == nil {
+		if radarQueued > 0 && o.telemetry != nil {
+			o.telemetry.RecordEvent("model_radar_verified", true)
+		}
+	} else if !errors.Is(mrErr, policy.ErrSystemPaused) {
+		o.log.Warn("model radar sweep error", "err", mrErr)
+	}
+
 	// Step 0c: Reconcile finished Cloud Run PR worker results (non-blocking GCS check) and run the
 	// change-triggered Autonomous Multi-Persona Self-Improvement Loop (default 4h cadence, max 2 PRs/day).
 	prDone := o.ReconcileCloudRunPRJobs(ctx, now)

@@ -43,6 +43,7 @@ var (
 	_ orchestrator.MeetingAudioTranscriber = (*Synthesizer)(nil)
 	_ orchestrator.KnowledgeCompiler       = (*Compiler)(nil)
 	_ orchestrator.SelfImprovementPanel    = (*Compiler)(nil)
+	_ orchestrator.ModelCatalogClient      = (*Client)(nil)
 )
 
 const inlineAudioThresholdBytes = 12 << 20 // 12 MiB inlineData cap; larger MP3s upload to GCS fileData
@@ -232,7 +233,26 @@ func (c *Client) Config() Config {
 	return c.cfg
 }
 
-// Generate invokes the specified model with default thinking level (LOW for neon), optional system instructions, and inline multimodal payload.
+// supportsThinkingLevel reports whether a Gemini model supports thinkingConfig.thinkingLevel.
+func supportsThinkingLevel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	for _, excluded := range []string{"image", "tts", "transcribe", "translate", "decision", "embedding", "live"} {
+		if strings.Contains(m, excluded) {
+			return false
+		}
+	}
+	for _, family := range []string{"helium", "neon", "carbon", "hydrogen", "argon", "gemini-4", "gemini-3"} {
+		if strings.Contains(m, family) {
+			return true
+		}
+	}
+	return false
+}
+
+// Generate invokes the specified model with default thinking level (LOW for reasoning models), optional system instructions, and inline multimodal payload.
 func (c *Client) Generate(
 	ctx context.Context,
 	model string,
@@ -408,7 +428,7 @@ func (c *Client) generateWithMedia(
 	}
 
 	genCfg := map[string]any{}
-	if strings.Contains(strings.ToLower(model), "neon") {
+	if supportsThinkingLevel(model) {
 		level := strings.ToUpper(strings.TrimSpace(thinkingLevel))
 		if level == "" {
 			level = "LOW"

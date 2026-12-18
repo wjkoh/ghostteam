@@ -343,6 +343,18 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 		}
 	}
 
+	if o.modelCatalog != nil {
+		tools = append(tools, AgentToolSpec{
+			Name:        "check_official_models",
+			Description: "Query the authenticated Tier-1 Vertex AI / Gemini provider model catalog directly to verify official model availability without relying on untrusted announcements. Pass optional model_id to run a 1-token live smoke test and check thinkingConfig compatibility.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"model_id": map[string]any{"type": "STRING", "description": "Optional canonical model ID (for example gemini-helium) to verify and smoke-test live"},
+				},
+			},
+		})
+	}
 	if o.mcp != nil {
 		for _, t := range o.mcp.Tools(readOnly) {
 			tools = append(tools, AgentToolSpec{
@@ -941,6 +953,46 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			"path":    content.Path,
 			"kind":    "file",
 			"content": truncateRunes(content.Content, 12000),
+		}, nil
+
+	case "check_official_models":
+		if o.modelCatalog == nil {
+			return map[string]any{"error": "model catalog client not configured"}, nil
+		}
+		catalog, cErr := o.modelCatalog.ListPublisherModels(ctx)
+		if cErr != nil {
+			return nil, cErr
+		}
+		target := strArg("model_id")
+		if target == "" {
+			return map[string]any{
+				"active_model": o.modelCatalog.ActiveModel(),
+				"total":        len(catalog),
+				"models":       catalog,
+			}, nil
+		}
+		listed := false
+		stage := ""
+		for _, m := range catalog {
+			if strings.EqualFold(m.ID, target) {
+				listed = true
+				stage = m.LaunchStage
+				target = m.ID
+				break
+			}
+		}
+		probe := o.modelCatalog.SmokeTestModel(ctx, target)
+		releaseNote := ""
+		if probe.OK {
+			releaseNote = o.fetchOfficialReleaseNotesExcerpt(ctx, target)
+		}
+		return map[string]any{
+			"active_model":  o.modelCatalog.ActiveModel(),
+			"model_id":      target,
+			"listed":        listed,
+			"launch_stage":  stage,
+			"smoke_test":    probe,
+			"release_notes": releaseNote,
 		}, nil
 	}
 

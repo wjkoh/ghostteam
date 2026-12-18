@@ -52,6 +52,8 @@ type Orchestrator struct {
 	mcp               *mcp.Registry
 	telemetry         *telemetry.Collector
 	observer          ServiceObserver
+	modelCatalog      ModelCatalogClient
+	modelRadarFeedURL string // Optional test-only override for official Vertex AI Atom feed.
 	otpGen            func() (string, error)
 	log               *slog.Logger
 	botLocks          sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id
@@ -87,6 +89,7 @@ type Dependencies struct {
 	MCPRegistry       *mcp.Registry
 	Telemetry         *telemetry.Collector
 	Observer          ServiceObserver
+	ModelCatalog      ModelCatalogClient
 	OTPGenerator      func() (string, error)
 	Logger            *slog.Logger
 }
@@ -152,6 +155,7 @@ func New(deps Dependencies) *Orchestrator {
 		mcp:               deps.MCPRegistry,
 		telemetry:         deps.Telemetry,
 		observer:          deps.Observer,
+		modelCatalog:      deps.ModelCatalog,
 		otpGen:            otpGen,
 		log:               lg,
 	}

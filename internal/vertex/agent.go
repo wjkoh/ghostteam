@@ -82,7 +82,7 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 		genCfg := map[string]any{
 			"temperature": 0.2,
 		}
-		if strings.Contains(strings.ToLower(model), "neon") || strings.Contains(strings.ToLower(model), "gemini-3") {
+		if supportsThinkingLevel(model) {
 			genCfg["thinkingConfig"] = map[string]any{"thinkingLevel": thinking}
 		}
 		payload := map[string]any{
@@ -174,7 +174,7 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 			},
 		)
 		genCfg := map[string]any{"temperature": 0.2}
-		if strings.Contains(strings.ToLower(model), "neon") || strings.Contains(strings.ToLower(model), "gemini-3") {
+		if supportsThinkingLevel(model) {
 			genCfg["thinkingConfig"] = map[string]any{"thinkingLevel": thinking}
 		}
 		payload := map[string]any{
