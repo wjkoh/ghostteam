@@ -51,6 +51,7 @@ type Orchestrator struct {
 	agentLoop         AgentLoopRunner
 	mcp               *mcp.Registry
 	telemetry         *telemetry.Collector
+	observer          ServiceObserver
 	otpGen            func() (string, error)
 	log               *slog.Logger
 	botLocks          sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id
@@ -85,6 +86,7 @@ type Dependencies struct {
 	AgentLoop         AgentLoopRunner
 	MCPRegistry       *mcp.Registry
 	Telemetry         *telemetry.Collector
+	Observer          ServiceObserver
 	OTPGenerator      func() (string, error)
 	Logger            *slog.Logger
 }
@@ -149,6 +151,7 @@ func New(deps Dependencies) *Orchestrator {
 		agentLoop:         deps.AgentLoop,
 		mcp:               deps.MCPRegistry,
 		telemetry:         deps.Telemetry,
+		observer:          deps.Observer,
 		otpGen:            otpGen,
 		log:               lg,
 	}

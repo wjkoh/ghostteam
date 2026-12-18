@@ -404,7 +404,16 @@ func (o *Orchestrator) collectSelfImproveSignals(ctx context.Context) (fingerpri
 		openTickets = tb.String()
 	}
 
-	// 5. Recent GhostBook friction and editorial halt trajectories so book tooling pain drives targeted PRs.
+	// 5. Cross-service observability signals (companion daemons health, /api/telemetry, Cloud Logging, and CI failures).
+	if obsFP, obsText := o.formatObservabilitySignals(ctx); obsFP != "" && obsText != "" {
+		fpParts = append(fpParts, obsFP)
+		if recentErrors != "" {
+			recentErrors += "\n"
+		}
+		recentErrors += obsText
+	}
+
+	// 6. Recent GhostBook friction and editorial halt trajectories so book tooling pain drives targeted PRs.
 	if trajs, err := o.store.ListRecentTrajectories(ctx, 25); err == nil && len(trajs) > 0 {
 		var fb strings.Builder
 		frictionCount := 0

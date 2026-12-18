@@ -63,6 +63,8 @@ type Whitelist struct {
 	GitHubIssueMaxProposalsPerDay int                `json:"github_issue_max_proposals_per_day,omitempty"`
 	GitHubIssueProposalStaleDays  int                `json:"github_issue_proposal_stale_days,omitempty"`
 	GitHubIssueHumanStaleDays     int                `json:"github_issue_human_stale_days,omitempty"`
+	CodebaseAuditIntervalDays     int                `json:"codebase_audit_interval_days,omitempty"`
+	MonitoredServices             []MonitoredService `json:"monitored_services,omitempty"`
 	SelfImproveIntervalHours      int                `json:"self_improve_interval_hours,omitempty"`
 	SelfImproveMaxPRsPerDay       int                `json:"self_improve_max_prs_per_day,omitempty"`
 	SelfImproveMinScore           float64            `json:"self_improve_min_score,omitempty"`
@@ -91,6 +93,19 @@ type DomainInvariant struct {
 	Name           string   `json:"name"`
 	Rule           string   `json:"rule"`
 	TriggerPhrases []string `json:"trigger_phrases,omitempty"`
+}
+
+// MonitoredService configures read-only health, telemetry, and optional Cloud Logging observability
+// for a companion daemon or application repository (such as GhostBook or a prototype app).
+type MonitoredService struct {
+	Name            string `json:"name"`
+	Repo            string `json:"repo"`
+	HealthURL       string `json:"health_url,omitempty"`
+	TelemetryURL    string `json:"telemetry_url,omitempty"`
+	AuthTokenEnv    string `json:"auth_token_env,omitempty"`
+	CloudRunService string `json:"cloud_run_service,omitempty"`
+	GCPProject      string `json:"gcp_project,omitempty"`
+	LogFilter       string `json:"log_filter,omitempty"`
 }
 
 type SilentGroupChat struct {

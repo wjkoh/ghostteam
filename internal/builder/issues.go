@@ -533,3 +533,129 @@ func (c *PRReviewClient) GetRepoContent(ctx context.Context, owner, repo, filePa
 		Content: decoded,
 	}, nil
 }
+
+// WorkflowRunSummary captures a completed GitHub Actions workflow run for CI health monitoring.
+type WorkflowRunSummary struct {
+	ID         int64     `json:"id"`
+	Name       string    `json:"name"`
+	Branch     string    `json:"branch"`
+	HeadSHA    string    `json:"head_sha"`
+	Conclusion string    `json:"conclusion"`
+	URL        string    `json:"url"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// ListFailedWorkflowRuns returns recent failed or timed-out GitHub Actions workflow runs on the target branch
+// (or the repository's default branch when branch is empty). Requires only Actions: Read permission.
+func (c *PRReviewClient) ListFailedWorkflowRuns(ctx context.Context, owner, repo, branch string, limit int) ([]WorkflowRunSummary, error) {
+	if !c.Enabled() {
+		return nil, ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" {
+		return nil, fmt.Errorf("owner and repo are required")
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 30 {
+		limit = 30
+	}
+	params := url.Values{}
+	params.Set("status", "completed")
+	params.Set("per_page", strconv.Itoa(limit))
+	if b := strings.TrimSpace(branch); b != "" {
+		params.Set("branch", b)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/actions/runs?%s", c.apiBase, owner, repo, params.Encode())
+	status, raw, err := c.do(ctx, http.MethodGet, endpoint, "application/vnd.github+json", nil, 256<<10)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("github list workflow runs %s/%s status %d: %s", owner, repo, status, strings.TrimSpace(string(raw)))
+	}
+	var resp struct {
+		WorkflowRuns []struct {
+			ID         int64     `json:"id"`
+			Name       string    `json:"name"`
+			HeadBranch string    `json:"head_branch"`
+			HeadSHA    string    `json:"head_sha"`
+			Conclusion string    `json:"conclusion"`
+			HTMLURL    string    `json:"html_url"`
+			UpdatedAt  time.Time `json:"updated_at"`
+		} `json:"workflow_runs"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("decode workflow runs %s/%s: %w", owner, repo, err)
+	}
+	// Only report failures on the latest run per workflow name so already-fixed workflows do not linger as stale failures.
+	latestByWorkflow := make(map[string]bool)
+	var failed []WorkflowRunSummary
+	for _, r := range resp.WorkflowRuns {
+		wfKey := strings.ToLower(strings.TrimSpace(r.Name))
+		if latestByWorkflow[wfKey] {
+			continue
+		}
+		latestByWorkflow[wfKey] = true
+		conc := strings.ToLower(strings.TrimSpace(r.Conclusion))
+		if conc == "failure" || conc == "timed_out" || conc == "startup_failure" {
+			failed = append(failed, WorkflowRunSummary{
+				ID:         r.ID,
+				Name:       strings.TrimSpace(r.Name),
+				Branch:     strings.TrimSpace(r.HeadBranch),
+				HeadSHA:    strings.TrimSpace(r.HeadSHA),
+				Conclusion: conc,
+				URL:        strings.TrimSpace(r.HTMLURL),
+				UpdatedAt:  r.UpdatedAt,
+			})
+		}
+	}
+	return failed, nil
+}
+
+// GetDefaultBranchHeadSHA returns the repository's default branch name and its current HEAD commit SHA.
+func (c *PRReviewClient) GetDefaultBranchHeadSHA(ctx context.Context, owner, repo string) (branch string, sha string, err error) {
+	if !c.Enabled() {
+		return "", "", ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" {
+		return "", "", fmt.Errorf("owner and repo are required")
+	}
+	repoURL := fmt.Sprintf("%s/repos/%s/%s", c.apiBase, owner, repo)
+	status, raw, err := c.do(ctx, http.MethodGet, repoURL, "application/vnd.github+json", nil, 128<<10)
+	if err != nil {
+		return "", "", err
+	}
+	if status < 200 || status >= 300 {
+		return "", "", fmt.Errorf("github get repo %s/%s status %d: %s", owner, repo, status, strings.TrimSpace(string(raw)))
+	}
+	var repoResp struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := json.Unmarshal(raw, &repoResp); err != nil {
+		return "", "", fmt.Errorf("decode repo %s/%s: %w", owner, repo, err)
+	}
+	branch = strings.TrimSpace(repoResp.DefaultBranch)
+	if branch == "" {
+		branch = "main"
+	}
+	commitURL := fmt.Sprintf("%s/repos/%s/%s/commits/%s", c.apiBase, owner, repo, url.PathEscape(branch))
+	cStatus, cRaw, cErr := c.do(ctx, http.MethodGet, commitURL, "application/vnd.github+json", nil, 128<<10)
+	if cErr != nil {
+		return branch, "", cErr
+	}
+	if cStatus < 200 || cStatus >= 300 {
+		return branch, "", fmt.Errorf("github get head commit %s/%s@%s status %d: %s", owner, repo, branch, cStatus, strings.TrimSpace(string(cRaw)))
+	}
+	var commitResp struct {
+		SHA string `json:"sha"`
+	}
+	if err := json.Unmarshal(cRaw, &commitResp); err != nil {
+		return branch, "", fmt.Errorf("decode head commit %s/%s@%s: %w", owner, repo, branch, err)
+	}
+	return branch, strings.TrimSpace(commitResp.SHA), nil
+}

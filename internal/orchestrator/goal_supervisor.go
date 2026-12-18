@@ -100,6 +100,27 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		o.log.Warn("github issue hygiene sweep error", "err", hErr)
 	}
 
+	// Step 0b5: Multi-service observability sweep probes companion daemon health, /api/telemetry,
+	// optional Cloud Logging errors, and failed GitHub Actions CI runs across all monitored repos.
+	if _, svcIssues, oErr := o.RunServiceObservabilitySweep(ctx, now); oErr == nil {
+		if svcIssues > 0 && o.telemetry != nil {
+			o.telemetry.RecordEvent("service_observability_issue", true)
+		}
+	} else if !errors.Is(oErr, policy.ErrSystemPaused) {
+		o.log.Warn("service observability sweep error", "err", oErr)
+	}
+
+	// Step 0b6: Commit-gated weekly codebase audit inspects repos whose default branch HEAD changed,
+	// filing high-ROI findings as deduplicated agent-proposal GitHub issues.
+	if auditedRepos, auditIssues, aErr := o.RunWeeklyCodebaseAudit(ctx, now); aErr == nil {
+		res.DecisionProposals += auditIssues
+		if auditedRepos > 0 && o.telemetry != nil {
+			o.telemetry.RecordEvent("weekly_codebase_audit", true)
+		}
+	} else if !errors.Is(aErr, policy.ErrSystemPaused) {
+		o.log.Warn("weekly codebase audit error", "err", aErr)
+	}
+
 	// Step 0c: Reconcile finished Cloud Run PR worker results (non-blocking GCS check) and run the
 	// change-triggered Autonomous Multi-Persona Self-Improvement Loop (default 4h cadence, max 2 PRs/day).
 	prDone := o.ReconcileCloudRunPRJobs(ctx, now)

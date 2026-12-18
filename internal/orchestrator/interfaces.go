@@ -10,6 +10,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/builder"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/observability"
 	"github.com/wjkoh/ghostteam/internal/persona"
 	"github.com/wjkoh/ghostteam/internal/store"
 )
@@ -595,6 +596,17 @@ type GitHubIssueClient interface {
 // GitHubRepoContentReader optionally reads directory listings and text files from allowlisted GitHub repositories.
 type GitHubRepoContentReader interface {
 	GetRepoContent(ctx context.Context, owner, repo, filePath string) (builder.RepoContent, error)
+}
+
+// GitHubRepoInspector optionally queries default-branch HEAD SHAs and failed CI workflow runs.
+type GitHubRepoInspector interface {
+	GetDefaultBranchHeadSHA(ctx context.Context, owner, repo string) (branch string, sha string, err error)
+	ListFailedWorkflowRuns(ctx context.Context, owner, repo, branch string, limit int) ([]builder.WorkflowRunSummary, error)
+}
+
+// ServiceObserver executes read-only health, telemetry, Cloud Logging, and CI checks for monitored services.
+type ServiceObserver interface {
+	ProbeService(ctx context.Context, svc config.MonitoredService, now time.Time) observability.ServiceReport
 }
 
 // PRDiffReviewRequest provides a live pull request diff, 5-section body, CI checks, and Gemini Code Assist comments

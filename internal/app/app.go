@@ -28,8 +28,10 @@ import (
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/ghostbook"
 	"github.com/wjkoh/ghostteam/internal/mcp"
+	"github.com/wjkoh/ghostteam/internal/observability"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/recall"
@@ -355,6 +357,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	}
 
 	var prGitHub orchestrator.PRGitHubClient
+	var ciReader observability.WorkflowRunReader
 	prToken := config.SecretEnv("GITHUB_PR_REVIEW_TOKEN")
 	if prToken == "" {
 		prToken = config.SecretEnv("BUILDER_GITHUB_TOKEN")
@@ -368,8 +371,23 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 			prClient.SetTokenProvider(ghAppProvider.Token)
 		}
 		prGitHub = prClient
+		ciReader = prClient
 		logger.Info("github 3-persona PR review gate enabled", "github_app", ghAppProvider != nil, "gemini_code_assist", wl.PRGeminiCodeAssist, "reviewers", wl.PRReviewers)
 	}
+
+	gcpProject := strings.TrimSpace(os.Getenv("VERTEX_PROJECT"))
+	if gcpProject == "" {
+		gcpProject = strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_PROJECT"))
+	}
+	var gcpLogTokens gcpauth.TokenSource
+	if gcpProject != "" {
+		gcpLogTokens = gcpauth.NewMetadataTokenProvider()
+	}
+	serviceObserver := observability.NewClient(observability.Options{
+		GCPTokens:      gcpLogTokens,
+		DefaultProject: gcpProject,
+		CIClient:       ciReader,
+	})
 
 	mediaDir := strings.TrimSpace(os.Getenv("MEDIA_DIR"))
 	if mediaDir == "" {
@@ -399,6 +417,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		AgentLoop:       agentLoop,
 		MCPRegistry:     mcpRegistry,
 		Telemetry:       col,
+		Observer:        serviceObserver,
 		Logger:          logger,
 	})
 	if n, err := orch.SeedInitialGaps(context.Background()); err == nil {

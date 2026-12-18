@@ -233,6 +233,50 @@ func TestPRReviewClientGetRepoContent(t *testing.T) {
 	}
 }
 
+func TestPRReviewClientWorkflowRunsAndHeadSHA(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo-v0/actions/runs":
+			_, _ = w.Write([]byte(`{
+				"workflow_runs": [
+					{"id": 201, "name": "CI", "head_branch": "main", "head_sha": "aaa", "conclusion": "success", "html_url": "https://github.com/acme/demo-v0/actions/runs/201"},
+					{"id": 200, "name": "CI", "head_branch": "main", "head_sha": "old", "conclusion": "failure", "html_url": "https://github.com/acme/demo-v0/actions/runs/200"},
+					{"id": 202, "name": "Deploy", "head_branch": "main", "head_sha": "aaa", "conclusion": "failure", "html_url": "https://github.com/acme/demo-v0/actions/runs/202"}
+				]
+			}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo-v0":
+			_, _ = w.Write([]byte(`{"default_branch": "main"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo-v0/commits/main":
+			_, _ = w.Write([]byte(`{"sha": "deadbeef123456"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewPRReviewClient("test-token", srv.URL)
+	client.SetHTTPClient(srv.Client())
+
+	failed, err := client.ListFailedWorkflowRuns(context.Background(), "acme", "demo-v0", "main", 10)
+	if err != nil {
+		t.Fatalf("ListFailedWorkflowRuns: %v", err)
+	}
+	// Workflow "CI" succeeded on latest run 201, so old failed run 200 must NOT be reported; only "Deploy" run 202 fails!
+	if len(failed) != 1 || failed[0].ID != 202 || failed[0].Name != "Deploy" {
+		t.Fatalf("expected only latest failing workflow Deploy#202, got %+v", failed)
+	}
+
+	branch, sha, err := client.GetDefaultBranchHeadSHA(context.Background(), "acme", "demo-v0")
+	if err != nil {
+		t.Fatalf("GetDefaultBranchHeadSHA: %v", err)
+	}
+	if branch != "main" || sha != "deadbeef123456" {
+		t.Fatalf("unexpected default branch head: %s@%s", branch, sha)
+	}
+}
+
 func TestIssueRefExtractionHelpers(t *testing.T) {
 	t.Parallel()
 

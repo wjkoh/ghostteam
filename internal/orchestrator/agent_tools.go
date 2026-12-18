@@ -126,6 +126,11 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 			Description: "Inspect GhostTeam's own runtime health, LLM token/error counters, recent warnings/errors, and recent slow tool calls for self-debugging (admin or supervisor only).",
 			Parameters:  map[string]any{"type": "OBJECT", "properties": map[string]any{}},
 		},
+		{
+			Name:        "get_service_observability",
+			Description: "Inspect live health, /api/telemetry errors, Cloud Logging errors, and failed GitHub Actions CI runs across all monitored services and repositories.",
+			Parameters:  map[string]any{"type": "OBJECT", "properties": map[string]any{}},
+		},
 	}
 
 	if o.scout != nil {
@@ -684,6 +689,19 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			"updated_at": iss.UpdatedAt.UTC().Format(time.RFC3339),
 			"body":       truncateRunes(iss.Body, 8000),
 			"comments":   comments,
+		}, nil
+
+	case "get_service_observability":
+		reps := o.latestObservabilityReports(ctx)
+		if len(reps) == 0 && o.observer != nil {
+			now := time.Now().UTC()
+			for _, svc := range o.effectiveMonitoredServices() {
+				reps = append(reps, o.observer.ProbeService(ctx, svc, now))
+			}
+		}
+		return map[string]any{
+			"services": reps,
+			"count":    len(reps),
 		}, nil
 
 	case "read_github_repo_file":
