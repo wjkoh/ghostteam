@@ -212,9 +212,7 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		}
 	}
 
-	if o.wl == nil || !o.wl.EnableAutonomousGoalLoops {
-		return res, nil
-	}
+	autonomousLoopsEnabled := o.wl != nil && o.wl.EnableAutonomousGoalLoops
 
 	const dailyAgentTurnBudgetUSD = 100.00
 	if spend, sErr := o.store.GetDailyLLMOpSpendUSD(ctx, now.UTC().Format("2006-01-02"), "agent_turn"); sErr == nil && spend >= dailyAgentTurnBudgetUSD {
@@ -227,20 +225,25 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		return res, err
 	}
 
-	// If no active goals exist, proactively ask pilot_admin for the next priority goal (at most once per 24h in daytime).
+	// If no active goals exist, proactively ask pilot_admin for the next priority goal (at most once per 24h in daytime)
+	// only when generic autonomous goal loops are enabled.
 	if len(activeGoals) == 0 {
-		prompted := o.maybePromptAdminForGoal(ctx, now)
-		res.PromptedForGoal = prompted
+		if autonomousLoopsEnabled {
+			res.PromptedForGoal = o.maybePromptAdminForGoal(ctx, now)
+		}
 		return res, nil
 	}
 
-	// Select up to 2 goals eligible to run: skip goals whose RunAfter timestamp or WaitCondition
-	// predicates are not yet satisfied (at $0.00 LLM cost). Fresh goals run every 30m, while stalled
-	// goals with zero compiled patches or queued approvals back off exponentially unless new signals arrived.
+	// Select up to 2 goals eligible to run: explicit [inbox] time/condition-gated tasks run whenever their
+	// schedule and readiness predicates pass, even if generic autonomous ticket loops are disabled.
+	// Waiting goals cost $0.00 in LLM spend.
 	freshSignals := res.BookCommits > 0 || res.GroupDigests > 0 || res.GitHubIssues > 0
 	readinessCache := &inboxReadinessCache{}
 	var batch []store.Goal
 	for _, g := range activeGoals {
+		if !autonomousLoopsEnabled && !isInboxGoal(g) {
+			continue
+		}
 		if isSkippedNonTicketGoal(g) {
 			continue
 		}

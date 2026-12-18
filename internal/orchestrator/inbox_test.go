@@ -70,7 +70,8 @@ func TestInboxGoal_TimeAndConditionGatingAndPostMergeBackfill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadWhitelist: %v", err)
 	}
-	wl.EnableAutonomousGoalLoops = true
+	// Keep generic autonomous goal loops OFF to verify explicit [inbox] tasks still execute when ready.
+	wl.EnableAutonomousGoalLoops = false
 	wl.SelfImproveRepos = []string{"acme/ghostbook"}
 
 	var graphReady atomic.Bool
