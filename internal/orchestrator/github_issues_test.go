@@ -19,6 +19,8 @@ import (
 type fakeGitHubIssueClient struct {
 	fakePRGitHub
 	issues        map[int]builder.IssueSnapshot
+	prs           map[int]builder.PRSnapshot
+	respectSince  bool
 	nextIssueNum  int
 	listCalls     int
 	createdIssues []builder.IssueSnapshot
@@ -31,6 +33,7 @@ type fakeGitHubIssueClient struct {
 func newFakeGitHubIssueClient() *fakeGitHubIssueClient {
 	return &fakeGitHubIssueClient{
 		issues:        make(map[int]builder.IssueSnapshot),
+		prs:           make(map[int]builder.PRSnapshot),
 		nextIssueNum:  100,
 		addedLabels:   make(map[int][]string),
 		removedLabels: make(map[int][]string),
@@ -39,7 +42,18 @@ func newFakeGitHubIssueClient() *fakeGitHubIssueClient {
 	}
 }
 
-func (f *fakeGitHubIssueClient) ListIssues(_ context.Context, owner, repo, state string, _ time.Time, _ int) ([]builder.IssueSnapshot, error) {
+func (f *fakeGitHubIssueClient) GetPullRequest(ctx context.Context, owner, repo string, number int) (builder.PRSnapshot, error) {
+	if len(f.prs) > 0 {
+		pr, ok := f.prs[number]
+		if !ok {
+			return builder.PRSnapshot{}, fmt.Errorf("pr #%d not found", number)
+		}
+		return pr, nil
+	}
+	return f.fakePRGitHub.GetPullRequest(ctx, owner, repo, number)
+}
+
+func (f *fakeGitHubIssueClient) ListIssues(_ context.Context, owner, repo, state string, since time.Time, _ int) ([]builder.IssueSnapshot, error) {
 	f.listCalls++
 	var out []builder.IssueSnapshot
 	for _, iss := range f.issues {
@@ -47,6 +61,9 @@ func (f *fakeGitHubIssueClient) ListIssues(_ context.Context, owner, repo, state
 			continue
 		}
 		if state != "all" && state != "" && !strings.EqualFold(iss.State, state) {
+			continue
+		}
+		if f.respectSince && !since.IsZero() && !iss.UpdatedAt.After(since) {
 			continue
 		}
 		out = append(out, iss)
@@ -832,5 +849,182 @@ func TestDevWorkerIncompleteRemovesInProgressAndNotifiesIssue(t *testing.T) {
 	updatedTasks, _ := st.ListDevTasks(context.Background(), adminID, 5)
 	if len(updatedTasks) != 1 || updatedTasks[0].Status != "failed" {
 		t.Fatalf("expected dev task marked failed when no PR opened, got %+v", updatedTasks)
+	}
+}
+
+func TestIssueDependencyHoldAndAutoDispatchAfterBlockerCloses(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostbook"}
+	wl.GitHubIssuePollMinutes = 1
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	gh := newFakeGitHubIssueClient()
+	gh.respectSince = true
+	cr := &fakeDevTaskCloudRun{results: make(map[string][]byte)}
+	t0 := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+
+	// Issue #1 is already in-progress via open PR #2.
+	gh.issues[1] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "ghostbook",
+		Number:    1,
+		URL:       "https://github.com/acme/ghostbook/issues/1",
+		Title:     "Native ontology graph",
+		Body:      "Initial graph support.",
+		State:     "open",
+		Author:    "alice",
+		Labels:    []string{"enhancement", "in-progress"},
+		CreatedAt: t0.Add(-30 * time.Minute),
+		UpdatedAt: t0.Add(-20 * time.Minute),
+	}
+	gh.prs[2] = builder.PRSnapshot{
+		Owner:   "acme",
+		Repo:    "ghostbook",
+		Number:  2,
+		URL:     "https://github.com/acme/ghostbook/pull/2",
+		Title:   "Add native ontology graph",
+		Body:    "Closes #1",
+		State:   "open",
+		Merged:  false,
+		HeadRef: "agent/dev-pr2",
+		HeadSHA: "abc1234",
+	}
+	// Follow-up Issue #3 is labeled "ghostteam" right away, but explicitly depends on PR #2.
+	gh.issues[3] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "ghostbook",
+		Number:    3,
+		URL:       "https://github.com/acme/ghostbook/issues/3",
+		Title:     "Upgrade graph visual styling",
+		Body:      "Depends on #2\n\nAdd node clustering and curved edges on top of the initial graph.",
+		State:     "open",
+		Author:    "alice",
+		Labels:    []string{"enhancement", "ghostteam"},
+		CreatedAt: t0.Add(-10 * time.Minute),
+		UpdatedAt: t0.Add(-5 * time.Minute),
+	}
+	// Issue #4 is an open standalone prerequisite issue, and Issue #5 is blocked by #4.
+	gh.issues[4] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "ghostbook",
+		Number:    4,
+		URL:       "https://github.com/acme/ghostbook/issues/4",
+		Title:     "Expose graph filter API",
+		Body:      "Add backend filter query parameter.",
+		State:     "open",
+		Author:    "alice",
+		Labels:    []string{"enhancement"},
+		CreatedAt: t0.Add(-10 * time.Minute),
+		UpdatedAt: t0.Add(-4 * time.Minute),
+	}
+	gh.issues[5] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "ghostbook",
+		Number:    5,
+		URL:       "https://github.com/acme/ghostbook/issues/5",
+		Title:     "Add graph filter controls in UI",
+		Body:      "Blocked by issue #4\n\nWire tag filter pills in the graph toolbar.",
+		State:     "open",
+		Author:    "alice",
+		Labels:    []string{"enhancement", "ghostteam"},
+		CreatedAt: t0.Add(-9 * time.Minute),
+		UpdatedAt: t0.Add(-3 * time.Minute),
+	}
+
+	orch := New(Dependencies{
+		Whitelist:  wl,
+		Store:      st,
+		Policy:     policy.New(wl, st),
+		PRGitHub:   gh,
+		CloudRun:   cr,
+		PRReviewer: &fakePRReviewPanel{},
+	})
+
+	// Track PR #2 in the review gate queue so merge reconciliation unblocks dependents immediately.
+	orch.EnqueuePRForReview(context.Background(), "acme/ghostbook", "Add native ontology graph", "agent/dev-pr2", "https://github.com/acme/ghostbook/pull/2", "dev_pr2", "Initial graph", t0.Add(-15*time.Minute), 1)
+
+	// Step 1: Initial sweep holds BOTH Issue #3 (blocked by open PR #2) and Issue #5 (blocked by open Issue #4).
+	if _, _, err := orch.RunGitHubIssueIngestSweep(context.Background(), t0); err != nil {
+		t.Fatalf("RunGitHubIssueIngestSweep #1: %v", err)
+	}
+	if len(cr.dispatched) != 0 {
+		t.Fatalf("expected 0 dispatches while blockers are open, got %d", len(cr.dispatched))
+	}
+	if !hasIssueLabel(gh.issues[3].Labels, "ghostteam") || hasIssueLabel(gh.issues[3].Labels, "in-progress") {
+		t.Fatalf("expected issue #3 to keep ghostteam label while blocked, got %v", gh.issues[3].Labels)
+	}
+	if len(gh.issueComments[3]) != 1 || !strings.Contains(gh.issueComments[3][0], "Queued for implementation once #2") {
+		t.Fatalf("expected 1 queued status comment on issue #3, got %+v", gh.issueComments[3])
+	}
+	if len(gh.issueComments[5]) != 1 || !strings.Contains(gh.issueComments[5][0], "Queued for implementation once #4") {
+		t.Fatalf("expected 1 queued status comment on issue #5, got %+v", gh.issueComments[5])
+	}
+
+	// Step 2: Second sweep while blockers are still open posts zero duplicate comments and dispatches nothing.
+	if _, _, err := orch.RunGitHubIssueIngestSweep(context.Background(), t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("RunGitHubIssueIngestSweep #2: %v", err)
+	}
+	if len(cr.dispatched) != 0 {
+		t.Fatalf("expected still 0 dispatches while blockers open, got %d", len(cr.dispatched))
+	}
+	if len(gh.issueComments[3]) != 1 || len(gh.issueComments[5]) != 1 {
+		t.Fatalf("expected deduped queued comments, got #3=%d #5=%d", len(gh.issueComments[3]), len(gh.issueComments[5]))
+	}
+
+	// Step 3: PR #2 merges -> ReconcileOpenPRReviews closes Issue #1 and IMMEDIATELY dispatches Issue #3!
+	pr2 := gh.prs[2]
+	pr2.State = "closed"
+	pr2.Merged = true
+	gh.prs[2] = pr2
+
+	if reconciled := orch.ReconcileOpenPRReviews(context.Background(), t0.Add(3*time.Minute)); reconciled != 1 {
+		t.Fatalf("expected 1 merged PR reconciled, got %d", reconciled)
+	}
+	if gh.closedIssues[1] != "completed" {
+		t.Fatalf("expected issue #1 closed on PR #2 merge, got %+v", gh.closedIssues)
+	}
+	if len(cr.dispatched) != 1 {
+		t.Fatalf("expected issue #3 immediately dispatched after PR #2 merge, got %d dispatches", len(cr.dispatched))
+	}
+	if !hasIssueLabel(gh.issues[3].Labels, "in-progress") || hasIssueLabel(gh.issues[3].Labels, "ghostteam") {
+		t.Fatalf("expected issue #3 labels swapped to in-progress, got %v", gh.issues[3].Labels)
+	}
+	// Verify dispatched task for Issue #3 ONLY links and closes #3, never the prerequisite #2!
+	if !strings.Contains(cr.dispatched[0].PayloadJSON, "Closes #3") || strings.Contains(cr.dispatched[0].PayloadJSON, "Closes #2") {
+		t.Fatalf("expected payload for #3 to include Closes #3 and NOT Closes #2: %s", cr.dispatched[0].PayloadJSON)
+	}
+	// Issue #5 must still be held because #4 is still open.
+	if !hasIssueLabel(gh.issues[5].Labels, "ghostteam") || hasIssueLabel(gh.issues[5].Labels, "in-progress") {
+		t.Fatalf("expected issue #5 still queued while #4 is open, got %v", gh.issues[5].Labels)
+	}
+
+	// Step 4: Issue #4 is closed manually (outside PR review gate), and Issue #5's UpdatedAt does NOT change
+	// (so ListIssues with since cursor returns nothing for #5). Next sweep must still unblock #5 via blocked queue!
+	iss4 := gh.issues[4]
+	iss4.State = "closed"
+	iss4.UpdatedAt = t0.Add(4 * time.Minute)
+	gh.issues[4] = iss4
+
+	if _, _, err := orch.RunGitHubIssueIngestSweep(context.Background(), t0.Add(5*time.Minute)); err != nil {
+		t.Fatalf("RunGitHubIssueIngestSweep #3: %v", err)
+	}
+	if len(cr.dispatched) != 2 {
+		t.Fatalf("expected issue #5 auto-dispatched once #4 closed manually, got %d dispatches", len(cr.dispatched))
+	}
+	if !hasIssueLabel(gh.issues[5].Labels, "in-progress") || hasIssueLabel(gh.issues[5].Labels, "ghostteam") {
+		t.Fatalf("expected issue #5 labels swapped to in-progress, got %v", gh.issues[5].Labels)
+	}
+	if !strings.Contains(cr.dispatched[1].PayloadJSON, "Closes #5") || strings.Contains(cr.dispatched[1].PayloadJSON, "Closes #4") {
+		t.Fatalf("expected payload for #5 to include Closes #5 and NOT Closes #4: %s", cr.dispatched[1].PayloadJSON)
 	}
 }

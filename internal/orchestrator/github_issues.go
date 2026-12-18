@@ -24,6 +24,7 @@ const (
 	githubIssueDigestPrefix         = "github_issue_digest:"
 	githubIssueCommentedPrefix      = "github_issue_commented:"
 	githubIssueDispatchedPrefix     = "github_issue_dispatched:"
+	githubIssueBlockedQueuePrefix   = "github_issue_blocked_queue:"
 	githubIssueProposalsDayPrefix   = "github_issue_proposals_day:"
 	defaultGitHubIssuePollMins      = 3
 	defaultGitHubIssueTriggerLabel  = "ghostteam"
@@ -323,7 +324,9 @@ func (o *Orchestrator) RunGitHubIssueIngestSweep(ctx context.Context, now time.T
 		}
 
 		maxUpdated := since
+		seenInSweep := make(map[int]bool, len(issues))
 		for _, brief := range issues {
+			seenInSweep[brief.Number] = true
 			if brief.UpdatedAt.After(maxUpdated) {
 				maxUpdated = brief.UpdatedAt
 			}
@@ -404,6 +407,11 @@ func (o *Orchestrator) RunGitHubIssueIngestSweep(ctx context.Context, now time.T
 		} else if since.IsZero() {
 			_ = o.store.SetRuntimeValue(ctx, cursorKey, now.UTC().Format(time.RFC3339))
 		}
+
+		// Re-check any previously dependency-blocked issues for this repo even when the
+		// updated_at cursor has moved past them, so manual PR merges or issue closures
+		// automatically unblock queued work on the next poll tick.
+		o.recheckBlockedIssuesForRepo(ctx, repoSlug, seenInSweep, primaryAdminID, now)
 	}
 
 	return ingested, compiledPatches, nil
@@ -462,6 +470,11 @@ func (o *Orchestrator) maybeDispatchTriggeredIssue(ctx context.Context, repoSlug
 		}
 	}
 
+	if openBlockers := o.findOpenDependencyBlockers(ctx, repoSlug, issue); len(openBlockers) > 0 {
+		o.holdBlockedIssueDispatch(ctx, repoSlug, issue, openBlockers, triggerLabel, primaryAdminID, now)
+		return false
+	}
+
 	var obj strings.Builder
 	fmt.Fprintf(&obj, "Resolve GitHub issue %s#%d: %s\n", repoSlug, issue.Number, strings.TrimSpace(issue.Title))
 	if issue.URL != "" {
@@ -485,12 +498,13 @@ func (o *Orchestrator) maybeDispatchTriggeredIssue(ctx context.Context, repoSlug
 		}
 	}
 
-	task, err := o.SubmitDevTask(ctx, primaryAdminID, repoSlug, strings.TrimSpace(obj.String()))
+	task, err := o.submitDevTask(ctx, primaryAdminID, repoSlug, strings.TrimSpace(obj.String()), issue.Number)
 	if err != nil {
 		o.log.Warn("label-triggered dev task dispatch failed", "repo", repoSlug, "issue", issue.Number, "err", err)
 		return false
 	}
 
+	o.removeBlockedIssueFromQueue(ctx, repoSlug, issue.Number)
 	_ = o.store.SetRuntimeValue(ctx, cooldownKey, now.UTC().Format(time.RFC3339))
 	if gh := o.issueGitHub(); gh != nil {
 		if owner, repoName, ok := splitRepoSlug(repoSlug); ok {
@@ -662,6 +676,266 @@ func (o *Orchestrator) proposeGitHubIssue(
 	return created, true, nil
 }
 
+func subtractInts(nums, exclude []int) []int {
+	if len(nums) == 0 || len(exclude) == 0 {
+		return nums
+	}
+	skip := make(map[int]struct{}, len(exclude))
+	for _, n := range exclude {
+		skip[n] = struct{}{}
+	}
+	var out []int
+	for _, n := range nums {
+		if _, blocked := skip[n]; !blocked {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func formatIssueNumberRefs(nums []int) string {
+	switch len(nums) {
+	case 0:
+		return ""
+	case 1:
+		return fmt.Sprintf("#%d", nums[0])
+	case 2:
+		return fmt.Sprintf("#%d and #%d", nums[0], nums[1])
+	default:
+		parts := make([]string, len(nums))
+		for i, n := range nums {
+			parts[i] = fmt.Sprintf("#%d", n)
+		}
+		return strings.Join(parts[:len(parts)-1], ", ") + ", and " + parts[len(parts)-1]
+	}
+}
+
+func (o *Orchestrator) blockedIssueQueueKey(repoSlug string) string {
+	return githubIssueBlockedQueuePrefix + strings.ToLower(strings.TrimSpace(repoSlug))
+}
+
+func (o *Orchestrator) loadBlockedIssueQueue(ctx context.Context, repoSlug string) []int {
+	raw, exists, err := o.store.GetRuntimeValue(ctx, o.blockedIssueQueueKey(repoSlug))
+	if err != nil || !exists || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var nums []int
+	if json.Unmarshal([]byte(raw), &nums) != nil {
+		return nil
+	}
+	return mergeUniqueInts(nums)
+}
+
+func (o *Orchestrator) saveBlockedIssueQueue(ctx context.Context, repoSlug string, nums []int) {
+	clean := mergeUniqueInts(nums)
+	if len(clean) == 0 {
+		_ = o.store.SetRuntimeValue(ctx, o.blockedIssueQueueKey(repoSlug), "[]")
+		return
+	}
+	if b, err := json.Marshal(clean); err == nil {
+		_ = o.store.SetRuntimeValue(ctx, o.blockedIssueQueueKey(repoSlug), string(b))
+	}
+}
+
+func (o *Orchestrator) addBlockedIssueToQueue(ctx context.Context, repoSlug string, issueNum int) {
+	if issueNum <= 0 {
+		return
+	}
+	cur := o.loadBlockedIssueQueue(ctx, repoSlug)
+	next := mergeUniqueInts(cur, []int{issueNum})
+	if len(next) != len(cur) {
+		o.saveBlockedIssueQueue(ctx, repoSlug, next)
+	}
+}
+
+func (o *Orchestrator) removeBlockedIssueFromQueue(ctx context.Context, repoSlug string, issueNum int) {
+	if issueNum <= 0 {
+		return
+	}
+	cur := o.loadBlockedIssueQueue(ctx, repoSlug)
+	if len(cur) == 0 {
+		return
+	}
+	next := subtractInts(cur, []int{issueNum})
+	if len(next) != len(cur) {
+		o.saveBlockedIssueQueue(ctx, repoSlug, next)
+	}
+}
+
+// isDependencyBlockerOpen checks whether a prerequisite GitHub issue or pull request is still open.
+// It fails closed (returns true) on API errors so GhostTeam never branches prematurely off an unmerged PR.
+func (o *Orchestrator) isDependencyBlockerOpen(ctx context.Context, owner, repoName string, depNum int) bool {
+	if depNum <= 0 {
+		return false
+	}
+	if gh := o.issueGitHub(); gh != nil {
+		if iss, err := gh.GetIssue(ctx, owner, repoName, depNum); err == nil {
+			st := strings.ToLower(strings.TrimSpace(iss.State))
+			if st != "" {
+				return st != "closed"
+			}
+		}
+	}
+	if o.prGitHub != nil {
+		if pr, err := o.prGitHub.GetPullRequest(ctx, owner, repoName, depNum); err == nil {
+			st := strings.ToLower(strings.TrimSpace(pr.State))
+			if pr.Merged {
+				return false
+			}
+			if st != "" {
+				return st == "open"
+			}
+		}
+	}
+	o.log.Warn("unable to verify dependency blocker state; failing closed", "repo", owner+"/"+repoName, "blocker", depNum)
+	return true
+}
+
+func (o *Orchestrator) findOpenDependencyBlockers(ctx context.Context, repoSlug string, issue builder.IssueSnapshot) []int {
+	deps := builder.ExtractDependencyIssueNumbers(repoSlug, issue.Body)
+	if len(deps) == 0 {
+		return nil
+	}
+	owner, repoName, ok := splitRepoSlug(repoSlug)
+	if !ok {
+		return nil
+	}
+	var open []int
+	for _, dep := range deps {
+		if dep == issue.Number {
+			continue
+		}
+		if o.isDependencyBlockerOpen(ctx, owner, repoName, dep) {
+			open = append(open, dep)
+		}
+	}
+	return open
+}
+
+func (o *Orchestrator) holdBlockedIssueDispatch(ctx context.Context, repoSlug string, issue builder.IssueSnapshot, openBlockers []int, triggerLabel string, primaryAdminID int64, now time.Time) {
+	o.addBlockedIssueToQueue(ctx, repoSlug, issue.Number)
+	blockerNums := make([]string, len(openBlockers))
+	for i, n := range openBlockers {
+		blockerNums[i] = strconv.Itoa(n)
+	}
+	blockerKey := strings.Join(blockerNums, ",")
+	dedupKey := fmt.Sprintf("%sblocked:%s#%d:%s", githubIssueCommentedPrefix, strings.ToLower(repoSlug), issue.Number, blockerKey)
+	if seen, exists, _ := o.store.GetRuntimeValue(ctx, dedupKey); exists && strings.TrimSpace(seen) != "" {
+		return
+	}
+
+	refs := formatIssueNumberRefs(openBlockers)
+	if gh := o.issueGitHub(); gh != nil {
+		if owner, repoName, ok := splitRepoSlug(repoSlug); ok {
+			body := fmt.Sprintf(
+				"Queued for implementation once %s is closed or merged. Keeping `%s` in place so work starts automatically on the updated default branch once unblocked.\n\n%s",
+				refs, triggerLabel, githubIssueBotStatusMarker,
+			)
+			if err := gh.PostIssueComment(ctx, owner, repoName, issue.Number, body); err != nil {
+				o.log.Warn("failed posting dependency-blocked comment on github issue", "repo", repoSlug, "issue", issue.Number, "err", err)
+				return
+			}
+		}
+	}
+	_ = o.store.SetRuntimeValue(ctx, dedupKey, now.UTC().Format(time.RFC3339))
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:    primaryAdminID,
+		EventType:  "github_issue_dependency_blocked",
+		BeforeText: fmt.Sprintf("%s#%d: %s", repoSlug, issue.Number, truncateRunes(issue.Title, 90)),
+		AfterText:  fmt.Sprintf("Holding dispatch until %s closes or merges", refs),
+		Decision:   "queued_blocked:" + blockerKey,
+	})
+}
+
+func (o *Orchestrator) recheckBlockedIssuesForRepo(ctx context.Context, repoSlug string, alreadyChecked map[int]bool, primaryAdminID int64, now time.Time) int {
+	queued := o.loadBlockedIssueQueue(ctx, repoSlug)
+	if len(queued) == 0 {
+		return 0
+	}
+	gh := o.issueGitHub()
+	owner, repoName, ok := splitRepoSlug(repoSlug)
+	if gh == nil || !ok {
+		return 0
+	}
+	triggerLabel := o.githubIssueTriggerLabel()
+	dispatched := 0
+	for _, num := range queued {
+		if alreadyChecked[num] {
+			continue
+		}
+		full, err := gh.GetIssue(ctx, owner, repoName, num)
+		if err != nil {
+			o.log.Warn("failed re-checking blocked github issue", "repo", repoSlug, "issue", num, "err", err)
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(full.State), "open") || !hasIssueLabel(full.Labels, triggerLabel) || hasIssueLabel(full.Labels, defaultGitHubIssueInProgLabel) {
+			o.removeBlockedIssueFromQueue(ctx, repoSlug, num)
+			continue
+		}
+		if o.maybeDispatchTriggeredIssue(ctx, repoSlug, full, primaryAdminID, now) {
+			dispatched++
+		}
+	}
+	return dispatched
+}
+
+func (o *Orchestrator) unblockDependentIssuesOnPRMerge(ctx context.Context, owner, repoName string, mergedPRNum int, closedIssueNums []int, primaryAdminID int64, now time.Time) int {
+	gh := o.issueGitHub()
+	if gh == nil {
+		return 0
+	}
+	repoSlug := owner + "/" + repoName
+	if !o.isAllowedDevRepo(repoSlug) {
+		return 0
+	}
+	triggerLabel := o.githubIssueTriggerLabel()
+	resolvedRefs := make(map[int]struct{}, len(closedIssueNums)+1)
+	if mergedPRNum > 0 {
+		resolvedRefs[mergedPRNum] = struct{}{}
+	}
+	for _, n := range closedIssueNums {
+		if n > 0 {
+			resolvedRefs[n] = struct{}{}
+		}
+	}
+	queuedSet := make(map[int]struct{})
+	for _, n := range o.loadBlockedIssueQueue(ctx, repoSlug) {
+		queuedSet[n] = struct{}{}
+	}
+
+	openIssues, err := gh.ListIssues(ctx, owner, repoName, "open", time.Time{}, 50)
+	if err != nil {
+		o.log.Warn("failed listing open issues to unblock dependents after PR merge", "repo", repoSlug, "pr", mergedPRNum, "err", err)
+		return 0
+	}
+
+	dispatched := 0
+	for _, brief := range openIssues {
+		if !hasIssueLabel(brief.Labels, triggerLabel) || hasIssueLabel(brief.Labels, defaultGitHubIssueInProgLabel) {
+			continue
+		}
+		_, wasQueued := queuedSet[brief.Number]
+		depMatch := false
+		for _, dep := range builder.ExtractDependencyIssueNumbers(repoSlug, brief.Body) {
+			if _, ok := resolvedRefs[dep]; ok {
+				depMatch = true
+				break
+			}
+		}
+		if !wasQueued && !depMatch {
+			continue
+		}
+		full, gErr := gh.GetIssue(ctx, owner, repoName, brief.Number)
+		if gErr != nil {
+			full = brief
+		}
+		if o.maybeDispatchTriggeredIssue(ctx, repoSlug, full, primaryAdminID, now) {
+			dispatched++
+		}
+	}
+	return dispatched
+}
+
 func mergeUniqueInts(groups ...[]int) []int {
 	seen := make(map[int]struct{})
 	for _, g := range groups {
@@ -782,16 +1056,17 @@ func (o *Orchestrator) notifyIssuesDevIncomplete(ctx context.Context, repo strin
 	}
 }
 
-func (o *Orchestrator) closeLinkedIssuesOnPRMerge(ctx context.Context, owner, repoName string, prURL string, trackedIssues []int, prBody string, primaryAdminID int64) {
+func (o *Orchestrator) closeLinkedIssuesOnPRMerge(ctx context.Context, owner, repoName string, prURL string, trackedIssues []int, prBody string, primaryAdminID int64) []int {
 	gh := o.issueGitHub()
 	if gh == nil {
-		return
+		return nil
 	}
 	repoSlug := owner + "/" + repoName
 	allIssues := mergeUniqueInts(trackedIssues, builder.ExtractClosingIssueNumbers(repoSlug, prBody))
 	if len(allIssues) == 0 {
-		return
+		return nil
 	}
+	var closed []int
 	for _, num := range allIssues {
 		issue, err := gh.GetIssue(ctx, owner, repoName, num)
 		if err != nil {
@@ -802,6 +1077,7 @@ func (o *Orchestrator) closeLinkedIssuesOnPRMerge(ctx context.Context, owner, re
 			_ = gh.RemoveIssueLabel(ctx, owner, repoName, num, defaultGitHubIssueInProgLabel)
 		}
 		if strings.EqualFold(issue.State, "closed") {
+			closed = append(closed, num)
 			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 				ActorID:    primaryAdminID,
 				EventType:  "github_issue_closed_on_merge",
@@ -815,6 +1091,7 @@ func (o *Orchestrator) closeLinkedIssuesOnPRMerge(ctx context.Context, owner, re
 			o.log.Warn("failed to close linked github issue after PR merge", "repo", repoSlug, "issue", num, "err", cErr)
 			continue
 		}
+		closed = append(closed, num)
 		closeMsg := fmt.Sprintf("Closed automatically after merged pull request %s.\n\n%s", strings.TrimSpace(prURL), githubIssueBotStatusMarker)
 		if pErr := gh.PostIssueComment(ctx, owner, repoName, num, closeMsg); pErr != nil {
 			o.log.Warn("failed to post closing comment on github issue", "repo", repoSlug, "issue", num, "err", pErr)
@@ -827,4 +1104,5 @@ func (o *Orchestrator) closeLinkedIssuesOnPRMerge(ctx context.Context, owner, re
 			Decision:   "closed_completed",
 		})
 	}
+	return closed
 }

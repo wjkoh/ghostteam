@@ -19,6 +19,14 @@ var (
 	githubRepoIssueRE  = regexp.MustCompile(`\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)\b`)
 	githubClosingRefRE = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|issue)\s+#([1-9][0-9]*)\b`)
 	githubBareIssueRE  = regexp.MustCompile(`(?:^|[\s(\[,:])#([1-9][0-9]{0,5})\b`)
+	githubDepClauseRE  = regexp.MustCompile(
+		`(?i)\b(?:depends?\s+on|blocked\s+by|waiting\s+on|after)\s*:?\s*` +
+			`((?:(?:(?:pr|pull\s+request|issue)\s+)?(?:https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[1-9][0-9]*|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*|#[1-9][0-9]*))` +
+			`(?:\s*(?:,|&|\band\b)\s*(?:(?:pr|pull\s+request|issue)\s+)?(?:https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/[1-9][0-9]*|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*|#[1-9][0-9]*))*)`,
+	)
+	githubDepRefAtomRE = regexp.MustCompile(
+		`https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pull)/([1-9][0-9]*)|([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)|#([1-9][0-9]*)`,
+	)
 )
 
 // IssueSnapshot captures a GitHub issue's metadata, body, labels, and discussion comments.
@@ -131,6 +139,51 @@ func ExtractClosingIssueNumbers(targetRepo, text string) []int {
 	for _, m := range closingLocalRE.FindAllStringSubmatch(text, -1) {
 		if len(m) == 2 {
 			add(m[1])
+		}
+	}
+
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// ExtractDependencyIssueNumbers extracts explicit prerequisite issue or PR numbers referenced by
+// dependency directives such as "Depends on #2", "Blocked by PR #2", "Waiting on #1, #2",
+// "After owner/repo#2", or full GitHub issue/PR URLs for targetRepo (owner/name).
+func ExtractDependencyIssueNumbers(targetRepo, text string) []int {
+	targetNorm := strings.ToLower(strings.TrimSpace(targetRepo))
+	seen := make(map[int]struct{})
+	add := func(raw string) {
+		n, err := strconv.Atoi(raw)
+		if err == nil && n > 0 {
+			seen[n] = struct{}{}
+		}
+	}
+
+	for _, clause := range githubDepClauseRE.FindAllStringSubmatch(text, -1) {
+		if len(clause) < 2 {
+			continue
+		}
+		for _, atom := range githubDepRefAtomRE.FindAllStringSubmatch(clause[1], -1) {
+			switch {
+			case atom[3] != "":
+				refRepo := strings.ToLower(atom[1] + "/" + atom[2])
+				if targetNorm == "" || refRepo == targetNorm {
+					add(atom[3])
+				}
+			case atom[5] != "":
+				if targetNorm == "" || strings.EqualFold(atom[4], targetNorm) {
+					add(atom[5])
+				}
+			case atom[6] != "":
+				add(atom[6])
+			}
 		}
 	}
 

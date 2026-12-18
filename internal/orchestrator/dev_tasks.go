@@ -35,6 +35,10 @@ func (o *Orchestrator) isAllowedDevRepo(repo string) bool {
 // Docker sandbox worker with full authorship and leak-guard rules, and registers it for GCS result
 // reconciliation and blind 3-persona PR review gating.
 func (o *Orchestrator) SubmitDevTask(ctx context.Context, ownerUserID int64, repo, objective string) (store.DevTask, error) {
+	return o.submitDevTask(ctx, ownerUserID, repo, objective)
+}
+
+func (o *Orchestrator) submitDevTask(ctx context.Context, ownerUserID int64, repo, objective string, explicitLinkedIssues ...int) (store.DevTask, error) {
 	if paused, err := o.store.IsPaused(ctx); err != nil {
 		return store.DevTask{}, err
 	} else if paused {
@@ -68,7 +72,15 @@ func (o *Orchestrator) SubmitDevTask(ctx context.Context, ownerUserID int64, rep
 	if len(branchName) > 48 {
 		branchName = branchName[:48]
 	}
-	linkedIssues := builder.ExtractIssueNumbers(normRepo, objective)
+	var linkedIssues []int
+	if len(explicitLinkedIssues) > 0 {
+		linkedIssues = mergeUniqueInts(explicitLinkedIssues)
+	} else {
+		linkedIssues = subtractInts(
+			builder.ExtractIssueNumbers(normRepo, objective),
+			builder.ExtractDependencyIssueNumbers(normRepo, objective),
+		)
+	}
 	issueCloseNote := ""
 	if closes := formatClosesLines(linkedIssues); closes != "" {
 		issueCloseNote = fmt.Sprintf("\n9) Include these exact closing lines in the Pull Request body so GitHub links and auto-closes the issue on merge:\n%s\n", closes)

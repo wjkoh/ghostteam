@@ -300,6 +300,24 @@ func TestIssueRefExtractionHelpers(t *testing.T) {
 	if !reflect.DeepEqual(closing, wantClosing) {
 		t.Fatalf("ExtractClosingIssueNumbers got %v, want %v", closing, wantClosing)
 	}
+
+	deps := ExtractDependencyIssueNumbers("acme/ghostbook", strings.Join([]string{
+		"Improve graph layout after initial merge.",
+		"Depends on #2",
+		"Blocked by: PR #4, issue #6 and acme/ghostbook#9",
+		"Waiting on https://github.com/acme/ghostbook/pull/11",
+		"After https://github.com/acme/ghostbook/issues/14",
+		"Depends on other/repo#99",
+		"After merging the UI cleanup, see #50 for unrelated inspiration.",
+		"Unrelated mention of #77 in prose.",
+	}, "\n"))
+	wantDeps := []int{2, 4, 6, 9, 11, 14}
+	if !reflect.DeepEqual(deps, wantDeps) {
+		t.Fatalf("ExtractDependencyIssueNumbers got %v, want %v", deps, wantDeps)
+	}
+	if none := ExtractDependencyIssueNumbers("acme/ghostbook", "No dependency directives here; references #3 only."); len(none) != 0 {
+		t.Fatalf("expected no dependencies, got %v", none)
+	}
 }
 
 func TestIsRepoPrivate(t *testing.T) {

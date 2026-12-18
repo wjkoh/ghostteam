@@ -166,201 +166,222 @@ func (o *Orchestrator) hasQueuedPRReviewForRepo(ctx context.Context, repo string
 // comment, dispatches at most 1 fix-up round if needed, closes agent-rejected PRs, and escalates only pre-vetted
 // CI-green PRs to the human dashboard and admin alert.
 func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time) int {
-	o.prGateMu.Lock()
-	defer o.prGateMu.Unlock()
-	panel := o.prReviewPanel()
-	if o.prGitHub == nil || panel == nil {
-		return 0
+	type mergedPRUnblock struct {
+		owner        string
+		repoName     string
+		prNumber     int
+		closedIssues []int
 	}
-	raw, exists, err := o.store.GetRuntimeValue(ctx, prReviewGateQueueKey)
-	if err != nil || !exists || strings.TrimSpace(raw) == "" {
-		return 0
-	}
-	var queue []trackedPRReview
-	if err := json.Unmarshal([]byte(raw), &queue); err != nil || len(queue) == 0 {
-		return 0
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-
+	var mergedUnblocks []mergedPRUnblock
 	var primaryAdminID int64
-	if admins := o.wl.AdminUsers(); len(admins) > 0 {
-		primaryAdminID = admins[0].TelegramID
-	}
 
-	var remaining []trackedPRReview
-	processed := 0
-	for _, item := range queue {
-		snap, gErr := o.prGitHub.GetPullRequest(ctx, item.Owner, item.RepoName, item.PRNumber)
-		if gErr != nil {
-			o.log.Warn("pr review gate fetch error", "repo", item.Repo, "pr", item.PRNumber, "err", gErr)
-			remaining = append(remaining, item)
-			continue
+	processed := func() int {
+		o.prGateMu.Lock()
+		defer o.prGateMu.Unlock()
+		panel := o.prReviewPanel()
+		if o.prGitHub == nil || panel == nil {
+			return 0
 		}
-		if snap.State != "open" || snap.Merged {
-			if snap.Merged {
-				o.closeLinkedIssuesOnPRMerge(ctx, item.Owner, item.RepoName, item.PRURL, item.LinkedIssues, snap.Body, primaryAdminID)
-			}
-			o.cleanupPRPreviewIfConfigured(ctx, item.Repo, item.PRNumber)
-			processed++
-			continue
+		raw, exists, err := o.store.GetRuntimeValue(ctx, prReviewGateQueueKey)
+		if err != nil || !exists || strings.TrimSpace(raw) == "" {
+			return 0
 		}
-		if strings.TrimSpace(item.Branch) == "" {
-			item.Branch = snap.HeadRef
+		var queue []trackedPRReview
+		if err := json.Unmarshal([]byte(raw), &queue); err != nil || len(queue) == 0 {
+			return 0
 		}
-		if strings.TrimSpace(item.Title) == "" {
-			item.Title = snap.Title
+		if now.IsZero() {
+			now = time.Now().UTC()
 		}
 
-		// Post-GO human collaboration loop: handle human review comments, auto-rebase on merge conflicts,
-		// enforce the per-PR spend cap, and sweep untouched autonomous PRs after 7 days.
-		if item.Stage == "awaiting_human" {
-			keep, didWork := o.reconcileAwaitingHumanPR(ctx, &item, snap, now, primaryAdminID)
-			if didWork {
-				processed++
-			}
-			if keep {
-				remaining = append(remaining, item)
-			}
-			continue
+		if admins := o.wl.AdminUsers(); len(admins) > 0 {
+			primaryAdminID = admins[0].TelegramID
 		}
 
-		// If a fix-up round was dispatched, wait for a new head commit SHA before re-reviewing.
-		if item.LastReviewedSHA != "" && snap.HeadSHA == item.LastReviewedSHA {
-			if !item.FixDispatchedAt.IsZero() && now.Sub(item.FixDispatchedAt) < prReviewFixWaitMax {
+		var remaining []trackedPRReview
+		processed := 0
+		for _, item := range queue {
+			snap, gErr := o.prGitHub.GetPullRequest(ctx, item.Owner, item.RepoName, item.PRNumber)
+			if gErr != nil {
+				o.log.Warn("pr review gate fetch error", "repo", item.Repo, "pr", item.PRNumber, "err", gErr)
 				remaining = append(remaining, item)
 				continue
 			}
-			// Fix-up worker timed out without pushing a new commit -> self-reject cleanly.
-			reason := fmt.Sprintf("Auto-fix worker did not push a new commit on branch %s within %d minutes.", item.Branch, int(prReviewFixWaitMax.Minutes()))
-			o.rejectAndClosePR(ctx, item, snap, PRDiffReviewResult{
-				Decision: "reject",
-				Summary:  reason,
-			}, primaryAdminID)
-			processed++
-			continue
-		}
-
-		// Track when we first observe a new HeadSHA so GitHub Actions has a short grace window (90s)
-		// to register its workflow run before we conclude CI is absent ("none").
-		if snap.HeadSHA != "" && snap.HeadSHA != item.LastSeenSHA {
-			item.LastSeenSHA = snap.HeadSHA
-			item.LastSHASeenAt = now.UTC()
-		}
-
-		// Wait for GitHub Actions CI checks while still pending (capped at 20m) or briefly after a fresh push
-		// when GitHub Actions has not registered the workflow run yet (capped at 90s).
-		ageRef := item.EnqueuedAt
-		if !item.FixDispatchedAt.IsZero() && item.FixDispatchedAt.After(ageRef) {
-			ageRef = item.FixDispatchedAt
-		}
-		if snap.CIStatus == "pending" && now.Sub(ageRef) < prReviewCIWaitMax {
-			remaining = append(remaining, item)
-			continue
-		}
-		if snap.CIStatus == "none" && !item.LastSHASeenAt.IsZero() && now.Sub(item.LastSHASeenAt) < prReviewCIRegisterWait {
-			remaining = append(remaining, item)
-			continue
-		}
-
-		// Optional Gemini Code Assist grace wait: nudge once at 1m if silent, never deadlock past 4m.
-		if o.wl.PRGeminiCodeAssist && len(snap.GeminiComments) == 0 && now.Sub(ageRef) < prReviewGeminiWaitMax {
-			if !item.GeminiNudged && now.Sub(ageRef) >= prReviewGeminiNudgeAt {
-				if cErr := o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber, "/gemini review"); cErr != nil {
-					o.log.Warn("gemini review nudge comment failed", "repo", item.Repo, "pr", item.PRNumber, "err", cErr)
-				} else {
-					item.GeminiNudged = true
-				}
-			}
-			remaining = append(remaining, item)
-			continue
-		}
-
-		geminiText := formatGeminiComments(snap.GeminiComments)
-		rawReview, rErr := panel.ReviewPullRequestDiff(ctx, PRDiffReviewRequest{
-			Repo:           item.Repo,
-			PRNumber:       item.PRNumber,
-			PRURL:          snap.URL,
-			Title:          snap.Title,
-			Body:           snap.Body,
-			Diff:           snap.Diff,
-			CIStatus:       snap.CIStatus,
-			CISummary:      snap.CISummary,
-			GeminiComments: geminiText,
-			PriorFixRound:  item.FixRounds,
-		})
-		if rErr != nil {
-			o.log.Warn("3-persona pr diff review failed", "repo", item.Repo, "pr", item.PRNumber, "err", rErr)
-			remaining = append(remaining, item)
-			continue
-		}
-		review := NormalizePRDiffReview(rawReview, snap.CIStatus, item.FixRounds)
-		reviewRound := item.FixRounds + 1
-		// Post each blind reviewer's independent comment separately so the PR thread reflects real multi-persona review.
-		for _, rv := range review.Reviews {
-			personaComment := formatPersonaReviewComment(rv, reviewRound, snap.HeadSHA)
-			if pErr := o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber, personaComment); pErr != nil {
-				o.log.Warn("failed posting persona PR review comment", "repo", item.Repo, "pr", item.PRNumber, "persona", rv.Persona, "err", pErr)
-			}
-		}
-		// Post the Master Coordinator's deterministic GO / ITERATE / CLOSE verdict comment after all blind reviewers weigh in.
-		coordComment := formatMasterCoordinatorComment(review, snap, reviewRound, item.FixRounds)
-		if pErr := o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber, coordComment); pErr != nil {
-			o.log.Warn("failed posting master coordinator PR verdict comment", "repo", item.Repo, "pr", item.PRNumber, "err", pErr)
-		}
-
-		switch review.Decision {
-		case "recommend_approve":
-			item.EstimatedSpendUSD += prReviewBlindRoundEstUSD
-			o.maybeDeployPRPreview(ctx, item, snap, snap.Diff)
-			o.escalateReviewedPRToHuman(ctx, item, snap, review, primaryAdminID)
-			item.Stage = "awaiting_human"
-			item.ReadyForHumanAt = now.UTC()
-			item.LastReviewedSHA = snap.HeadSHA
-			item.FixDispatchedAt = time.Time{}
-			item.LastHumanFeedbackAt = o.latestHumanFeedbackTime(snap)
-			if item.LastHumanFeedbackAt.IsZero() {
-				item.LastHumanFeedbackAt = now.UTC()
-			}
-			remaining = append(remaining, item)
-			processed++
-		case "request_fix":
-			item.EstimatedSpendUSD += prReviewBlindRoundEstUSD
-			if item.FixRounds < prReviewMaxFixRounds && o.cloudrun != nil &&
-				item.EstimatedSpendUSD+prReviewWorkerDispatchEstUSD <= prReviewMaxSpendUSD {
-				if fErr := o.dispatchPRFixRound(ctx, item, snap, review, geminiText); fErr != nil {
-					o.log.Warn("pr fix-up dispatch failed; closing PR", "repo", item.Repo, "pr", item.PRNumber, "err", fErr)
-					o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID)
-					processed++
-				} else {
-					item.FixRounds++
-					item.EstimatedSpendUSD += prReviewWorkerDispatchEstUSD
-					item.LastReviewedSHA = snap.HeadSHA
-					item.FixDispatchedAt = now.UTC()
-					item.GeminiNudged = false
-					remaining = append(remaining, item)
-					processed++
-					_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
-						ActorID:    primaryAdminID,
-						EventType:  "pr_review_fix_dispatched",
-						BeforeText: fmt.Sprintf("%s #%d: %s", item.Repo, item.PRNumber, truncateRunes(item.Title, 80)),
-						AfterText:  fmt.Sprintf("Round %d auto-fix dispatched on %s (min=%.2f, ci=%s): %s", item.FixRounds, snap.URL, review.MinScore, snap.CIStatus, truncateRunes(review.Summary, 200)),
-						Decision:   fmt.Sprintf("fix_round_%d", item.FixRounds),
+			if snap.State != "open" || snap.Merged {
+				if snap.Merged {
+					closed := o.closeLinkedIssuesOnPRMerge(ctx, item.Owner, item.RepoName, item.PRURL, item.LinkedIssues, snap.Body, primaryAdminID)
+					mergedUnblocks = append(mergedUnblocks, mergedPRUnblock{
+						owner:        item.Owner,
+						repoName:     item.RepoName,
+						prNumber:     item.PRNumber,
+						closedIssues: closed,
 					})
 				}
-			} else {
+				o.cleanupPRPreviewIfConfigured(ctx, item.Repo, item.PRNumber)
+				processed++
+				continue
+			}
+			if strings.TrimSpace(item.Branch) == "" {
+				item.Branch = snap.HeadRef
+			}
+			if strings.TrimSpace(item.Title) == "" {
+				item.Title = snap.Title
+			}
+
+			// Post-GO human collaboration loop: handle human review comments, auto-rebase on merge conflicts,
+			// enforce the per-PR spend cap, and sweep untouched autonomous PRs after 7 days.
+			if item.Stage == "awaiting_human" {
+				keep, didWork := o.reconcileAwaitingHumanPR(ctx, &item, snap, now, primaryAdminID)
+				if didWork {
+					processed++
+				}
+				if keep {
+					remaining = append(remaining, item)
+				}
+				continue
+			}
+
+			// If a fix-up round was dispatched, wait for a new head commit SHA before re-reviewing.
+			if item.LastReviewedSHA != "" && snap.HeadSHA == item.LastReviewedSHA {
+				if !item.FixDispatchedAt.IsZero() && now.Sub(item.FixDispatchedAt) < prReviewFixWaitMax {
+					remaining = append(remaining, item)
+					continue
+				}
+				// Fix-up worker timed out without pushing a new commit -> self-reject cleanly.
+				reason := fmt.Sprintf("Auto-fix worker did not push a new commit on branch %s within %d minutes.", item.Branch, int(prReviewFixWaitMax.Minutes()))
+				o.rejectAndClosePR(ctx, item, snap, PRDiffReviewResult{
+					Decision: "reject",
+					Summary:  reason,
+				}, primaryAdminID)
+				processed++
+				continue
+			}
+
+			// Track when we first observe a new HeadSHA so GitHub Actions has a short grace window (90s)
+			// to register its workflow run before we conclude CI is absent ("none").
+			if snap.HeadSHA != "" && snap.HeadSHA != item.LastSeenSHA {
+				item.LastSeenSHA = snap.HeadSHA
+				item.LastSHASeenAt = now.UTC()
+			}
+
+			// Wait for GitHub Actions CI checks while still pending (capped at 20m) or briefly after a fresh push
+			// when GitHub Actions has not registered the workflow run yet (capped at 90s).
+			ageRef := item.EnqueuedAt
+			if !item.FixDispatchedAt.IsZero() && item.FixDispatchedAt.After(ageRef) {
+				ageRef = item.FixDispatchedAt
+			}
+			if snap.CIStatus == "pending" && now.Sub(ageRef) < prReviewCIWaitMax {
+				remaining = append(remaining, item)
+				continue
+			}
+			if snap.CIStatus == "none" && !item.LastSHASeenAt.IsZero() && now.Sub(item.LastSHASeenAt) < prReviewCIRegisterWait {
+				remaining = append(remaining, item)
+				continue
+			}
+
+			// Optional Gemini Code Assist grace wait: nudge once at 1m if silent, never deadlock past 4m.
+			if o.wl.PRGeminiCodeAssist && len(snap.GeminiComments) == 0 && now.Sub(ageRef) < prReviewGeminiWaitMax {
+				if !item.GeminiNudged && now.Sub(ageRef) >= prReviewGeminiNudgeAt {
+					if cErr := o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber, "/gemini review"); cErr != nil {
+						o.log.Warn("gemini review nudge comment failed", "repo", item.Repo, "pr", item.PRNumber, "err", cErr)
+					} else {
+						item.GeminiNudged = true
+					}
+				}
+				remaining = append(remaining, item)
+				continue
+			}
+
+			geminiText := formatGeminiComments(snap.GeminiComments)
+			rawReview, rErr := panel.ReviewPullRequestDiff(ctx, PRDiffReviewRequest{
+				Repo:           item.Repo,
+				PRNumber:       item.PRNumber,
+				PRURL:          snap.URL,
+				Title:          snap.Title,
+				Body:           snap.Body,
+				Diff:           snap.Diff,
+				CIStatus:       snap.CIStatus,
+				CISummary:      snap.CISummary,
+				GeminiComments: geminiText,
+				PriorFixRound:  item.FixRounds,
+			})
+			if rErr != nil {
+				o.log.Warn("3-persona pr diff review failed", "repo", item.Repo, "pr", item.PRNumber, "err", rErr)
+				remaining = append(remaining, item)
+				continue
+			}
+			review := NormalizePRDiffReview(rawReview, snap.CIStatus, item.FixRounds)
+			reviewRound := item.FixRounds + 1
+			// Post each blind reviewer's independent comment separately so the PR thread reflects real multi-persona review.
+			for _, rv := range review.Reviews {
+				personaComment := formatPersonaReviewComment(rv, reviewRound, snap.HeadSHA)
+				if pErr := o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber, personaComment); pErr != nil {
+					o.log.Warn("failed posting persona PR review comment", "repo", item.Repo, "pr", item.PRNumber, "persona", rv.Persona, "err", pErr)
+				}
+			}
+			// Post the Master Coordinator's deterministic GO / ITERATE / CLOSE verdict comment after all blind reviewers weigh in.
+			coordComment := formatMasterCoordinatorComment(review, snap, reviewRound, item.FixRounds)
+			if pErr := o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber, coordComment); pErr != nil {
+				o.log.Warn("failed posting master coordinator PR verdict comment", "repo", item.Repo, "pr", item.PRNumber, "err", pErr)
+			}
+
+			switch review.Decision {
+			case "recommend_approve":
+				item.EstimatedSpendUSD += prReviewBlindRoundEstUSD
+				o.maybeDeployPRPreview(ctx, item, snap, snap.Diff)
+				o.escalateReviewedPRToHuman(ctx, item, snap, review, primaryAdminID)
+				item.Stage = "awaiting_human"
+				item.ReadyForHumanAt = now.UTC()
+				item.LastReviewedSHA = snap.HeadSHA
+				item.FixDispatchedAt = time.Time{}
+				item.LastHumanFeedbackAt = o.latestHumanFeedbackTime(snap)
+				if item.LastHumanFeedbackAt.IsZero() {
+					item.LastHumanFeedbackAt = now.UTC()
+				}
+				remaining = append(remaining, item)
+				processed++
+			case "request_fix":
+				item.EstimatedSpendUSD += prReviewBlindRoundEstUSD
+				if item.FixRounds < prReviewMaxFixRounds && o.cloudrun != nil &&
+					item.EstimatedSpendUSD+prReviewWorkerDispatchEstUSD <= prReviewMaxSpendUSD {
+					if fErr := o.dispatchPRFixRound(ctx, item, snap, review, geminiText); fErr != nil {
+						o.log.Warn("pr fix-up dispatch failed; closing PR", "repo", item.Repo, "pr", item.PRNumber, "err", fErr)
+						o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID)
+						processed++
+					} else {
+						item.FixRounds++
+						item.EstimatedSpendUSD += prReviewWorkerDispatchEstUSD
+						item.LastReviewedSHA = snap.HeadSHA
+						item.FixDispatchedAt = now.UTC()
+						item.GeminiNudged = false
+						remaining = append(remaining, item)
+						processed++
+						_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+							ActorID:    primaryAdminID,
+							EventType:  "pr_review_fix_dispatched",
+							BeforeText: fmt.Sprintf("%s #%d: %s", item.Repo, item.PRNumber, truncateRunes(item.Title, 80)),
+							AfterText:  fmt.Sprintf("Round %d auto-fix dispatched on %s (min=%.2f, ci=%s): %s", item.FixRounds, snap.URL, review.MinScore, snap.CIStatus, truncateRunes(review.Summary, 200)),
+							Decision:   fmt.Sprintf("fix_round_%d", item.FixRounds),
+						})
+					}
+				} else {
+					o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID)
+					processed++
+				}
+			default:
 				o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID)
 				processed++
 			}
-		default:
-			o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID)
-			processed++
 		}
-	}
 
-	if b, err := json.Marshal(remaining); err == nil {
-		_ = o.store.SetRuntimeValue(ctx, prReviewGateQueueKey, string(b))
+		if b, err := json.Marshal(remaining); err == nil {
+			_ = o.store.SetRuntimeValue(ctx, prReviewGateQueueKey, string(b))
+		}
+		return processed
+	}()
+
+	for _, ev := range mergedUnblocks {
+		o.unblockDependentIssuesOnPRMerge(ctx, ev.owner, ev.repoName, ev.prNumber, ev.closedIssues, primaryAdminID, now)
 	}
 	return processed
 }
