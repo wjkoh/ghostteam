@@ -112,6 +112,72 @@ func (c *Compiler) ReviewPullRequestDiff(ctx context.Context, req orchestrator.P
 	return orchestrator.NormalizePRDiffReview(res, req.CIStatus, req.PriorFixRound), nil
 }
 
+func isGeneratedDiffPath(path string) bool {
+	p := strings.ToLower(strings.TrimSpace(path))
+	switch {
+	case strings.HasSuffix(p, ".pb.go"),
+		strings.HasSuffix(p, ".connect.go"),
+		strings.HasSuffix(p, "_connect.go"),
+		strings.HasSuffix(p, ".min.js"),
+		strings.HasSuffix(p, ".min.css"),
+		strings.HasSuffix(p, "/go.sum"), p == "go.sum",
+		strings.HasSuffix(p, "/flake.lock"), p == "flake.lock",
+		strings.HasSuffix(p, "/package-lock.json"), p == "package-lock.json",
+		strings.HasSuffix(p, "/pnpm-lock.yaml"), p == "pnpm-lock.yaml",
+		strings.HasSuffix(p, "/yarn.lock"), p == "yarn.lock":
+		return true
+	default:
+		return false
+	}
+}
+
+// filterGeneratedDiffSections omits bulky generated files (such as protobuf stubs and lockfiles)
+// from unified PR diffs while preserving a 1-line line-delta summary so blind reviewers spend
+// their context budget on handwritten code rather than truncating inside generated files.
+func filterGeneratedDiffSections(rawDiff string) string {
+	if !strings.Contains(rawDiff, "diff --git ") {
+		return rawDiff
+	}
+	parts := strings.Split(rawDiff, "diff --git ")
+	var handWritten strings.Builder
+	var omitted []string
+	if prefix := strings.TrimSpace(parts[0]); prefix != "" {
+		handWritten.WriteString(prefix)
+		handWritten.WriteByte('\n')
+	}
+	for _, sec := range parts[1:] {
+		firstLine, _, _ := strings.Cut(sec, "\n")
+		fields := strings.Fields(firstLine)
+		filePath := ""
+		if len(fields) >= 2 {
+			filePath = strings.TrimPrefix(fields[1], "b/")
+		}
+		if isGeneratedDiffPath(filePath) {
+			adds, dels := 0, 0
+			for _, ln := range strings.Split(sec, "\n") {
+				if strings.HasPrefix(ln, "+") && !strings.HasPrefix(ln, "+++") {
+					adds++
+				} else if strings.HasPrefix(ln, "-") && !strings.HasPrefix(ln, "---") {
+					dels++
+				}
+			}
+			omitted = append(omitted, fmt.Sprintf("- %s (+%d/-%d generated lines omitted)", filePath, adds, dels))
+			continue
+		}
+		handWritten.WriteString("diff --git ")
+		handWritten.WriteString(sec)
+	}
+	if len(omitted) == 0 {
+		return rawDiff
+	}
+	var out strings.Builder
+	out.WriteString("Generated files omitted from diff:\n")
+	out.WriteString(strings.Join(omitted, "\n"))
+	out.WriteString("\n\n")
+	out.WriteString(handWritten.String())
+	return out.String()
+}
+
 func buildPRReviewEvidencePrompt(req orchestrator.PRDiffReviewRequest) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Repository: %s\nPull Request: #%d (%s)\nTitle: %s\nPrior Fix Rounds Used: %d\nCI Status: %s (%s)\n",
@@ -124,6 +190,6 @@ func buildPRReviewEvidencePrompt(req orchestrator.PRDiffReviewRequest) string {
 	} else {
 		b.WriteString("\nGemini Code Assist Feedback: none posted.\n")
 	}
-	fmt.Fprintf(&b, "\nUnified Git Diff:\n%s\n", truncateRunes(req.Diff, 18000))
+	fmt.Fprintf(&b, "\nUnified Git Diff:\n%s\n", truncateRunes(filterGeneratedDiffSections(req.Diff), 48000))
 	return b.String()
 }

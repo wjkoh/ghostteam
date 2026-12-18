@@ -108,3 +108,18 @@ func TestBlindParallelPRReviewersIndependentCallsAndSplitVote(t *testing.T) {
 		t.Fatalf("expected explicit dissent metadata, got quorum=%q dissent=%q", res.QuorumLabel, res.DissentSummary)
 	}
 }
+
+func TestFilterGeneratedDiffSections(t *testing.T) {
+	t.Parallel()
+	raw := "diff --git a/gen/book/v1/book.pb.go b/gen/book/v1/book.pb.go\n--- a/gen/book/v1/book.pb.go\n+++ b/gen/book/v1/book.pb.go\n+generated line 1\n+generated line 2\ndiff --git a/internal/engine/ontology.go b/internal/engine/ontology.go\n--- /dev/null\n+++ b/internal/engine/ontology.go\n+func ValidateOntology() error { return nil }\n"
+	got := filterGeneratedDiffSections(raw)
+	if strings.Contains(got, "+generated line 1") {
+		t.Fatalf("expected generated protobuf lines omitted, got:\n%s", got)
+	}
+	if !strings.Contains(got, "gen/book/v1/book.pb.go (+2/-0 generated lines omitted)") {
+		t.Fatalf("expected generated file summary line, got:\n%s", got)
+	}
+	if !strings.Contains(got, "func ValidateOntology() error") {
+		t.Fatalf("expected handwritten Go code preserved, got:\n%s", got)
+	}
+}
