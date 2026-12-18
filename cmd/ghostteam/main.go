@@ -45,6 +45,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
+	case "token":
+		if err := app.RunTokenCLI(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		usage()
 		os.Exit(2)
@@ -52,5 +57,5 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "Usage: ghostteam <serve|watch-audio|upload-audio|validate-config|seed-gaps|version> [flags]")
+	fmt.Fprintln(os.Stderr, "Usage: ghostteam <serve|watch-audio|upload-audio|token|validate-config|seed-gaps|version> [flags]")
 }

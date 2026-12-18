@@ -15,34 +15,46 @@ import (
 )
 
 const (
-	prReviewGateQueueKey   = "pr_review_gate_queue"
-	prReviewCIWaitMax      = 20 * time.Minute
-	prReviewCIRegisterWait = 90 * time.Second
-	prReviewGeminiNudgeAt  = 1 * time.Minute
-	prReviewGeminiWaitMax  = 4 * time.Minute
-	prReviewFixWaitMax     = 25 * time.Minute
-	prReviewMaxFixRounds   = 2
-	prReviewMinPassScore   = 0.80
-	prReviewMildDissentMin = 0.65
+	prReviewGateQueueKey         = "pr_review_gate_queue"
+	prReviewCIWaitMax            = 20 * time.Minute
+	prReviewCIRegisterWait       = 90 * time.Second
+	prReviewGeminiNudgeAt        = 1 * time.Minute
+	prReviewGeminiWaitMax        = 4 * time.Minute
+	prReviewFixWaitMax           = 25 * time.Minute
+	prReviewMaxFixRounds         = 2
+	prReviewMaxHumanFixRounds    = 2
+	prReviewMaxSpendUSD          = 2.00
+	prReviewBlindRoundEstUSD     = 0.15
+	prReviewWorkerDispatchEstUSD = 0.45
+	prReviewStaleAfter           = 7 * 24 * time.Hour
+	prReviewMinPassScore         = 0.80
+	prReviewMildDissentMin       = 0.65
 )
 
 type trackedPRReview struct {
-	Repo            string    `json:"repo"`
-	Owner           string    `json:"owner"`
-	RepoName        string    `json:"repo_name"`
-	PRNumber        int       `json:"pr_number"`
-	PRURL           string    `json:"pr_url"`
-	Title           string    `json:"title"`
-	Branch          string    `json:"branch"`
-	TaskID          string    `json:"task_id"`
-	Summary         string    `json:"summary"`
-	EnqueuedAt      time.Time `json:"enqueued_at"`
-	GeminiNudged    bool      `json:"gemini_nudged,omitempty"`
-	FixRounds       int       `json:"fix_rounds,omitempty"`
-	LastReviewedSHA string    `json:"last_reviewed_sha,omitempty"`
-	LastSeenSHA     string    `json:"last_seen_sha,omitempty"`
-	LastSHASeenAt   time.Time `json:"last_sha_seen_at,omitempty"`
-	FixDispatchedAt time.Time `json:"fix_dispatched_at,omitempty"`
+	Repo                string    `json:"repo"`
+	Owner               string    `json:"owner"`
+	RepoName            string    `json:"repo_name"`
+	PRNumber            int       `json:"pr_number"`
+	PRURL               string    `json:"pr_url"`
+	Title               string    `json:"title"`
+	Branch              string    `json:"branch"`
+	TaskID              string    `json:"task_id"`
+	Summary             string    `json:"summary"`
+	EnqueuedAt          time.Time `json:"enqueued_at"`
+	Stage               string    `json:"stage,omitempty"` // "" (blind_review) | "awaiting_human"
+	ReadyForHumanAt     time.Time `json:"ready_for_human_at,omitempty"`
+	GeminiNudged        bool      `json:"gemini_nudged,omitempty"`
+	FixRounds           int       `json:"fix_rounds,omitempty"`
+	HumanFixRounds      int       `json:"human_fix_rounds,omitempty"`
+	LastHumanFeedbackAt time.Time `json:"last_human_feedback_at,omitempty"`
+	LastRebasedSHA      string    `json:"last_rebased_sha,omitempty"`
+	EstimatedSpendUSD   float64   `json:"estimated_spend_usd,omitempty"`
+	SpendCapNotified    bool      `json:"spend_cap_notified,omitempty"`
+	LastReviewedSHA     string    `json:"last_reviewed_sha,omitempty"`
+	LastSeenSHA         string    `json:"last_seen_sha,omitempty"`
+	LastSHASeenAt       time.Time `json:"last_sha_seen_at,omitempty"`
+	FixDispatchedAt     time.Time `json:"fix_dispatched_at,omitempty"`
 }
 
 func (o *Orchestrator) prReviewPanel() PRReviewPanel {
@@ -195,6 +207,19 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 			item.Title = snap.Title
 		}
 
+		// Post-GO human collaboration loop: handle human review comments, auto-rebase on merge conflicts,
+		// enforce the per-PR spend cap, and sweep untouched autonomous PRs after 7 days.
+		if item.Stage == "awaiting_human" {
+			keep, didWork := o.reconcileAwaitingHumanPR(ctx, &item, snap, now, primaryAdminID)
+			if didWork {
+				processed++
+			}
+			if keep {
+				remaining = append(remaining, item)
+			}
+			continue
+		}
+
 		// If a fix-up round was dispatched, wait for a new head commit SHA before re-reviewing.
 		if item.LastReviewedSHA != "" && snap.HeadSHA == item.LastReviewedSHA {
 			if !item.FixDispatchedAt.IsZero() && now.Sub(item.FixDispatchedAt) < prReviewFixWaitMax {
@@ -281,16 +306,29 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 
 		switch review.Decision {
 		case "recommend_approve":
+			item.EstimatedSpendUSD += prReviewBlindRoundEstUSD
 			o.escalateReviewedPRToHuman(ctx, item, snap, review, primaryAdminID)
+			item.Stage = "awaiting_human"
+			item.ReadyForHumanAt = now.UTC()
+			item.LastReviewedSHA = snap.HeadSHA
+			item.FixDispatchedAt = time.Time{}
+			item.LastHumanFeedbackAt = o.latestHumanFeedbackTime(snap)
+			if item.LastHumanFeedbackAt.IsZero() {
+				item.LastHumanFeedbackAt = now.UTC()
+			}
+			remaining = append(remaining, item)
 			processed++
 		case "request_fix":
-			if item.FixRounds < prReviewMaxFixRounds && o.cloudrun != nil {
+			item.EstimatedSpendUSD += prReviewBlindRoundEstUSD
+			if item.FixRounds < prReviewMaxFixRounds && o.cloudrun != nil &&
+				item.EstimatedSpendUSD+prReviewWorkerDispatchEstUSD <= prReviewMaxSpendUSD {
 				if fErr := o.dispatchPRFixRound(ctx, item, snap, review, geminiText); fErr != nil {
 					o.log.Warn("pr fix-up dispatch failed; closing PR", "repo", item.Repo, "pr", item.PRNumber, "err", fErr)
 					o.rejectAndClosePR(ctx, item, snap, review, primaryAdminID)
 					processed++
 				} else {
 					item.FixRounds++
+					item.EstimatedSpendUSD += prReviewWorkerDispatchEstUSD
 					item.LastReviewedSHA = snap.HeadSHA
 					item.FixDispatchedAt = now.UTC()
 					item.GeminiNudged = false
@@ -658,4 +696,277 @@ func formatMasterCoordinatorComment(review PRDiffReviewResult, snap builder.PRSn
 		fmt.Fprintf(&b, "\n**Fix Checklist:**\n%s\n", strings.TrimSpace(review.FixInstructions))
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func (o *Orchestrator) isHumanReviewerLogin(login, prAuthor string) bool {
+	clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(login), "@"))
+	if clean == "" || strings.HasSuffix(clean, "[bot]") || strings.Contains(clean, "gemini-code-assist") {
+		return false
+	}
+	if len(o.wl.PRReviewers) > 0 {
+		for _, r := range o.wl.PRReviewers {
+			if strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(r), "@"), clean) {
+				return true
+			}
+		}
+		return false
+	}
+	return !strings.EqualFold(clean, strings.TrimSpace(prAuthor))
+}
+
+func (o *Orchestrator) latestHumanFeedbackTime(snap builder.PRSnapshot) time.Time {
+	var latest time.Time
+	for _, c := range snap.Comments {
+		if !o.isHumanReviewerLogin(c.Author, snap.Author) {
+			continue
+		}
+		if c.CreatedAt.After(latest) {
+			latest = c.CreatedAt
+		}
+	}
+	return latest
+}
+
+func (o *Orchestrator) collectNewHumanFeedback(snap builder.PRSnapshot, after time.Time) ([]builder.PRComment, time.Time) {
+	var out []builder.PRComment
+	latest := after
+	for _, c := range snap.Comments {
+		if !o.isHumanReviewerLogin(c.Author, snap.Author) {
+			continue
+		}
+		if !after.IsZero() && !c.CreatedAt.After(after) {
+			continue
+		}
+		if strings.EqualFold(c.State, "APPROVED") && strings.TrimSpace(c.Body) == "" {
+			continue
+		}
+		if c.CreatedAt.After(latest) {
+			latest = c.CreatedAt
+		}
+		out = append(out, c)
+	}
+	return out, latest
+}
+
+func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *trackedPRReview, snap builder.PRSnapshot, now time.Time, primaryAdminID int64) (keep bool, didWork bool) {
+	// 1. If a human-feedback fix or auto-rebase worker is in flight, wait for a new HeadSHA and CI completion.
+	if !item.FixDispatchedAt.IsZero() {
+		if snap.HeadSHA == item.LastReviewedSHA {
+			if now.Sub(item.FixDispatchedAt) < prReviewFixWaitMax {
+				return true, false
+			}
+			// Clear timed-out worker marker without closing a human-reviewed PR.
+			item.FixDispatchedAt = time.Time{}
+			return true, false
+		}
+		if snap.HeadSHA != item.LastSeenSHA {
+			item.LastSeenSHA = snap.HeadSHA
+			item.LastSHASeenAt = now.UTC()
+		}
+		if snap.CIStatus == "pending" && now.Sub(item.FixDispatchedAt) < prReviewCIWaitMax {
+			return true, false
+		}
+		if snap.CIStatus == "none" && !item.LastSHASeenAt.IsZero() && now.Sub(item.LastSHASeenAt) < prReviewCIRegisterWait {
+			return true, false
+		}
+		item.LastReviewedSHA = snap.HeadSHA
+		item.FixDispatchedAt = time.Time{}
+		item.ReadyForHumanAt = now.UTC()
+		shortSHA := snap.HeadSHA
+		if len(shortSHA) > 7 {
+			shortSHA = shortSHA[:7]
+		}
+		_ = o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber,
+			fmt.Sprintf("### ✅ Follow-Up Push Verified\n\nCommit `%s` finished CI with status `%s`. Ready for your review.", shortSHA, snap.CIStatus))
+		return true, true
+	}
+
+	// 2. Auto-rebase when base branch moved and created a merge conflict ("dirty").
+	if strings.EqualFold(snap.MergeableState, "dirty") && item.LastRebasedSHA != snap.HeadSHA && o.cloudrun != nil {
+		if item.EstimatedSpendUSD+prReviewWorkerDispatchEstUSD > prReviewMaxSpendUSD {
+			o.notifyPRSpendCapOnce(ctx, item, snap, primaryAdminID)
+			return true, false
+		}
+		if err := o.dispatchPRRebase(ctx, *item, snap); err != nil {
+			o.log.Warn("pr auto-rebase dispatch failed", "repo", item.Repo, "pr", item.PRNumber, "err", err)
+		} else {
+			item.LastRebasedSHA = snap.HeadSHA
+			item.LastReviewedSHA = snap.HeadSHA
+			item.FixDispatchedAt = now.UTC()
+			item.EstimatedSpendUSD += prReviewWorkerDispatchEstUSD
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				ActorID:    primaryAdminID,
+				EventType:  "pr_auto_rebase_dispatched",
+				BeforeText: fmt.Sprintf("%s #%d: merge conflict", item.Repo, item.PRNumber),
+				AfterText:  fmt.Sprintf("Auto-rebase dispatched on branch %s (%s)", item.Branch, snap.URL),
+				Decision:   "auto_rebase",
+			})
+			return true, true
+		}
+	}
+
+	// 3. Respond automatically to new human reviewer comments or CHANGES_REQUESTED reviews.
+	if feedback, latestAt := o.collectNewHumanFeedback(snap, item.LastHumanFeedbackAt); len(feedback) > 0 && o.cloudrun != nil {
+		if item.HumanFixRounds >= prReviewMaxHumanFixRounds || item.EstimatedSpendUSD+prReviewWorkerDispatchEstUSD > prReviewMaxSpendUSD {
+			item.LastHumanFeedbackAt = latestAt
+			o.notifyPRSpendCapOnce(ctx, item, snap, primaryAdminID)
+			return true, false
+		}
+		if err := o.dispatchHumanFeedbackFix(ctx, *item, snap, feedback); err != nil {
+			o.log.Warn("human feedback fix dispatch failed", "repo", item.Repo, "pr", item.PRNumber, "err", err)
+		} else {
+			item.HumanFixRounds++
+			item.LastHumanFeedbackAt = latestAt
+			item.LastReviewedSHA = snap.HeadSHA
+			item.FixDispatchedAt = now.UTC()
+			item.EstimatedSpendUSD += prReviewWorkerDispatchEstUSD
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				ActorID:    primaryAdminID,
+				EventType:  "pr_human_feedback_dispatched",
+				BeforeText: fmt.Sprintf("%s #%d: %d human comment(s)", item.Repo, item.PRNumber, len(feedback)),
+				AfterText:  fmt.Sprintf("Human feedback round %d dispatched on %s", item.HumanFixRounds, snap.URL),
+				Decision:   fmt.Sprintf("human_fix_%d", item.HumanFixRounds),
+			})
+			return true, true
+		}
+	}
+
+	// 4. Stale autonomous PR sweeper: close untouched PRs cleanly after 7 days.
+	lastActivity := item.ReadyForHumanAt
+	if snap.UpdatedAt.After(lastActivity) {
+		lastActivity = snap.UpdatedAt
+	}
+	if item.LastHumanFeedbackAt.After(lastActivity) {
+		lastActivity = item.LastHumanFeedbackAt
+	}
+	if !lastActivity.IsZero() && now.Sub(lastActivity) >= prReviewStaleAfter {
+		_ = o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber,
+			"### 🧹 Auto-Closed Stale Autonomous PR\n\nClosing this autonomous pull request after 7 days with no merge or reviewer activity to keep the repository clean. Reopen or trigger a fresh run anytime.")
+		if cErr := o.prGitHub.ClosePullRequest(ctx, item.Owner, item.RepoName, item.PRNumber); cErr != nil {
+			o.log.Warn("failed closing stale autonomous PR", "repo", item.Repo, "pr", item.PRNumber, "err", cErr)
+			return true, false
+		}
+		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			ActorID:    primaryAdminID,
+			EventType:  "pr_stale_closed",
+			BeforeText: fmt.Sprintf("%s #%d: %s", item.Repo, item.PRNumber, truncateRunes(item.Title, 80)),
+			AfterText:  fmt.Sprintf("Auto-closed stale PR after 7 days: %s", snap.URL),
+			Decision:   "stale_closed",
+		})
+		return false, true
+	}
+
+	return true, false
+}
+
+func (o *Orchestrator) notifyPRSpendCapOnce(ctx context.Context, item *trackedPRReview, snap builder.PRSnapshot, primaryAdminID int64) {
+	if item.SpendCapNotified {
+		return
+	}
+	item.SpendCapNotified = true
+	_ = o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber,
+		fmt.Sprintf("### 💰 Per-PR Automation Cap Reached\n\nThis autonomous PR reached its per-PR automation cap (\\$%.2f / %d human fix rounds). Pausing automatic pushes so a human reviewer can take over cleanly.", prReviewMaxSpendUSD, prReviewMaxHumanFixRounds))
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:    primaryAdminID,
+		EventType:  "pr_spend_cap_reached",
+		BeforeText: fmt.Sprintf("%s #%d", item.Repo, item.PRNumber),
+		AfterText:  fmt.Sprintf("Paused further auto-fixes at est \\$%.2f on %s", item.EstimatedSpendUSD, snap.URL),
+		Decision:   "spend_cap_paused",
+	})
+}
+
+func (o *Orchestrator) dispatchHumanFeedbackFix(ctx context.Context, item trackedPRReview, snap builder.PRSnapshot, feedback []builder.PRComment) error {
+	if o.cloudrun == nil {
+		return fmt.Errorf("cloudrun runner unavailable")
+	}
+	var fb strings.Builder
+	for _, c := range feedback {
+		loc := ""
+		if c.Path != "" {
+			loc = fmt.Sprintf(" (%s:%d)", c.Path, c.Line)
+		}
+		state := ""
+		if c.State != "" {
+			state = " [" + c.State + "]"
+		}
+		fmt.Fprintf(&fb, "- @%s%s%s: %s\n", c.Author, state, loc, truncateRunes(c.Body, 600))
+	}
+	authorName, authorEmail := parseNameEmail(o.wl.PRCommitAuthor)
+	if authorName == "" || authorEmail == "" {
+		authorName, authorEmail = parseNameEmail(o.wl.PRCoAuthor)
+	}
+	objective := fmt.Sprintf(
+		"Address human reviewer feedback on open GitHub Pull Request #%d (%s) in repository %s on branch %s.\n"+
+			"Human Reviewer Feedback:\n%s\n"+
+			"Steps:\n"+
+			"1) Work directly in pre-cloned /workspace/repo on branch %s.\n"+
+			"2) Implement every requested change cleanly and add or update regression tests.\n"+
+			"3) Run gofmt, go vet ./..., and go test -race -count=1 ./... (or the repo's native test suite) until every check passes.\n"+
+			"4) Commit and push to origin %s.\n"+
+			"5) Use native github_pr (action='comment') on PR #%d to post a crisp summary of each human comment addressed and the exact verification commands passed.\n\n%s",
+		item.PRNumber, snap.URL, item.Repo, item.Branch, fb.String(), item.Branch, item.Branch, item.PRNumber, o.prAuthorshipAndBodyRules(),
+	)
+	payloadMap := map[string]any{
+		"objective": objective,
+		"repo":      item.Repo,
+		"branch":    item.Branch,
+		"pr_number": item.PRNumber,
+		"mode":      "self_improve_pr_fix",
+		"submode":   "human_feedback",
+		"max_turns": 16,
+	}
+	if authorName != "" && authorEmail != "" {
+		payloadMap["git_author_name"] = authorName
+		payloadMap["git_author_email"] = authorEmail
+	}
+	payload, _ := json.Marshal(payloadMap)
+	_, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+		Kind:        "agent_task",
+		PayloadJSON: string(payload),
+	})
+	if o.telemetry != nil {
+		o.telemetry.RecordEvent("cloudrun_dispatch", err == nil)
+	}
+	return err
+}
+
+func (o *Orchestrator) dispatchPRRebase(ctx context.Context, item trackedPRReview, snap builder.PRSnapshot) error {
+	if o.cloudrun == nil {
+		return fmt.Errorf("cloudrun runner unavailable")
+	}
+	authorName, authorEmail := parseNameEmail(o.wl.PRCommitAuthor)
+	if authorName == "" || authorEmail == "" {
+		authorName, authorEmail = parseNameEmail(o.wl.PRCoAuthor)
+	}
+	objective := fmt.Sprintf(
+		"Rebase open GitHub Pull Request #%d (%s) in repository %s on branch %s onto latest origin/main to resolve merge conflicts.\n"+
+			"Steps:\n"+
+			"1) Inside /workspace/repo on branch %s, run git fetch origin main and git rebase origin/main, resolving any conflicts cleanly without dropping PR behavior.\n"+
+			"2) Run gofmt, go vet ./..., and go test -race -count=1 ./... (or the repo's native test suite) until all checks pass.\n"+
+			"3) Push cleanly with git push --force-with-lease origin %s.\n"+
+			"4) Use native github_pr (action='comment') on PR #%d with heading `### 🔀 Auto-Rebase Complete` summarizing conflict resolution and passing verification.\n\n%s",
+		item.PRNumber, snap.URL, item.Repo, item.Branch, item.Branch, item.Branch, item.PRNumber, o.prAuthorshipAndBodyRules(),
+	)
+	payloadMap := map[string]any{
+		"objective": objective,
+		"repo":      item.Repo,
+		"branch":    item.Branch,
+		"pr_number": item.PRNumber,
+		"mode":      "self_improve_pr_fix",
+		"submode":   "auto_rebase",
+		"max_turns": 12,
+	}
+	if authorName != "" && authorEmail != "" {
+		payloadMap["git_author_name"] = authorName
+		payloadMap["git_author_email"] = authorEmail
+	}
+	payload, _ := json.Marshal(payloadMap)
+	_, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+		Kind:        "agent_task",
+		PayloadJSON: string(payload),
+	})
+	if o.telemetry != nil {
+		o.telemetry.RecordEvent("cloudrun_dispatch", err == nil)
+	}
+	return err
 }

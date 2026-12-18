@@ -349,6 +349,9 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	if crCfg.Enabled() {
 		crRunner = cloudrun.NewClient(crCfg)
 		logger.Info("cloud run worker job dispatch enabled", "job", crCfg.JobName, "region", crCfg.Region)
+	} else if dCfg := cloudrun.DockerConfigFromEnv(); dCfg.Enabled() {
+		crRunner = cloudrun.NewDockerJobRunner(dCfg)
+		logger.Info("local docker sandbox worker enabled", "image", dCfg.Image, "results_dir", dCfg.ResultsDir)
 	}
 
 	var prGitHub orchestrator.PRGitHubClient
@@ -481,6 +484,8 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	if dashToken != "" {
 		logger.Info("web approval dashboard enabled at /")
 	}
+
+	registerMCPAndA2A(mux, wl, st, crRunner, strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")))
 
 	if workCtx == nil {
 		workCtx = context.Background()

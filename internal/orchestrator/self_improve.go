@@ -387,6 +387,32 @@ func (o *Orchestrator) collectSelfImproveSignals(ctx context.Context) (fingerpri
 		openTickets = tb.String()
 	}
 
+	// 5. Recent GhostBook friction and editorial halt trajectories so book tooling pain drives targeted PRs.
+	if trajs, err := o.store.ListRecentTrajectories(ctx, 25); err == nil && len(trajs) > 0 {
+		var fb strings.Builder
+		frictionCount := 0
+		for _, tr := range trajs {
+			et := strings.ToLower(strings.TrimSpace(tr.EventType))
+			if strings.Contains(et, "editorial_gate_halted") ||
+				strings.Contains(et, "surgical_patch_failed") ||
+				strings.Contains(et, "ghostbook") ||
+				strings.Contains(strings.ToLower(tr.AfterText), "patch_chapter") {
+				fmt.Fprintf(&fb, "- [book_friction:%s] %s -> %s\n", tr.EventType, truncateRunes(tr.BeforeText, 90), truncateRunes(tr.AfterText, 160))
+				frictionCount++
+				if frictionCount >= 5 {
+					break
+				}
+			}
+		}
+		if frictionCount > 0 {
+			fpParts = append(fpParts, fmt.Sprintf("book_friction:%d", frictionCount))
+			if recentErrors != "" {
+				recentErrors += "\n"
+			}
+			recentErrors += fb.String()
+		}
+	}
+
 	if len(fpParts) == 0 {
 		fingerprint = "idle:empty"
 	} else {

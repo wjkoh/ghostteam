@@ -30,7 +30,9 @@ func ParsePRURL(rawURL string) (owner, repo string, number int, ok bool) {
 
 // PRComment represents a GitHub issue comment, review body, or inline review comment on a PR.
 type PRComment struct {
+	ID        int64
 	Author    string
+	State     string // Optional review state, e.g. "CHANGES_REQUESTED", "APPROVED", "COMMENTED"
 	Body      string
 	Path      string
 	Line      int
@@ -48,6 +50,8 @@ type PRSnapshot struct {
 	State          string // "open" | "closed"
 	Merged         bool
 	Draft          bool
+	MergeableState string // "clean" | "dirty" | "behind" | "unstable" | "unknown"
+	UpdatedAt      time.Time
 	Author         string
 	HeadRef        string
 	HeadSHA        string
@@ -121,14 +125,16 @@ func (c *PRReviewClient) GetPullRequest(ctx context.Context, owner, repo string,
 		return snap, fmt.Errorf("github get PR %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
 	}
 	var prResp struct {
-		Number  int    `json:"number"`
-		HTMLURL string `json:"html_url"`
-		Title   string `json:"title"`
-		Body    string `json:"body"`
-		State   string `json:"state"`
-		Merged  bool   `json:"merged"`
-		Draft   bool   `json:"draft"`
-		User    struct {
+		Number         int       `json:"number"`
+		HTMLURL        string    `json:"html_url"`
+		Title          string    `json:"title"`
+		Body           string    `json:"body"`
+		State          string    `json:"state"`
+		Merged         bool      `json:"merged"`
+		Draft          bool      `json:"draft"`
+		MergeableState string    `json:"mergeable_state"`
+		UpdatedAt      time.Time `json:"updated_at"`
+		User           struct {
 			Login string `json:"login"`
 		} `json:"user"`
 		Head struct {
@@ -140,18 +146,20 @@ func (c *PRReviewClient) GetPullRequest(ctx context.Context, owner, repo string,
 		return snap, fmt.Errorf("decode PR %s/%s#%d: %w", owner, repo, number, err)
 	}
 	snap = PRSnapshot{
-		Owner:   owner,
-		Repo:    repo,
-		Number:  prResp.Number,
-		URL:     strings.TrimSpace(prResp.HTMLURL),
-		Title:   strings.TrimSpace(prResp.Title),
-		Body:    prResp.Body,
-		State:   strings.ToLower(strings.TrimSpace(prResp.State)),
-		Merged:  prResp.Merged,
-		Draft:   prResp.Draft,
-		Author:  strings.TrimSpace(prResp.User.Login),
-		HeadRef: strings.TrimSpace(prResp.Head.Ref),
-		HeadSHA: strings.TrimSpace(prResp.Head.SHA),
+		Owner:          owner,
+		Repo:           repo,
+		Number:         prResp.Number,
+		URL:            strings.TrimSpace(prResp.HTMLURL),
+		Title:          strings.TrimSpace(prResp.Title),
+		Body:           prResp.Body,
+		State:          strings.ToLower(strings.TrimSpace(prResp.State)),
+		Merged:         prResp.Merged,
+		Draft:          prResp.Draft,
+		MergeableState: strings.ToLower(strings.TrimSpace(prResp.MergeableState)),
+		UpdatedAt:      prResp.UpdatedAt,
+		Author:         strings.TrimSpace(prResp.User.Login),
+		HeadRef:        strings.TrimSpace(prResp.Head.Ref),
+		HeadSHA:        strings.TrimSpace(prResp.Head.SHA),
 	}
 	if snap.URL == "" {
 		snap.URL = fmt.Sprintf("https://github.com/%s/%s/pull/%d", owner, repo, number)
@@ -336,6 +344,7 @@ func (c *PRReviewClient) fetchAllComments(ctx context.Context, owner, repo strin
 	issueURL := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=30", c.apiBase, owner, repo, number)
 	if st, raw, err := c.do(ctx, http.MethodGet, issueURL, "application/vnd.github+json", nil, 256<<10); err == nil && st >= 200 && st < 300 {
 		var items []struct {
+			ID        int64     `json:"id"`
 			Body      string    `json:"body"`
 			CreatedAt time.Time `json:"created_at"`
 			User      struct {
@@ -346,6 +355,7 @@ func (c *PRReviewClient) fetchAllComments(ctx context.Context, owner, repo strin
 			for _, it := range items {
 				if strings.TrimSpace(it.Body) != "" {
 					out = append(out, PRComment{
+						ID:        it.ID,
 						Author:    strings.TrimSpace(it.User.Login),
 						Body:      strings.TrimSpace(it.Body),
 						CreatedAt: it.CreatedAt,
@@ -355,10 +365,12 @@ func (c *PRReviewClient) fetchAllComments(ctx context.Context, owner, repo strin
 		}
 	}
 
-	// 2. Pull request reviews (top-level review bodies, e.g., Gemini Code Assist summary).
+	// 2. Pull request reviews (top-level review bodies, e.g., Gemini Code Assist or human reviewers).
 	revURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews?per_page=30", c.apiBase, owner, repo, number)
 	if st, raw, err := c.do(ctx, http.MethodGet, revURL, "application/vnd.github+json", nil, 256<<10); err == nil && st >= 200 && st < 300 {
 		var items []struct {
+			ID          int64     `json:"id"`
+			State       string    `json:"state"`
 			Body        string    `json:"body"`
 			SubmittedAt time.Time `json:"submitted_at"`
 			User        struct {
@@ -367,9 +379,11 @@ func (c *PRReviewClient) fetchAllComments(ctx context.Context, owner, repo strin
 		}
 		if json.Unmarshal(raw, &items) == nil {
 			for _, it := range items {
-				if strings.TrimSpace(it.Body) != "" {
+				if strings.TrimSpace(it.Body) != "" || strings.EqualFold(strings.TrimSpace(it.State), "CHANGES_REQUESTED") {
 					out = append(out, PRComment{
+						ID:        it.ID,
 						Author:    strings.TrimSpace(it.User.Login),
+						State:     strings.ToUpper(strings.TrimSpace(it.State)),
 						Body:      strings.TrimSpace(it.Body),
 						CreatedAt: it.SubmittedAt,
 					})
@@ -382,6 +396,7 @@ func (c *PRReviewClient) fetchAllComments(ctx context.Context, owner, repo strin
 	inlineURL := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments?per_page=30", c.apiBase, owner, repo, number)
 	if st, raw, err := c.do(ctx, http.MethodGet, inlineURL, "application/vnd.github+json", nil, 256<<10); err == nil && st >= 200 && st < 300 {
 		var items []struct {
+			ID        int64     `json:"id"`
 			Body      string    `json:"body"`
 			Path      string    `json:"path"`
 			Line      int       `json:"line"`
@@ -394,6 +409,7 @@ func (c *PRReviewClient) fetchAllComments(ctx context.Context, owner, repo strin
 			for _, it := range items {
 				if strings.TrimSpace(it.Body) != "" {
 					out = append(out, PRComment{
+						ID:        it.ID,
 						Author:    strings.TrimSpace(it.User.Login),
 						Body:      strings.TrimSpace(it.Body),
 						Path:      strings.TrimSpace(it.Path),

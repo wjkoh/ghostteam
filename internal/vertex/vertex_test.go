@@ -761,6 +761,31 @@ func TestCompilerEntityCasingAndDateAnchoringPrompts(t *testing.T) {
 	}
 }
 
+func TestUploadMediaToGeminiFilesFallback(t *testing.T) {
+	var sawAPIKey, sawMime string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/upload/v1beta/files" {
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+			return
+		}
+		sawAPIKey = r.Header.Get("x-goog-api-key")
+		sawMime = r.Header.Get("Content-Type")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"file":{"uri":"https://generativelanguage.googleapis.com/v1beta/files/abc123"}}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{APIKey: "gem-test-key", BaseURL: srv.URL})
+	cli.SetHTTPClient(srv.Client())
+	uri, err := cli.UploadMediaToGeminiFiles(context.Background(), "meeting.mp3", "audio/mpeg", []byte("fake-mp3"))
+	if err != nil {
+		t.Fatalf("UploadMediaToGeminiFiles: %v", err)
+	}
+	if sawAPIKey != "gem-test-key" || sawMime != "audio/mpeg" || !strings.HasSuffix(uri, "/files/abc123") {
+		t.Fatalf("unexpected upload metadata: key=%q mime=%q uri=%q", sawAPIKey, sawMime, uri)
+	}
+}
+
 func TestCompilerEnforcesSingleOwnerDistillationTicketBanAnd36KWindow(t *testing.T) {
 	var seenSingleOwner, seenTicketBanCompile, seenRelatedContext, seenTicketBanSurgical, seenPast18K bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

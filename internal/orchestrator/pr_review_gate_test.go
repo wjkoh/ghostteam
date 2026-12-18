@@ -499,3 +499,191 @@ func TestPRReviewGatePostPushCIRegisterGraceWait(t *testing.T) {
 		t.Fatalf("expected review to proceed once CI succeeded, got n=%d calls=%d", n, panel.calls)
 	}
 }
+
+func TestPRReviewGateHumanFeedbackAutoRebaseAndStaleSweeper(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.PRReviewers = []string{"reviewer_alice"}
+	wl.PRCoAuthor = "Acme Agent Team <agent@example.com>"
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "pr_human_loop.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	cr := &fakeCloudRunFeedbackAndBackup{results: make(map[string][]byte)}
+	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	gh := &fakePRGitHub{
+		snap: builder.PRSnapshot{
+			Owner:          "acme",
+			Repo:           "ghostteam",
+			Number:         42,
+			URL:            "https://github.com/acme/ghostteam/pull/42",
+			Title:          "Add rate limit header",
+			State:          "open",
+			MergeableState: "clean",
+			UpdatedAt:      t0,
+			Author:         "acme-agent-team[bot]",
+			HeadRef:        "agent/pr-42",
+			HeadSHA:        "sha_initial",
+			Diff:           "+w.Header().Set(\"X-RateLimit\", \"10\")",
+			CIStatus:       "success",
+		},
+	}
+	panel := &fakePRReviewPanel{
+		results: []PRDiffReviewResult{{
+			Reviews: []PRPersonaVerdict{
+				{Persona: "architect_security", Score: 0.93, Verdict: "approve", Findings: "Clean."},
+				{Persona: "simplicity_roi", Score: 0.92, Verdict: "approve", Findings: "Small diff."},
+				{Persona: "product_operator", Score: 0.91, Verdict: "approve", Findings: "Clear PR."},
+			},
+			Decision: "recommend_approve",
+			Summary:  "Ready for human merge.",
+		}},
+	}
+	orch := New(Dependencies{
+		Whitelist:  wl,
+		Store:      st,
+		Policy:     pol,
+		Telegram:   tg,
+		CloudRun:   cr,
+		PRGitHub:   gh,
+		PRReviewer: panel,
+	})
+	ctx := context.Background()
+
+	if !orch.EnqueuePRForReview(ctx, "acme/ghostteam", "Add rate limit header", "agent/pr-42", gh.snap.URL, "t1", "summary", t0) {
+		t.Fatal("EnqueuePRForReview failed")
+	}
+	// 1. Blind 3-persona GO transitions PR to awaiting_human instead of dropping it.
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(2*time.Minute)); n != 1 {
+		t.Fatalf("expected 1 PR promoted to awaiting_human, got %d", n)
+	}
+	if !orch.hasQueuedPRReviewForRepo(ctx, "acme/ghostteam") {
+		t.Fatal("expected PR to remain tracked in awaiting_human stage")
+	}
+
+	// 2. Human reviewer requests a change -> dispatches Cloud Run human-feedback fix worker.
+	gh.snap.Comments = append(gh.snap.Comments, builder.PRComment{
+		ID:        901,
+		Author:    "reviewer_alice",
+		State:     "CHANGES_REQUESTED",
+		Path:      "internal/app/app.go",
+		Line:      120,
+		Body:      "Rename header to X-RateLimit-Remaining and add a unit test.",
+		CreatedAt: t0.Add(10 * time.Minute),
+	})
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(11*time.Minute)); n != 1 {
+		t.Fatalf("expected human feedback fix dispatch, got n=%d", n)
+	}
+	if len(cr.dispatched) != 1 || !strings.Contains(cr.dispatched[0].PayloadJSON, `"submode":"human_feedback"`) {
+		t.Fatalf("expected human_feedback dispatch, got %+v", cr.dispatched)
+	}
+
+	// 3. Worker pushes new SHA with green CI -> verifies push and resumes awaiting_human.
+	gh.snap.HeadSHA = "sha_after_human_fix"
+	gh.snap.CIStatus = "success"
+	gh.snap.UpdatedAt = t0.Add(15 * time.Minute)
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(15*time.Minute)); n != 1 {
+		t.Fatalf("expected follow-up push verification, got n=%d", n)
+	}
+
+	// 4. Base branch diverges causing merge conflict ("dirty") -> dispatches auto-rebase worker.
+	gh.snap.MergeableState = "dirty"
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(20*time.Minute)); n != 1 {
+		t.Fatalf("expected auto-rebase dispatch, got n=%d", n)
+	}
+	if len(cr.dispatched) != 2 || !strings.Contains(cr.dispatched[1].PayloadJSON, `"submode":"auto_rebase"`) {
+		t.Fatalf("expected auto_rebase dispatch, got %+v", cr.dispatched)
+	}
+
+	// Complete rebase push.
+	gh.snap.HeadSHA = "sha_after_rebase"
+	gh.snap.MergeableState = "clean"
+	gh.snap.UpdatedAt = t0.Add(25 * time.Minute)
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(25*time.Minute)); n != 1 {
+		t.Fatalf("expected rebase push verification, got n=%d", n)
+	}
+
+	// 5. After 8 days untouched, stale PR sweeper auto-closes cleanly.
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(8*24*time.Hour)); n != 1 || gh.closed != 1 {
+		t.Fatalf("expected stale PR auto-closed after 8 days, got n=%d closed=%d", n, gh.closed)
+	}
+	if orch.hasQueuedPRReviewForRepo(ctx, "acme/ghostteam") {
+		t.Fatal("closed stale PR must be removed from queue")
+	}
+}
+
+func TestPRReviewGatePerPRSpendCapHaltsFurtherAutoDispatches(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.PRReviewers = []string{"reviewer_alice"}
+	st, err := store.Open(filepath.Join(t.TempDir(), "pr_spend_cap.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	queue := []trackedPRReview{{
+		Repo:                "acme/ghostteam",
+		Owner:               "acme",
+		RepoName:            "ghostteam",
+		PRNumber:            77,
+		PRURL:               "https://github.com/acme/ghostteam/pull/77",
+		Branch:              "agent/pr-77",
+		Stage:               "awaiting_human",
+		ReadyForHumanAt:     t0,
+		LastReviewedSHA:     "sha_77",
+		LastHumanFeedbackAt: t0,
+		EstimatedSpendUSD:   1.90, // Next $0.45 worker dispatch exceeds $2.00 cap.
+	}}
+	b, _ := json.Marshal(queue)
+	_ = st.SetRuntimeValue(context.Background(), prReviewGateQueueKey, string(b))
+
+	gh := &fakePRGitHub{
+		snap: builder.PRSnapshot{
+			Owner:          "acme",
+			Repo:           "ghostteam",
+			Number:         77,
+			URL:            "https://github.com/acme/ghostteam/pull/77",
+			State:          "open",
+			MergeableState: "dirty",
+			UpdatedAt:      t0,
+			Author:         "acme-agent-team[bot]",
+			HeadRef:        "agent/pr-77",
+			HeadSHA:        "sha_77",
+			CIStatus:       "success",
+		},
+	}
+	cr := &fakeCloudRunFeedbackAndBackup{results: make(map[string][]byte)}
+	orch := New(Dependencies{
+		Whitelist:  wl,
+		Store:      st,
+		Policy:     policy.New(wl, st),
+		Telegram:   &fakeTG{pol: policy.New(wl, st), store: st},
+		CloudRun:   cr,
+		PRGitHub:   gh,
+		PRReviewer: &fakePRReviewPanel{},
+	})
+
+	_ = orch.ReconcileOpenPRReviews(context.Background(), t0.Add(5*time.Minute))
+	if len(cr.dispatched) != 0 {
+		t.Fatalf("expected 0 worker dispatches over $2.00 per-PR spend cap, got %d", len(cr.dispatched))
+	}
+	if len(gh.comments) != 1 || !strings.Contains(gh.comments[0], "Per-PR Automation Cap Reached") {
+		t.Fatalf("expected single spend-cap notice comment, got %+v", gh.comments)
+	}
+}

@@ -120,6 +120,13 @@ type MeetingArtifact struct {
 	NotifiedAt         string
 	CompiledAt         string
 	AudioTranscribedAt string
+	SourceKind         string // "recall" | "local_meeting" | "local_quarantine"
+	OwnerUserID        int64
+	AttendeeEmails     []string
+	Visibility         string // "attendees_only" | "team_shared" | "uploader_only"
+	RawExpiresAt       string
+	RawPurgedAt        string
+	ExportedAt         string
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 }
@@ -133,8 +140,37 @@ type AudioIngest struct {
 	Device      string
 	DurationSec int
 	Reason      string
+	OwnerUserID int64
+	Visibility  string // "uploader_only" | "attendees_only"
+	RawPurgedAt string
+	ExportedAt  string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
+}
+
+type UserAPIToken struct {
+	TokenHash  string
+	UserID     int64
+	Label      string
+	Scopes     []string
+	CreatedAt  time.Time
+	LastUsedAt string
+	RevokedAt  string
+}
+
+type DevTask struct {
+	ID            string
+	OwnerUserID   int64
+	Repo          string
+	Objective     string
+	Status        string // "submitted" | "working" | "input-required" | "completed" | "failed" | "canceled"
+	PRURL         string
+	Question      string
+	Answer        string
+	Summary       string
+	ExecutionName string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 type PrivateNote struct {
@@ -402,10 +438,41 @@ CREATE TABLE IF NOT EXISTS audio_ingests (
 	device TEXT NOT NULL DEFAULT '',
 	duration_sec INTEGER NOT NULL DEFAULT 0,
 	reason TEXT NOT NULL DEFAULT '',
+	owner_user_id INTEGER NOT NULL DEFAULT 0,
+	visibility TEXT NOT NULL DEFAULT 'uploader_only',
+	raw_purged_at TEXT NOT NULL DEFAULT '',
+	exported_at TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audio_ingests_status ON audio_ingests(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_api_tokens (
+	token_hash TEXT PRIMARY KEY,
+	user_id INTEGER NOT NULL,
+	label TEXT NOT NULL DEFAULT '',
+	scopes TEXT NOT NULL DEFAULT 'audio_upload,mcp_read',
+	created_at TEXT NOT NULL,
+	last_used_at TEXT NOT NULL DEFAULT '',
+	revoked_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_user_api_tokens_user ON user_api_tokens(user_id, revoked_at);
+
+CREATE TABLE IF NOT EXISTS dev_tasks (
+	id TEXT PRIMARY KEY,
+	owner_user_id INTEGER NOT NULL,
+	repo TEXT NOT NULL,
+	objective TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'submitted',
+	pr_url TEXT NOT NULL DEFAULT '',
+	question TEXT NOT NULL DEFAULT '',
+	answer TEXT NOT NULL DEFAULT '',
+	summary TEXT NOT NULL DEFAULT '',
+	execution_name TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dev_tasks_owner ON dev_tasks(owner_user_id, updated_at DESC);
 `
 
 func Open(path string) (*Store, error) {
@@ -443,6 +510,17 @@ func runMigrations(db *sql.DB) error {
 		{3, "meeting_artifacts", "compiled_at", `ALTER TABLE meeting_artifacts ADD COLUMN compiled_at TEXT NOT NULL DEFAULT ''`},
 		{4, "meeting_artifacts", "audio_transcribed_at", `ALTER TABLE meeting_artifacts ADD COLUMN audio_transcribed_at TEXT NOT NULL DEFAULT ''`},
 		{5, "approvals", "decision_reason", `ALTER TABLE approvals ADD COLUMN decision_reason TEXT NOT NULL DEFAULT ''`},
+		{6, "audio_ingests", "owner_user_id", `ALTER TABLE audio_ingests ADD COLUMN owner_user_id INTEGER NOT NULL DEFAULT 0`},
+		{7, "audio_ingests", "visibility", `ALTER TABLE audio_ingests ADD COLUMN visibility TEXT NOT NULL DEFAULT 'uploader_only'`},
+		{8, "audio_ingests", "raw_purged_at", `ALTER TABLE audio_ingests ADD COLUMN raw_purged_at TEXT NOT NULL DEFAULT ''`},
+		{9, "audio_ingests", "exported_at", `ALTER TABLE audio_ingests ADD COLUMN exported_at TEXT NOT NULL DEFAULT ''`},
+		{10, "meeting_artifacts", "source_kind", `ALTER TABLE meeting_artifacts ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'recall'`},
+		{11, "meeting_artifacts", "owner_user_id", `ALTER TABLE meeting_artifacts ADD COLUMN owner_user_id INTEGER NOT NULL DEFAULT 0`},
+		{12, "meeting_artifacts", "attendee_emails_json", `ALTER TABLE meeting_artifacts ADD COLUMN attendee_emails_json TEXT NOT NULL DEFAULT '[]'`},
+		{13, "meeting_artifacts", "visibility", `ALTER TABLE meeting_artifacts ADD COLUMN visibility TEXT NOT NULL DEFAULT 'attendees_only'`},
+		{14, "meeting_artifacts", "raw_expires_at", `ALTER TABLE meeting_artifacts ADD COLUMN raw_expires_at TEXT NOT NULL DEFAULT ''`},
+		{15, "meeting_artifacts", "raw_purged_at", `ALTER TABLE meeting_artifacts ADD COLUMN raw_purged_at TEXT NOT NULL DEFAULT ''`},
+		{16, "meeting_artifacts", "exported_at", `ALTER TABLE meeting_artifacts ADD COLUMN exported_at TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, m := range migrations {
 		if version >= m.version {

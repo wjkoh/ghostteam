@@ -306,6 +306,68 @@ func (c *Client) UploadMediaToGCS(ctx context.Context, bucket, objectName, mimeT
 	return fmt.Sprintf("gs://%s/%s", bucket, objectName), nil
 }
 
+// UploadMediaToGeminiFiles uploads large (>12 MiB) binary media via the cloud-agnostic Gemini Developer Files API
+// using GEMINI_API_KEY so non-GCP deployments work without a GCS bucket.
+func (c *Client) UploadMediaToGeminiFiles(ctx context.Context, displayName, mimeType string, data []byte) (string, error) {
+	cfg := c.cfg.Normalized()
+	if cfg.APIKey == "" {
+		return "", errors.New("vertex: GEMINI_API_KEY required for Gemini Files API upload")
+	}
+	if len(data) == 0 {
+		return "", errors.New("vertex: empty media payload")
+	}
+	origin := cfg.BaseURL
+	if origin == "" {
+		origin = "https://generativelanguage.googleapis.com"
+	}
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = "application/octet-stream"
+	}
+	endpoint := fmt.Sprintf("%s/upload/v1beta/files?uploadType=media", origin)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("x-goog-api-key", cfg.APIKey)
+	req.Header.Set("Content-Type", mimeType)
+	if strings.TrimSpace(displayName) != "" {
+		req.Header.Set("X-Goog-Upload-File-Name", strings.TrimSpace(displayName))
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("vertex gemini files upload: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		_ = resp.Body.Close()
+	}()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("vertex gemini files upload status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		File struct {
+			URI string `json:"uri"`
+		} `json:"file"`
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("vertex gemini files parse: %w", err)
+	}
+	uri := strings.TrimSpace(parsed.File.URI)
+	if uri == "" {
+		uri = strings.TrimSpace(parsed.URI)
+	}
+	if uri == "" {
+		return "", errors.New("vertex gemini files upload returned empty uri")
+	}
+	return uri, nil
+}
+
 func (c *Client) generateWithMedia(
 	ctx context.Context,
 	model string,

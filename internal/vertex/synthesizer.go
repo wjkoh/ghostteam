@@ -485,7 +485,8 @@ func (s *Synthesizer) AnalyzeAttachment(ctx context.Context, data []byte, mimeTy
 		out string
 		err error
 	)
-	bucket := s.client.cfg.Normalized().MediaBucket
+	cfg := s.client.cfg.Normalized()
+	bucket := cfg.MediaBucket
 	if len(data) > inlineAudioThresholdBytes && bucket != "" {
 		safeName := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(strings.TrimSpace(fileName))
 		if safeName == "" {
@@ -497,6 +498,12 @@ func (s *Synthesizer) AnalyzeAttachment(ctx context.Context, data []byte, mimeTy
 			return "", fmt.Errorf("vertex: upload attachment to gcs: %w", upErr)
 		}
 		out, err = s.client.generateWithMedia(ctx, s.client.cfg.NeonModel, "MEDIUM", sysPrompt, userPrompt, mimeType, nil, gcsURI, false)
+	} else if len(data) > inlineAudioThresholdBytes && cfg.APIKey != "" {
+		fileURI, upErr := s.client.UploadMediaToGeminiFiles(ctx, fileName, mimeType, data)
+		if upErr != nil {
+			return "", fmt.Errorf("vertex: upload attachment to gemini files: %w", upErr)
+		}
+		out, err = s.client.generateWithMedia(ctx, s.client.cfg.NeonModel, "MEDIUM", sysPrompt, userPrompt, mimeType, nil, fileURI, false)
 	} else {
 		out, err = s.client.generateWithMedia(ctx, s.client.cfg.NeonModel, "MEDIUM", sysPrompt, userPrompt, mimeType, data, "", false)
 	}
