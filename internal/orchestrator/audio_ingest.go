@@ -251,32 +251,18 @@ func (o *Orchestrator) CheckLocalAudioForUser(ctx context.Context, ownerUserID i
 			}, nil
 		}
 
-		// 5. Schedule-only / OPT-PARTICIPANT opt-out.
-		if best.OptOut {
-			_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
-				SHA256:      sha,
-				MeetingUID:  best.Meeting.UID,
-				Mode:        audiowatch.ModeMeeting,
-				Status:      "ignored",
-				Device:      req.Device,
-				DurationSec: req.DurationSec,
-				Reason:      "schedule_only_opt_out",
-				OwnerUserID: ownerUserID,
-				Visibility:  "uploader_only",
-			})
-			return audiowatch.CheckResponse{
-				Decision:   audiowatch.DecisionIgnore,
-				MeetingUID: best.Meeting.UID,
-				Reason:     "schedule_only_opt_out",
-			}, nil
+		// 5. Matched scheduled meeting -> always auto-upload local recordings (explicit user
+		// capture overrides schedule-only / OPT-PARTICIPANT and external-attendee gates, which
+		// remain enforced for online Recall.ai bot auto-join).
+		uploadReason := "matched_whitelisted_in_person_meeting"
+		switch {
+		case best.OptOut && best.Sensitive:
+			uploadReason = "matched_schedule_only_external_auto_upload"
+		case best.OptOut:
+			uploadReason = "matched_schedule_only_auto_upload"
+		case best.Sensitive:
+			uploadReason = "matched_external_meeting_auto_upload"
 		}
-
-		// 6. Scheduled external / restricted sensitivity gate.
-		if best.Sensitive {
-			return o.queueAudioUploadApprovalForUser(ctx, ownerUserID, sha, req, best.Meeting.UID, audiowatch.ModeMeeting, best.Meeting.Summary, best.SensitiveWhy)
-		}
-
-		// 7. Clean whitelisted scheduled in-person meeting -> auto-upload!
 		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
 			SHA256:      sha,
 			MeetingUID:  best.Meeting.UID,
@@ -284,7 +270,7 @@ func (o *Orchestrator) CheckLocalAudioForUser(ctx context.Context, ownerUserID i
 			Status:      "approved",
 			Device:      req.Device,
 			DurationSec: req.DurationSec,
-			Reason:      "matched_whitelisted_in_person_meeting",
+			Reason:      uploadReason,
 			OwnerUserID: ownerUserID,
 			Visibility:  "attendees_only",
 		})
@@ -292,7 +278,7 @@ func (o *Orchestrator) CheckLocalAudioForUser(ctx context.Context, ownerUserID i
 			Decision:   audiowatch.DecisionUpload,
 			Mode:       audiowatch.ModeMeeting,
 			MeetingUID: best.Meeting.UID,
-			Reason:     "matched_whitelisted_in_person_meeting",
+			Reason:     uploadReason,
 		}, nil
 	}
 
@@ -563,7 +549,7 @@ func (o *Orchestrator) ingestScheduledMeetingAudio(ctx context.Context, sha stri
 }
 
 func (o *Orchestrator) ingestQuarantineAudio(ctx context.Context, sha string, in LocalAudioUploadInput) (audiowatch.UploadResponse, error) {
-	// Guarantee unconditional hard-deletion of the ephemeral /tmp MP3 on every exit path.
+	// Always remove the ephemeral /tmp upload file when finished.
 	if in.AudioPath != "" {
 		defer func() {
 			_ = os.Remove(in.AudioPath)
@@ -575,70 +561,39 @@ func (o *Orchestrator) ingestQuarantineAudio(ctx context.Context, sha string, in
 		title = fmt.Sprintf("Spontaneous Recording (%s)", sha[:8])
 	}
 
+	botID := "local_" + sha[:16]
 	transcript, err := o.transcribeMP3File(ctx, "quarantine_"+sha[:12], title, nil, in.AudioPath)
 	if err != nil {
-		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
-			SHA256:      sha,
-			Mode:        audiowatch.ModeQuarantine,
-			Status:      "purged",
-			Device:      in.Device,
-			DurationSec: in.DurationSec,
-			Reason:      "quarantine_transcribe_failed",
-		})
-		o.notifyAdminsHTML(ctx, fmt.Sprintf("<b>Quarantine Audio Triage Failed</b>\n• Recording <code>%s</code> (%d min) was purged with zero data retained.", html.EscapeString(sha[:12]), (in.DurationSec+30)/60))
-		return audiowatch.UploadResponse{Status: "purged", SHA256: sha, Mode: audiowatch.ModeQuarantine, Reason: "quarantine_transcribe_failed"}, err
+		o.notifyAdminsHTML(ctx, fmt.Sprintf("<b>Local Audio Transcription Failed</b>\n• Recording <code>%s</code> (%d min) failed transcription and will retry.", html.EscapeString(sha[:12]), (in.DurationSec+30)/60))
+		return audiowatch.UploadResponse{Status: "failed", SHA256: sha, Mode: audiowatch.ModeQuarantine, Reason: "quarantine_transcribe_failed"}, err
 	}
 
-	// Score via gemini-decision-2 calibrated probabilities (fail closed if unavailable or errored).
-	classifier, ok := o.gate.(AudioQuarantineClassifier)
-	if !ok {
-		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
-			SHA256:      sha,
-			Mode:        audiowatch.ModeQuarantine,
-			Status:      "purged",
-			Device:      in.Device,
-			DurationSec: in.DurationSec,
-			Reason:      "classifier_unavailable_purged",
-		})
-		o.notifyAdminsHTML(ctx, fmt.Sprintf("<b>Quarantine Classifier Unavailable</b>\n• Recording <code>%s</code> was hard-deleted with zero data retained.", html.EscapeString(sha[:12])))
-		return audiowatch.UploadResponse{Status: "purged", SHA256: sha, Mode: audiowatch.ModeQuarantine, Reason: "classifier_unavailable_purged"}, nil
+	// Score via gemini-decision-2 calibrated probabilities as an advisory routing signal.
+	// Local recordings are always retained and processed even when the classifier partially
+	// approves, rejects, or errors; non-clean recordings stay strictly uploader_only so private
+	// or sensitive content never leaks to the shared Master Book or team channels.
+	var scores AudioQuarantineScores
+	hasScores := false
+	scoreNote := "classifier_unavailable"
+	if classifier, ok := o.gate.(AudioQuarantineClassifier); ok {
+		if s, cErr := classifier.ClassifyAudioQuarantine(ctx, transcript); cErr == nil {
+			scores = s
+			hasScores = true
+			scoreNote = fmt.Sprintf("rel=%.2f safe=%.2f exec=%.2f priv=%.2f", s.ProjectRelevant, s.SafeForTeamBook, s.ConfidentialExec, s.PersonalPrivate)
+		} else {
+			scoreNote = "classifier_error"
+			o.log.Warn("quarantine classifier error; retaining recording privately", "sha", sha[:12], "err", cErr)
+		}
 	}
 
-	scores, cErr := classifier.ClassifyAudioQuarantine(ctx, transcript)
-	if cErr != nil {
-		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
-			SHA256:      sha,
-			Mode:        audiowatch.ModeQuarantine,
-			Status:      "purged",
-			Device:      in.Device,
-			DurationSec: in.DurationSec,
-			Reason:      "classifier_error_purged",
-		})
-		o.notifyAdminsHTML(ctx, fmt.Sprintf("<b>Quarantine Triage Error</b>\n• Recording <code>%s</code> was hard-deleted with zero data retained.", html.EscapeString(sha[:12])))
-		return audiowatch.UploadResponse{Status: "purged", SHA256: sha, Mode: audiowatch.ModeQuarantine, Reason: "classifier_error_purged"}, cErr
+	retDays := 30
+	if o.wl != nil && o.wl.RawMediaRetentionDays > 0 {
+		retDays = o.wl.RawMediaRetentionDays
 	}
+	rawExpiresAt := time.Now().UTC().Add(time.Duration(retDays) * 24 * time.Hour).Format(time.RFC3339)
 
-	// Bucket 1: Non-relevant or personal -> silent hard-delete with zero DB transcript retention.
-	if scores.ProjectRelevant < 0.35 || (scores.PersonalPrivate >= 0.40 && scores.ProjectRelevant < 0.70) {
-		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
-			SHA256:      sha,
-			Mode:        audiowatch.ModeQuarantine,
-			Status:      "purged",
-			Device:      in.Device,
-			DurationSec: in.DurationSec,
-			Reason:      fmt.Sprintf("purged_non_project (rel=%.2f priv=%.2f)", scores.ProjectRelevant, scores.PersonalPrivate),
-		})
-		return audiowatch.UploadResponse{
-			Status: "purged",
-			SHA256: sha,
-			Mode:   audiowatch.ModeQuarantine,
-			Reason: "purged_non_project",
-		}, nil
-	}
-
-	// Bucket 2: Clean spontaneous project chat -> standard contradiction check, recap & Master Book approval flow.
-	if scores.ProjectRelevant >= 0.80 && scores.SafeForTeamBook >= 0.80 && scores.ConfidentialExec < 0.20 && scores.PersonalPrivate < 0.20 {
-		botID := "local_" + sha[:16]
+	// Bucket 2: Clean spontaneous project chat -> promote to shared meeting artifact, Master Book & team recap flow.
+	if hasScores && scores.ProjectRelevant >= 0.80 && scores.SafeForTeamBook >= 0.80 && scores.ConfidentialExec < 0.20 && scores.PersonalPrivate < 0.20 {
 		art, _ := o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
 			BotID:              botID,
 			Title:              title,
@@ -647,6 +602,7 @@ func (o *Orchestrator) ingestQuarantineAudio(ctx context.Context, sha string, in
 			SourceKind:         "local_quarantine",
 			OwnerUserID:        in.OwnerUserID,
 			Visibility:         "attendees_only",
+			RawExpiresAt:       rawExpiresAt,
 			LastEvent:          "local_quarantine.promoted",
 			AudioTranscribedAt: time.Now().UTC().Format(time.RFC3339),
 		})
@@ -659,7 +615,9 @@ func (o *Orchestrator) ingestQuarantineAudio(ctx context.Context, sha string, in
 			Status:      "uploaded",
 			Device:      in.Device,
 			DurationSec: in.DurationSec,
-			Reason:      fmt.Sprintf("quarantine_clean_promoted (rel=%.2f safe=%.2f)", scores.ProjectRelevant, scores.SafeForTeamBook),
+			OwnerUserID: in.OwnerUserID,
+			Visibility:  "attendees_only",
+			Reason:      fmt.Sprintf("quarantine_clean_promoted (%s)", scoreNote),
 		})
 		return audiowatch.UploadResponse{
 			Status: "processed",
@@ -669,79 +627,95 @@ func (o *Orchestrator) ingestQuarantineAudio(ctx context.Context, sha string, in
 		}, nil
 	}
 
-	// Bucket 3: Mixed project + sensitive executive/HR/personal remarks -> sanitize, drop raw audio/transcript,
-	// and queue a mandatory 1-tap approval card for pilot_admin before anything reaches Master Book or teammates.
-	sanitizer, hasSanitizer := o.synth.(QuarantineSanitizer)
-	if !hasSanitizer {
-		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
-			SHA256:      sha,
-			Mode:        audiowatch.ModeQuarantine,
-			Status:      "purged",
-			Device:      in.Device,
-			DurationSec: in.DurationSec,
-			Reason:      "sanitizer_unavailable_purged",
-		})
-		return audiowatch.UploadResponse{Status: "purged", SHA256: sha, Mode: audiowatch.ModeQuarantine, Reason: "sanitizer_unavailable_purged"}, nil
-	}
-	sanitized, sErr := sanitizer.SanitizeQuarantineTranscript(ctx, title, transcript)
-	if sErr != nil || strings.TrimSpace(sanitized) == "" {
-		_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
-			SHA256:      sha,
-			Mode:        audiowatch.ModeQuarantine,
-			Status:      "purged",
-			Device:      in.Device,
-			DurationSec: in.DurationSec,
-			Reason:      "sanitized_empty_purged",
-		})
-		return audiowatch.UploadResponse{Status: "purged", SHA256: sha, Mode: audiowatch.ModeQuarantine, Reason: "sanitized_empty_purged"}, sErr
-	}
-
-	metaBytes, _ := json.Marshal(quarantineBriefApprovalMeta{
-		SHA256:      sha,
-		Title:       title,
-		Device:      in.Device,
-		DurationSec: in.DurationSec,
-		Scores:      scores,
+	// All other buckets (mixed/partial approval, low project relevance/personal, or classifier error):
+	// retain the full transcript and private summary strictly as uploader_only so zero user recordings are lost.
+	art, _ := o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:              botID,
+		Title:              title,
+		Transcript:         strings.TrimSpace(transcript),
+		AudioBytes:         in.AudioBytes,
+		SourceKind:         "local_quarantine",
+		OwnerUserID:        in.OwnerUserID,
+		Visibility:         "uploader_only",
+		RawExpiresAt:       rawExpiresAt,
+		LastEvent:          "local_quarantine.retained_private",
+		AudioTranscribedAt: time.Now().UTC().Format(time.RFC3339),
 	})
-	aprID, err := o.store.CreateApproval(ctx, store.Approval{
-		Kind:         "quarantine_brief",
-		TargetUserID: in.OwnerUserID,
-		TicketID:     "qbrief:" + sha[:12],
-		Body:         strings.TrimSpace(sanitized),
-		MetadataJSON: string(metaBytes),
-	})
-	if err != nil {
+	if err := o.finalizeMeetingArtifact(ctx, art); err != nil {
 		return audiowatch.UploadResponse{}, err
 	}
+
+	// For mixed project + sensitive remarks, also prepare a 1-tap sanitized brief approval card so
+	// safe project takeaways can still be promoted to the shared Master Book on human approval.
+	isMixedProject := hasScores && !(scores.ProjectRelevant < 0.35 || (scores.PersonalPrivate >= 0.40 && scores.ProjectRelevant < 0.70))
+	if isMixedProject {
+		if sanitizer, hasSanitizer := o.synth.(QuarantineSanitizer); hasSanitizer {
+			if sanitized, sErr := sanitizer.SanitizeQuarantineTranscript(ctx, title, transcript); sErr == nil && strings.TrimSpace(sanitized) != "" {
+				metaBytes, _ := json.Marshal(quarantineBriefApprovalMeta{
+					SHA256:      sha,
+					Title:       title,
+					Device:      in.Device,
+					DurationSec: in.DurationSec,
+					Scores:      scores,
+				})
+				aprID, aErr := o.store.CreateApproval(ctx, store.Approval{
+					Kind:         "quarantine_brief",
+					TargetUserID: in.OwnerUserID,
+					TicketID:     "qbrief:" + sha[:12],
+					Body:         strings.TrimSpace(sanitized),
+					MetadataJSON: string(metaBytes),
+				})
+				if aErr == nil {
+					_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
+						SHA256:      sha,
+						Mode:        audiowatch.ModeQuarantine,
+						Status:      "uploaded",
+						ApprovalID:  aprID,
+						Device:      in.Device,
+						DurationSec: in.DurationSec,
+						OwnerUserID: in.OwnerUserID,
+						Visibility:  "uploader_only",
+						Reason:      fmt.Sprintf("retained_private_sanitized_pending_approval (%s)", scoreNote),
+					})
+					preview := fmt.Sprintf("Saved privately. Review sanitized takeaways (%d min, rel=%.2f exec=%.2f):\n\n%s",
+						(in.DurationSec+30)/60, scores.ProjectRelevant, scores.ConfidentialExec, truncateRunes(sanitized, 900))
+					if in.OwnerUserID > 0 && o.tg != nil {
+						if u, ok := o.wl.LookupUser(in.OwnerUserID); ok && u.Tier != config.TierNeverDM {
+							_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
+								ChatID: in.OwnerUserID,
+								Kind:   policy.KindDirectReply,
+								Text:   truncateRunes(fmt.Sprintf("[Sanitized Brief %s]\n%s", aprID, preview), o.directReplyLimit()),
+							}, nil)
+						}
+					} else {
+						o.notifyAdminsApproval(ctx, aprID, "Sanitized Spontaneous Brief", preview)
+					}
+					return audiowatch.UploadResponse{
+						Status: "processed",
+						SHA256: sha,
+						Mode:   audiowatch.ModeQuarantine,
+						Reason: "retained_private_sanitized_pending_approval",
+					}, nil
+				}
+			}
+		}
+	}
+
 	_, _ = o.store.UpsertAudioIngest(ctx, store.AudioIngest{
 		SHA256:      sha,
 		Mode:        audiowatch.ModeQuarantine,
-		Status:      "purged",
-		ApprovalID:  aprID,
+		Status:      "uploaded",
 		Device:      in.Device,
 		DurationSec: in.DurationSec,
 		OwnerUserID: in.OwnerUserID,
 		Visibility:  "uploader_only",
-		Reason:      fmt.Sprintf("sanitized_pending_approval (rel=%.2f exec=%.2f priv=%.2f)", scores.ProjectRelevant, scores.ConfidentialExec, scores.PersonalPrivate),
+		Reason:      fmt.Sprintf("retained_private_only (%s)", scoreNote),
 	})
-	preview := fmt.Sprintf("Raw audio purged. Review sanitized takeaways (%d min, rel=%.2f exec=%.2f):\n\n%s",
-		(in.DurationSec+30)/60, scores.ProjectRelevant, scores.ConfidentialExec, truncateRunes(sanitized, 900))
-	if in.OwnerUserID > 0 && o.tg != nil {
-		if u, ok := o.wl.LookupUser(in.OwnerUserID); ok && u.Tier != config.TierNeverDM {
-			_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
-				ChatID: in.OwnerUserID,
-				Kind:   policy.KindDirectReply,
-				Text:   truncateRunes(fmt.Sprintf("[Sanitized Brief %s]\n%s", aprID, preview), o.directReplyLimit()),
-			}, nil)
-		}
-	} else {
-		o.notifyAdminsApproval(ctx, aprID, "Sanitized Spontaneous Brief", preview)
-	}
 	return audiowatch.UploadResponse{
-		Status: "purged",
+		Status: "processed",
 		SHA256: sha,
 		Mode:   audiowatch.ModeQuarantine,
-		Reason: "sanitized_pending_approval",
+		Reason: "retained_private_only",
 	}, nil
 }
 

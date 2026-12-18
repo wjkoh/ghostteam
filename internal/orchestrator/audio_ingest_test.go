@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,12 +135,12 @@ func TestCheckLocalAudio_BufferOptOutBackToBackAndBleed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1) Opt-out meeting matched even when starting 10 min early (buffer test) -> ignore.
+	// 1) Opt-out schedule-only meeting matched even when starting 10 min early (buffer test) -> auto-uploads!
 	dec1, err := orch.CheckLocalAudio(ctx, audiowatch.CheckRequest{
 		SHA256: "aaaaaaaaaaaaaaaa1111111111111111", StartUTC: base.Add(-10 * time.Minute), EndUTC: base.Add(50 * time.Minute), DurationSec: 3600, Device: "mbp-14",
 	})
-	if err != nil || dec1.Decision != audiowatch.DecisionIgnore || dec1.Reason != "schedule_only_opt_out" {
-		t.Fatalf("expected schedule_only_opt_out ignore, got %+v err=%v", dec1, err)
+	if err != nil || dec1.Decision != audiowatch.DecisionUpload || dec1.Mode != audiowatch.ModeMeeting || dec1.MeetingUID != "uid-optout" || dec1.Reason != "matched_schedule_only_auto_upload" {
+		t.Fatalf("expected matched_schedule_only_auto_upload, got %+v err=%v", dec1, err)
 	}
 
 	// 2) Back-to-back clean meeting (11:02-11:55) ranks exact overlap above padded opt-out neighbor -> upload meeting.
@@ -150,7 +151,7 @@ func TestCheckLocalAudio_BufferOptOutBackToBackAndBleed(t *testing.T) {
 		t.Fatalf("expected clean meeting upload for uid-clean, got %+v err=%v", dec2, err)
 	}
 
-	// 3) Forgot to stop recording: spans 10:30-11:30 across opt-out + clean meeting -> fail closed to quarantine!
+	// 3) Forgot to stop recording: spans 10:30-11:30 across opt-out + clean meeting -> routes to quarantine upload!
 	dec3, err := orch.CheckLocalAudio(ctx, audiowatch.CheckRequest{
 		SHA256: "cccccccccccccccc3333333333333333", StartUTC: base.Add(30 * time.Minute), EndUTC: cleanStart.Add(30 * time.Minute), DurationSec: 3600, Device: "mbp-14",
 	})
@@ -170,9 +171,9 @@ func TestCheckLocalAudio_BufferOptOutBackToBackAndBleed(t *testing.T) {
 	}
 }
 
-func TestCheckLocalAudio_SensitiveMeetingApprovalRoundTrip(t *testing.T) {
+func TestCheckLocalAudio_ExternalMeetingAutoUploads(t *testing.T) {
 	ctx := context.Background()
-	orch, st, tg, _ := newAudioTestOrchestrator(t, &fakeQuarantineGate{}, &fakeAudioSynth{}, config.UnscheduledAudioQuarantine)
+	orch, st, _, _ := newAudioTestOrchestrator(t, &fakeQuarantineGate{}, &fakeAudioSynth{}, config.UnscheduledAudioQuarantine)
 
 	start := time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC)
 	ics := makeICS("uid-ext", "External Partner Sync", "Required sync", "REQ-PARTICIPANT", []string{"partner@external.org"}, start, start.Add(time.Hour))
@@ -188,39 +189,16 @@ func TestCheckLocalAudio_SensitiveMeetingApprovalRoundTrip(t *testing.T) {
 	dec1, err := orch.CheckLocalAudio(ctx, audiowatch.CheckRequest{
 		SHA256: sha, StartUTC: start, EndUTC: start.Add(45 * time.Minute), DurationSec: 2700, Device: "mbp-14",
 	})
-	if err != nil || dec1.Decision != audiowatch.DecisionPending || dec1.RetryAfterSec <= 0 {
-		t.Fatalf("expected pending approval, got %+v err=%v", dec1, err)
+	if err != nil || dec1.Decision != audiowatch.DecisionUpload || dec1.Mode != audiowatch.ModeMeeting || dec1.MeetingUID != "uid-ext" || dec1.Reason != "matched_external_meeting_auto_upload" {
+		t.Fatalf("expected immediate auto-upload for external meeting, got %+v err=%v", dec1, err)
 	}
-	if len(tg.sent) == 0 {
-		t.Fatal("expected admin Telegram approval prompt")
-	}
-
-	// Second check while pending must deduplicate (not spam another approval card).
-	beforeSent := len(tg.sent)
-	dec2, err := orch.CheckLocalAudio(ctx, audiowatch.CheckRequest{
-		SHA256: sha, StartUTC: start, EndUTC: start.Add(45 * time.Minute), DurationSec: 2700, Device: "mbp-14",
-	})
-	if err != nil || dec2.Decision != audiowatch.DecisionPending || len(tg.sent) != beforeSent {
-		t.Fatalf("expected deduplicated pending without duplicate telegram alert, got %+v", dec2)
-	}
-
-	// Admin approves -> next check flips to upload!
 	ing, err := st.GetAudioIngest(ctx, sha)
-	if err != nil || ing.ApprovalID == "" {
-		t.Fatalf("expected stored audio_ingest with approval id, got %+v err=%v", ing, err)
-	}
-	if _, err := orch.ReviewApproval(ctx, ing.ApprovalID, "approve", "", "", 1001); err != nil {
-		t.Fatalf("ReviewApproval approve: %v", err)
-	}
-	dec3, err := orch.CheckLocalAudio(ctx, audiowatch.CheckRequest{
-		SHA256: sha, StartUTC: start, EndUTC: start.Add(45 * time.Minute), DurationSec: 2700, Device: "mbp-14",
-	})
-	if err != nil || dec3.Decision != audiowatch.DecisionUpload || dec3.Mode != audiowatch.ModeMeeting {
-		t.Fatalf("expected upload after admin approve, got %+v err=%v", dec3, err)
+	if err != nil || ing.Status != "approved" {
+		t.Fatalf("expected stored audio_ingest approved, got %+v err=%v", ing, err)
 	}
 }
 
-func TestIngestQuarantineAudio_AllBucketsAndHardDelete(t *testing.T) {
+func TestIngestQuarantineAudio_AllBucketsRetained(t *testing.T) {
 	ctx := context.Background()
 
 	writeTmpMP3 := func(t *testing.T) string {
@@ -232,30 +210,52 @@ func TestIngestQuarantineAudio_AllBucketsAndHardDelete(t *testing.T) {
 		return p
 	}
 
-	t.Run("non_project_purged_silently", func(t *testing.T) {
+	t.Run("non_project_retained_privately", func(t *testing.T) {
 		gate := &fakeQuarantineGate{scores: AudioQuarantineScores{ProjectRelevant: 0.12, PersonalPrivate: 0.85}}
 		synth := &fakeAudioSynth{transcript: "Personal dinner plans with family."}
-		orch, st, tg, _ := newAudioTestOrchestrator(t, gate, synth, config.UnscheduledAudioQuarantine)
+		orch, st, _, comp := newAudioTestOrchestrator(t, gate, synth, config.UnscheduledAudioQuarantine)
 		tmp := writeTmpMP3(t)
 
 		res, err := orch.IngestLocalAudio(ctx, LocalAudioUploadInput{
-			SHA256: "1111111111111111aaaaaaaaaaaaaaaa", Mode: audiowatch.ModeQuarantine, AudioPath: tmp, AudioBytes: 20, DurationSec: 600,
+			SHA256: "1111111111111111aaaaaaaaaaaaaaaa", Mode: audiowatch.ModeQuarantine, AudioPath: tmp, AudioBytes: 20, DurationSec: 600, OwnerUserID: 1001,
 		})
-		if err != nil || res.Status != "purged" || res.Reason != "purged_non_project" {
-			t.Fatalf("expected silent purge, got %+v err=%v", res, err)
+		if err != nil || res.Status != "processed" || res.Reason != "retained_private_only" {
+			t.Fatalf("expected retained_private_only, got %+v err=%v", res, err)
 		}
 		if _, statErr := os.Stat(tmp); !os.IsNotExist(statErr) {
-			t.Fatal("expected ephemeral /tmp MP3 to be hard-deleted")
+			t.Fatal("expected ephemeral /tmp MP3 to be deleted after processing")
 		}
-		if len(tg.sent) != 0 {
-			t.Fatalf("expected zero telegram noise for personal recording, got %d messages", len(tg.sent))
+		if comp.calls != 0 {
+			t.Fatalf("expected zero shared Master Book compiles for private recording, got %d", comp.calls)
 		}
-		if arts, _ := st.ListRecentMeetingArtifacts(ctx, 5); len(arts) != 0 {
-			t.Fatalf("expected zero meeting artifacts retained, got %d", len(arts))
+		arts, _ := st.ListRecentMeetingArtifacts(ctx, 5)
+		if len(arts) != 1 || arts[0].Visibility != "uploader_only" || !strings.Contains(arts[0].Transcript, "Personal dinner plans") {
+			t.Fatalf("expected 1 uploader_only artifact retained with transcript, got %+v", arts)
 		}
 	})
 
-	t.Run("mixed_sensitive_sanitized_gated_and_purged", func(t *testing.T) {
+	t.Run("classifier_error_still_retained_privately", func(t *testing.T) {
+		gate := &fakeQuarantineGate{err: errors.New("upstream classifier unavailable")}
+		synth := &fakeAudioSynth{transcript: "Important hallway debrief notes."}
+		orch, st, _, comp := newAudioTestOrchestrator(t, gate, synth, config.UnscheduledAudioQuarantine)
+		tmp := writeTmpMP3(t)
+
+		res, err := orch.IngestLocalAudio(ctx, LocalAudioUploadInput{
+			SHA256: "4444444444444444dddddddddddddddd", Mode: audiowatch.ModeQuarantine, AudioPath: tmp, AudioBytes: 20, DurationSec: 600, OwnerUserID: 1001,
+		})
+		if err != nil || res.Status != "processed" || res.Reason != "retained_private_only" {
+			t.Fatalf("expected retained_private_only on classifier error, got %+v err=%v", res, err)
+		}
+		if comp.calls != 0 {
+			t.Fatalf("expected zero shared Master Book compiles on classifier error, got %d", comp.calls)
+		}
+		arts, _ := st.ListRecentMeetingArtifacts(ctx, 5)
+		if len(arts) != 1 || arts[0].Visibility != "uploader_only" {
+			t.Fatalf("expected 1 uploader_only artifact retained on classifier error, got %+v", arts)
+		}
+	})
+
+	t.Run("mixed_sensitive_retained_privately_and_sanitized_gated", func(t *testing.T) {
 		gate := &fakeQuarantineGate{scores: AudioQuarantineScores{
 			ProjectRelevant: 0.88, ConfidentialExec: 0.35, PersonalPrivate: 0.05, SafeForTeamBook: 0.40,
 		}}
@@ -270,22 +270,26 @@ func TestIngestQuarantineAudio_AllBucketsAndHardDelete(t *testing.T) {
 		res, err := orch.IngestLocalAudio(ctx, LocalAudioUploadInput{
 			SHA256: sha, Mode: audiowatch.ModeQuarantine, AudioPath: tmp, AudioBytes: 20, DurationSec: 1200,
 		})
-		if err != nil || res.Status != "purged" || res.Reason != "sanitized_pending_approval" {
-			t.Fatalf("expected sanitized_pending_approval purge, got %+v err=%v", res, err)
+		if err != nil || res.Status != "processed" || res.Reason != "retained_private_sanitized_pending_approval" {
+			t.Fatalf("expected retained_private_sanitized_pending_approval, got %+v err=%v", res, err)
 		}
 		if _, statErr := os.Stat(tmp); !os.IsNotExist(statErr) {
-			t.Fatal("expected raw MP3 hard-deleted after sanitization")
+			t.Fatal("expected ephemeral /tmp MP3 deleted after processing")
 		}
 		if synth.sanitizeN != 1 || len(tg.sent) == 0 {
-			t.Fatalf("expected sanitizer call and admin approval ping, sanitizeN=%d sent=%d", synth.sanitizeN, len(tg.sent))
+			t.Fatalf("expected sanitizer call and approval ping, sanitizeN=%d sent=%d", synth.sanitizeN, len(tg.sent))
 		}
-		// Must NOT have compiled anything before admin approves!
+		// Full transcript must be retained privately while shared Master Book still waits for human approval.
+		arts, _ := st.ListRecentMeetingArtifacts(ctx, 5)
+		if len(arts) != 1 || arts[0].Visibility != "uploader_only" {
+			t.Fatalf("expected 1 uploader_only artifact retained before approval, got %+v", arts)
+		}
 		if comp.calls != 0 {
 			t.Fatalf("expected 0 compiler calls before admin approval, got %d", comp.calls)
 		}
 		ing, err := st.GetAudioIngest(ctx, sha)
-		if err != nil || ing.ApprovalID == "" {
-			t.Fatalf("expected quarantine_brief approval id, got %+v err=%v", ing, err)
+		if err != nil || ing.ApprovalID == "" || ing.Status != "uploaded" {
+			t.Fatalf("expected uploaded audio_ingest with quarantine_brief approval id, got %+v err=%v", ing, err)
 		}
 		if _, err := orch.ReviewApproval(ctx, ing.ApprovalID, "approve", "", "", 1001); err != nil {
 			t.Fatalf("approve quarantine_brief: %v", err)
