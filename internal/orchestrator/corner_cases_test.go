@@ -956,15 +956,15 @@ func TestOptInGoalLoopAutoCompletesSinglePassSkipsBuilderAndEnforcesBudget(t *te
 		}
 	}
 
-	// Recording >= $2.00 daily agent_turn spend halts further background loops.
-	_ = st.RecordLLMUsage(ctx, now, "agent_turn", "gemini-4-neon", 2_000_000, 100_000, 0, true)
+	// Recording >= $100.00 daily agent_turn spend halts further background loops.
+	_ = st.RecordLLMUsage(ctx, now, "agent_turn", "gemini-4-neon", 80_000_000, 1_000_000, 0, true)
 	_, _ = st.UpsertGoal(ctx, store.Goal{ID: "goal_s2", Title: "[scout] Another research task", Status: "active", Priority: 15})
 	res2, err := orch.RunSupervisorTick(ctx, now.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("RunSupervisorTick over cap: %v", err)
 	}
 	if res2.GoalsWorked != 0 || loop.calls != 1 {
-		t.Fatalf("expected $2.00 daily cap to halt further agent_turn loops, got res=%+v calls=%d", res2, loop.calls)
+		t.Fatalf("expected $100.00 daily cap to halt further agent_turn loops, got res=%+v calls=%d", res2, loop.calls)
 	}
 }
 

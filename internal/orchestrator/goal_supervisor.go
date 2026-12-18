@@ -216,7 +216,7 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		return res, nil
 	}
 
-	const dailyAgentTurnBudgetUSD = 2.00
+	const dailyAgentTurnBudgetUSD = 100.00
 	if spend, sErr := o.store.GetDailyLLMOpSpendUSD(ctx, now.UTC().Format("2006-01-02"), "agent_turn"); sErr == nil && spend >= dailyAgentTurnBudgetUSD {
 		o.log.Info("skipping background goal loops: daily agent_turn spend cap reached", "spend_usd", spend, "cap_usd", dailyAgentTurnBudgetUSD)
 		return res, nil

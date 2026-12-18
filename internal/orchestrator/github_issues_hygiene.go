@@ -26,10 +26,10 @@ const (
 	githubIssueHygieneSignalFPKey   = "github_issue_hygiene_signal_fp"
 	githubIssueHygieneInterval      = 24 * time.Hour
 	githubIssueScopingFreshWindow   = 24 * time.Hour
-	githubIssueDailyAgentTurnCapUSD = 2.00
-	githubIssueExplicitPlanCapUSD   = 4.00
-	githubIssueHygieneDailyCapUSD   = 1.00
-	codebaseAuditDailyCapUSD        = 1.50
+	githubIssueDailyAgentTurnCapUSD = 25.00
+	githubIssueExplicitPlanCapUSD   = 50.00
+	githubIssueHygieneDailyCapUSD   = 15.00
+	codebaseAuditDailyCapUSD        = 20.00
 	llmOpGitHubIssueScoping         = "agent_turn:github_issue_scoping"
 	llmOpGitHubIssueHygiene         = "agent_turn:github_issue_hygiene"
 	llmOpCodebaseAudit              = "agent_turn:codebase_audit"
@@ -327,6 +327,7 @@ func (o *Orchestrator) maybePostIssueScopingAnalysis(
 				"- This repository is PUBLIC. NEVER mention private organizations, internal team IDs, employee names, private chat history, private URLs, or internal project codenames.\n"+
 				"- Ground every finding exclusively in the issue text and actual files inside `%s`.\n\n"+
 				"STRICT QUALITY BAR (anti-fluff rule):\n"+
+				"- Complete your repository inspection in 4 to 6 focused tool turns, then synthesize your final Markdown comment.\n"+
 				"- NEVER leave generic, obvious, or cheerleading comments.\n"+
 				"- Every finding and plan step MUST cite real file paths, symbols, schema versions, routes, or proto definitions you actually read in `%s`.\n"+
 				"- Be rigorously objective: if the added complexity outweighs the benefit, say `Net Negative` or recommend a leaner scoped v1.\n"+
@@ -355,12 +356,16 @@ func (o *Orchestrator) maybePostIssueScopingAnalysis(
 		}
 	}
 
+	if explicitPlan {
+		systemPrompt += "\n\nNOTE: A human explicitly applied the `plan` label to request this decision scorecard, net-value analysis, and implementation plan. Do NOT return `NO_COMMENT_NEEDED`; always provide a concrete, codebase-grounded evaluation."
+	}
+
 	res, err := o.agentLoop.RunAgentLoop(ctx, AgentLoopRequest{
 		Operation:     llmOpGitHubIssueScoping,
 		ThinkingLevel: "HIGH",
 		SystemPrompt:  systemPrompt,
 		UserPrompt:    fmt.Sprintf("Research and scope this GitHub issue before implementation:\n\n%s", issueContext),
-		MaxTurns:      8,
+		MaxTurns:      12,
 		Tools:         tools,
 		Execute:       execFn,
 	})
@@ -376,8 +381,12 @@ func (o *Orchestrator) maybePostIssueScopingAnalysis(
 		_ = o.store.SetRuntimeValue(ctx, analyzedKey, "skipped_no_research:"+now.UTC().Format(time.RFC3339))
 		return false
 	}
-	if reply == "" || strings.EqualFold(reply, githubIssueNoCommentSentinel) || strings.Contains(reply, githubIssueNoCommentSentinel) || utf8.RuneCountInString(reply) < 120 {
-		o.log.Info("skipping github issue scoping comment: no incremental value", "repo", repoSlug, "issue", issue.Number, "tools_used", len(res.ToolCalls))
+	if reply == "" {
+		o.log.Warn("skipping github issue scoping comment: empty model text after tool calls (will retry on next poll)", "repo", repoSlug, "issue", issue.Number, "tools_used", len(res.ToolCalls), "turns_used", res.TurnsUsed)
+		return false
+	}
+	if strings.EqualFold(reply, githubIssueNoCommentSentinel) || strings.Contains(reply, githubIssueNoCommentSentinel) || utf8.RuneCountInString(reply) < 120 {
+		o.log.Info("skipping github issue scoping comment: no incremental value", "repo", repoSlug, "issue", issue.Number, "tools_used", len(res.ToolCalls), "reply_runes", utf8.RuneCountInString(reply))
 		_ = o.store.SetRuntimeValue(ctx, analyzedKey, "no_comment_needed:"+now.UTC().Format(time.RFC3339))
 		return false
 	}

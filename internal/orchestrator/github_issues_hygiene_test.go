@@ -422,9 +422,9 @@ func TestIssueScopingIsolatedFromGlobalAgentTurnBudget(t *testing.T) {
 		t.Fatalf("expected scoping comment despite high global agent_turn spend, got %d comments", len(gh.issueComments[1]))
 	}
 
-	// Now exhaust the $2.00 automatic scoping budget: issue #2 (no plan label) must skip,
-	// while issue #3 (explicit "plan" label) still runs under the $4.00 explicit ceiling.
-	if err := st.RecordLLMUsage(context.Background(), now, llmOpGitHubIssueScoping, "gemini-4-neon", 1_500_000, 100_000, 0, true); err != nil {
+	// Now exhaust the $25.00 automatic scoping budget: issue #2 (no plan label) must skip,
+	// while issue #3 (explicit "plan" label) still runs under the $50.00 explicit ceiling.
+	if err := st.RecordLLMUsage(context.Background(), now, llmOpGitHubIssueScoping, "gemini-4-neon", 20_000_000, 500_000, 0, true); err != nil {
 		t.Fatalf("RecordLLMUsage scoping: %v", err)
 	}
 	gh.issues[2] = builder.IssueSnapshot{
@@ -432,7 +432,7 @@ func TestIssueScopingIsolatedFromGlobalAgentTurnBudget(t *testing.T) {
 		Repo:      "demo-v0",
 		Number:    2,
 		URL:       "https://github.com/acme/demo-v0/issues/2",
-		Title:     "Auto-scoped issue above $2 cap",
+		Title:     "Auto-scoped issue above $25 cap",
 		Body:      "Should pause once auto budget is exhausted.",
 		State:     "open",
 		Author:    "alice",
@@ -458,10 +458,10 @@ func TestIssueScopingIsolatedFromGlobalAgentTurnBudget(t *testing.T) {
 		t.Fatalf("second RunGitHubIssueIngestSweep: %v", err)
 	}
 	if len(gh.issueComments[2]) != 0 {
-		t.Fatalf("expected auto-scoped issue #2 to skip above $2.00 scoping spend, got %d comments", len(gh.issueComments[2]))
+		t.Fatalf("expected auto-scoped issue #2 to skip above $25.00 scoping spend, got %d comments", len(gh.issueComments[2]))
 	}
 	if len(gh.issueComments[3]) != 1 {
-		t.Fatalf("expected explicit plan-labeled issue #3 to proceed under $4.00 ceiling, got %d comments", len(gh.issueComments[3]))
+		t.Fatalf("expected explicit plan-labeled issue #3 to proceed under $50.00 ceiling, got %d comments", len(gh.issueComments[3]))
 	}
 }
 

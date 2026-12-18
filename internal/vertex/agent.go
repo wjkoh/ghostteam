@@ -135,7 +135,7 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 			return out, fmt.Errorf("vertex agent loop: model requested tool %q without executor", fnCalls[0].Name)
 		}
 
-		responseParts := make([]map[string]any, 0, len(fnCalls))
+		responseParts := make([]map[string]any, 0, len(fnCalls)+1)
 		for _, fc := range fnCalls {
 			out.ToolCalls = append(out.ToolCalls, fc.Name)
 			resMap, execErr := req.Execute(ctx, fc.Name, fc.Args)
@@ -152,13 +152,19 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 				},
 			})
 		}
+		if turn == maxTurns {
+			responseParts = append(responseParts, map[string]any{
+				"text": "Tool-calling budget is complete. Do not request any further tool calls. Synthesize and return your complete final answer now based strictly on the tool results already gathered above.",
+			})
+		}
 		contents = append(contents, map[string]any{
 			"role":  "user",
 			"parts": responseParts,
 		})
 	}
 
-	// If maxTurns was reached on tool calls, ask once without tools to force a grounded final answer.
+	// If maxTurns was reached on tool calls, ask once with function calling explicitly disabled (mode=NONE)
+	// so Gemini cannot emit ignored functionCall parts and must produce a grounded text synthesis.
 	if out.Text == "" {
 		genCfg := map[string]any{"temperature": 0.2}
 		if strings.Contains(strings.ToLower(model), "neon") || strings.Contains(strings.ToLower(model), "gemini-3") {
@@ -173,15 +179,25 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 				"parts": []map[string]any{{"text": strings.TrimSpace(req.SystemPrompt)}},
 			}
 		}
-		if _, parts, err := r.callGenerateRaw(ctx, op, cfg, model, payload); err == nil {
-			var texts []string
-			for _, p := range parts {
-				if !p.Thought && strings.TrimSpace(p.Text) != "" {
-					texts = append(texts, strings.TrimSpace(p.Text))
-				}
+		if len(decls) > 0 {
+			payload["tools"] = []map[string]any{{"functionDeclarations": decls}}
+			payload["toolConfig"] = map[string]any{
+				"functionCallingConfig": map[string]any{
+					"mode": "NONE",
+				},
 			}
-			out.Text = strings.TrimSpace(strings.Join(texts, "\n"))
 		}
+		_, parts, err := r.callGenerateRaw(ctx, op, cfg, model, payload)
+		if err != nil {
+			return out, err
+		}
+		var texts []string
+		for _, p := range parts {
+			if !p.Thought && strings.TrimSpace(p.Text) != "" {
+				texts = append(texts, strings.TrimSpace(p.Text))
+			}
+		}
+		out.Text = strings.TrimSpace(strings.Join(texts, "\n"))
 	}
 	return out, nil
 }
