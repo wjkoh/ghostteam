@@ -286,9 +286,11 @@ func (o *Orchestrator) QueueGroupRecapApproval(ctx context.Context, sourceKind, 
 
 	body := truncateRunes(strings.TrimSpace(routed.Message), o.groupRecapLimit())
 
-	// Auto-post completed team meeting recaps directly to groups explicitly opted-in via auto_post_meeting_recaps,
-	// still strictly enforced through internal/policy.Engine (never bypassing silent_observer_only or /pause).
-	if sourceKind == "meeting_recap" && grp.AutoPostMeetingRecaps && o.tg != nil {
+	// Auto-post completed multi-participant team meeting recaps directly to groups explicitly opted-in via
+	// auto_post_meeting_recaps, strictly enforced through internal/policy.Engine (never bypassing
+	// silent_observer_only or /pause). Keep 1:1 meetings (<= 2 participants) out of automatic group broadcasts
+	// so 1:1 debriefs stay email-only unless an admin explicitly approves a group post.
+	if sourceKind == "meeting_recap" && grp.AutoPostMeetingRecaps && o.tg != nil && len(participants) > 2 {
 		dec, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 			ChatID:           grp.ChatID,
 			Kind:             policy.KindGroupRecap,

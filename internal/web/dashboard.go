@@ -188,14 +188,15 @@ func (d *Dashboard) handleMeetingDebrief(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		BotID string   `json:"bot_id"`
-		Links []string `json:"links,omitempty"`
+		BotID     string   `json:"bot_id"`
+		Links     []string `json:"links,omitempty"`
+		EmailOnly bool     `json:"email_only,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "invalid json payload", http.StatusBadRequest)
 		return
 	}
-	groupRes, emailsSent, err := d.orch.DeliverMeetingDebrief(r.Context(), req.BotID, req.Links)
+	groupRes, emailsSent, err := d.orch.DeliverMeetingDebrief(r.Context(), req.BotID, req.Links, req.EmailOnly)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

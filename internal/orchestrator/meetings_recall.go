@@ -497,10 +497,11 @@ func (o *Orchestrator) SendMeetingDebriefEmails(ctx context.Context, art store.M
 			continue
 		}
 		dec, err := o.mail.SendReply(ctx, policy.EmailRequest{
-			To:      addr,
-			Subject: subject,
-			Body:    emailBody,
-			Summary: false,
+			To:             addr,
+			Subject:        subject,
+			Body:           emailBody,
+			Summary:        false,
+			MeetingDebrief: true,
 		})
 		if err != nil {
 			o.log.Warn("meeting debrief email blocked or failed", "bot_id", art.BotID, "to", addr, "err", err)
@@ -534,8 +535,8 @@ func (o *Orchestrator) SendMeetingDebriefEmails(ctx context.Context, art store.M
 }
 
 // DeliverMeetingDebrief routes a completed team meeting debrief to the matching Telegram group
-// (auto-posting when opted in) and sends participant debrief emails strictly via internal/policy.Engine.
-func (o *Orchestrator) DeliverMeetingDebrief(ctx context.Context, botID string, links []string) (groupResult string, emailsSent int, err error) {
+// (auto-posting when opted in, unless emailOnly is true) and sends participant debrief emails strictly via internal/policy.Engine.
+func (o *Orchestrator) DeliverMeetingDebrief(ctx context.Context, botID string, links []string, emailOnly bool) (groupResult string, emailsSent int, err error) {
 	botID = strings.TrimSpace(botID)
 	if botID == "" {
 		return "", 0, errors.New("bot_id is required")
@@ -563,8 +564,10 @@ func (o *Orchestrator) DeliverMeetingDebrief(ctx context.Context, botID string, 
 		shareLink = cleanLinks[0]
 		chapterLinksNote = "\nRelated Master Book pages: " + strings.Join(cleanLinks, ", ")
 	}
-	groupResult = o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+art.BotID,
-		art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)
+	if !emailOnly {
+		groupResult = o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+art.BotID,
+			art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)
+	}
 	emailsSent = o.SendMeetingDebriefEmails(ctx, art, recap, chapterLinksNote, shareLink)
 	return groupResult, emailsSent, nil
 }

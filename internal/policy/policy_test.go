@@ -414,3 +414,71 @@ func TestAutoMeetingRecapPolicyFailClosed(t *testing.T) {
 		t.Fatalf("expected ErrSystemPaused while paused, got %v", err)
 	}
 }
+
+func TestMeetingDebriefEmailPolicyFailClosed(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "debrief_email_policy.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	wl := &config.Whitelist{
+		TeamID:               "acme-test",
+		BotHandle:            "@acme_bot",
+		EmailAddress:         "desk@example.com",
+		GhostbookURL:         "https://book.example.com",
+		AllowedEmailDomains:  []string{"example.com"},
+		MaxProactiveDMPerDay: 1,
+		MaxTelegramChars:     200,
+		MaxEmailSummaryChars: 300,
+		Users: []config.User{
+			{TelegramID: 1, DisplayName: "Alice", Emails: []string{"alice@example.com"}, Tier: config.TierPilotAdmin, Timezone: "UTC"},
+			{TelegramID: 2, DisplayName: "Observer", Emails: []string{"observer@example.com"}, Tier: config.TierNeverDM, Timezone: "UTC"},
+		},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	eng := New(wl, st)
+	ctx := context.Background()
+
+	// 1. Unlisted internal colleague on allowed_email_domains is allowed ONLY when MeetingDebrief=true.
+	dec, err := eng.CheckEmailSend(ctx, EmailRequest{
+		To:             "alex@example.com",
+		Subject:        "[Meeting Debrief] 1:1 Sync",
+		Body:           "Summary of 1:1 sync.",
+		MeetingDebrief: true,
+	})
+	if err != nil || !dec.Allow || dec.Reason != "allowlisted_domain_meeting_debrief" {
+		t.Fatalf("expected allowlisted_domain_meeting_debrief, got dec=%+v err=%v", dec, err)
+	}
+	decNormal, err := eng.CheckEmailSend(ctx, EmailRequest{
+		To:      "alex@example.com",
+		Subject: "Random note",
+		Body:    "Not a debrief.",
+	})
+	if err != nil || decNormal.Allow || !decNormal.DraftOnly {
+		t.Fatalf("non-debrief email to unlisted colleague must remain draft_only, got dec=%+v err=%v", decNormal, err)
+	}
+
+	// 2. External recipient stays draft_only even with MeetingDebrief=true.
+	decExt, err := eng.CheckEmailSend(ctx, EmailRequest{
+		To:             "guest@external.org",
+		Subject:        "[Meeting Debrief] External Call",
+		Body:           "Summary",
+		MeetingDebrief: true,
+	})
+	if err != nil || decExt.Allow || !decExt.DraftOnly || decExt.Reason != "external_recipient_draft_only" {
+		t.Fatalf("external recipient must stay draft_only, got dec=%+v err=%v", decExt, err)
+	}
+
+	// 3. Listed never_dm_observer_only user remains hard-blocked even with MeetingDebrief=true.
+	if _, err := eng.CheckEmailSend(ctx, EmailRequest{
+		To:             "observer@example.com",
+		Subject:        "[Meeting Debrief] Sync",
+		Body:           "Summary",
+		MeetingDebrief: true,
+	}); !errors.Is(err, ErrUserNeverDM) {
+		t.Fatalf("expected ErrUserNeverDM for observer account, got %v", err)
+	}
+}

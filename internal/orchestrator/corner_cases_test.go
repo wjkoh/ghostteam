@@ -1066,13 +1066,13 @@ func TestAutoMeetingDebriefGroupAndParticipantEmails(t *testing.T) {
 		BotID:        "bot_committee_1",
 		MeetingUID:   "mtg_uid_1",
 		Title:        "Acme Committee Bi-Weekly",
-		Participants: []string{"Alice Smith", "Bob Jones"},
+		Participants: []string{"Alice Smith", "Bob Jones", "Carol Lee"},
 		Summary:      "<b>Acme Committee Bi-Weekly</b>\n• Confirmed April 1 MVP launch.",
 		Transcript:   "Alice: MVP launches April 1.",
 		Visibility:   "attendees_only",
 	})
 
-	grpRes, sentCount, err := orch.DeliverMeetingDebrief(ctx, "bot_committee_1", []string{"https://book.example.com/chapters/briefing-1"})
+	grpRes, sentCount, err := orch.DeliverMeetingDebrief(ctx, "bot_committee_1", []string{"https://book.example.com/chapters/briefing-1"}, false)
 	if err != nil {
 		t.Fatalf("DeliverMeetingDebrief: %v", err)
 	}
@@ -1106,9 +1106,33 @@ func TestAutoMeetingDebriefGroupAndParticipantEmails(t *testing.T) {
 	}
 
 	// Second invocation must be idempotent (zero duplicate group posts or duplicate emails).
-	grpRes2, sentCount2, err := orch.DeliverMeetingDebrief(ctx, "bot_committee_1", []string{"https://book.example.com/chapters/briefing-1"})
+	grpRes2, sentCount2, err := orch.DeliverMeetingDebrief(ctx, "bot_committee_1", []string{"https://book.example.com/chapters/briefing-1"}, false)
 	if err != nil || grpRes2 != "" || sentCount2 != 0 {
 		t.Fatalf("expected idempotent retry with 0 new sends, got grp=%q emails=%d err=%v", grpRes2, sentCount2, err)
+	}
+
+	// 1:1 meeting with an unlisted allowlisted-domain colleague sends debrief emails to both participants
+	// WITHOUT auto-posting to a team Telegram group.
+	_ = st.UpsertMeeting(ctx, store.Meeting{
+		UID:            "mtg_1on1_1",
+		Summary:        "Alex <> Alice 1:1",
+		OrganizerEmail: "alice@example.com",
+		Attendees:      []string{"alice@example.com", "alex@example.com", "desk@example.com"},
+		Status:         "scheduled",
+		BotID:          "bot_1on1_1",
+	})
+	_, _ = st.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:        "bot_1on1_1",
+		MeetingUID:   "mtg_1on1_1",
+		Title:        "Alex <> Alice 1:1",
+		Participants: []string{"Alice Smith", "Alex Lee"},
+		Summary:      "<b>1:1 Sync</b>\n• Aligned on adoption pilot.",
+		Transcript:   "Alice and Alex aligned.",
+		Visibility:   "attendees_only",
+	})
+	grp1on1, emails1on1, err := orch.DeliverMeetingDebrief(ctx, "bot_1on1_1", []string{"https://book.example.com/chapters/appendix-m"}, true)
+	if err != nil || grp1on1 != "" || emails1on1 != 2 {
+		t.Fatalf("expected 1:1 email-only debrief sent to 2 internal participants with no group post, got grp=%q emails=%d err=%v", grp1on1, emails1on1, err)
 	}
 
 	// Personal uploader_only meeting must fail closed with zero group posts and zero emails.
@@ -1119,7 +1143,7 @@ func TestAutoMeetingDebriefGroupAndParticipantEmails(t *testing.T) {
 		AttendeeEmails: []string{"alice@example.com"},
 		Visibility:     "uploader_only",
 	})
-	if _, _, err := orch.DeliverMeetingDebrief(ctx, "bot_private_1", nil); err == nil {
+	if _, _, err := orch.DeliverMeetingDebrief(ctx, "bot_private_1", nil, false); err == nil {
 		t.Fatal("expected uploader_only meeting debrief broadcast to fail closed")
 	}
 }
