@@ -642,10 +642,11 @@ func (o *Orchestrator) PurgeExpiredRawMeetingMedia(ctx context.Context, now time
 	return purged
 }
 
-// ReconcileUncompiledMeetings self-heals completed meetings whose earlier webhook compilation failed or timed out,
-// processing at most one uncompiled team meeting per supervisor tick under the per-bot mutex.
+// ReconcileUncompiledMeetings self-heals completed meetings whose earlier transcription or compilation
+// failed, timed out, or was canceled during a service restart, processing at most one meeting per
+// supervisor tick under the per-bot mutex.
 func (o *Orchestrator) ReconcileUncompiledMeetings(ctx context.Context, now time.Time) int {
-	if o.compiler == nil {
+	if o.compiler == nil && o.synth == nil {
 		return 0
 	}
 	if paused, err := o.store.IsPaused(ctx); err != nil || paused {
@@ -659,21 +660,82 @@ func (o *Orchestrator) ReconcileUncompiledMeetings(ctx context.Context, now time
 		return 0
 	}
 	for _, item := range artifacts {
-		if item.CompiledAt != "" || item.NotifiedAt == "" {
+		if item.CompiledAt != "" {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(item.Visibility), "uploader_only") {
 			continue
 		}
-		// Give in-flight webhooks a brief 2-minute grace window before supervisor retry takes over.
+		// Give in-flight uploads/webhooks a 2-minute grace window before supervisor retry takes over.
 		if !item.UpdatedAt.IsZero() && now.Sub(item.UpdatedAt) < 2*time.Minute {
 			continue
 		}
+
+		needsAudioRecovery := strings.TrimSpace(item.AudioPath) != "" &&
+			strings.TrimSpace(item.AudioTranscribedAt) == "" &&
+			strings.TrimSpace(item.Transcript) == ""
+		needsCompileRecovery := item.NotifiedAt != "" && o.compiler != nil
+		if !needsAudioRecovery && !needsCompileRecovery {
+			continue
+		}
+
 		botLockAny, _ := o.botLocks.LoadOrStore(item.BotID, &sync.Mutex{})
 		botMu := botLockAny.(*sync.Mutex)
-		botMu.Lock()
+		if !botMu.TryLock() {
+			continue
+		}
+
 		fresh, gErr := o.store.GetMeetingArtifact(ctx, item.BotID)
 		if gErr != nil || fresh.CompiledAt != "" {
+			botMu.Unlock()
+			continue
+		}
+
+		// Path A: Interrupted audio transcription (e.g., service restart canceled an in-flight upload worker).
+		if strings.TrimSpace(fresh.AudioPath) != "" && strings.TrimSpace(fresh.AudioTranscribedAt) == "" && strings.TrimSpace(fresh.Transcript) == "" {
+			if o.synth == nil {
+				botMu.Unlock()
+				continue
+			}
+			if _, statErr := os.Stat(fresh.AudioPath); statErr != nil {
+				botMu.Unlock()
+				continue
+			}
+			cooldownKey := "audio_reconcile_retry:" + fresh.BotID
+			if rawPrev, ok, _ := o.store.GetRuntimeValue(ctx, cooldownKey); ok && strings.TrimSpace(rawPrev) != "" {
+				if prevTS, pErr := time.Parse(time.RFC3339, strings.TrimSpace(rawPrev)); pErr == nil && now.Sub(prevTS) < 15*time.Minute {
+					botMu.Unlock()
+					continue
+				}
+			}
+			_ = o.store.SetRuntimeValue(ctx, cooldownKey, now.UTC().Format(time.RFC3339))
+
+			o.log.Info("resuming interrupted meeting audio transcription", "bot_id", fresh.BotID, "title", fresh.Title, "audio_path", fresh.AudioPath)
+			recCtx, cancel := context.WithTimeout(ctx, 25*time.Minute)
+			transcript, tErr := o.transcribeMP3File(recCtx, fresh.BotID, fresh.Title, fresh.Participants, fresh.AudioPath)
+			if tErr != nil {
+				cancel()
+				o.log.Warn("interrupted meeting audio transcription retry failed", "bot_id", fresh.BotID, "err", tErr)
+				botMu.Unlock()
+				continue
+			}
+			if strings.TrimSpace(transcript) != "" {
+				fresh, _ = o.store.UpsertMeetingArtifact(recCtx, store.MeetingArtifact{
+					BotID:              fresh.BotID,
+					Transcript:         strings.TrimSpace(transcript),
+					AudioTranscribedAt: time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+			if fErr := o.finalizeMeetingArtifact(recCtx, fresh); fErr != nil {
+				o.log.Warn("recovered meeting finalization failed", "bot_id", fresh.BotID, "err", fErr)
+			}
+			cancel()
+			botMu.Unlock()
+			return 1
+		}
+
+		// Path B: Already transcribed & notified, but Master Book compilation was interrupted.
+		if fresh.NotifiedAt == "" || o.compiler == nil {
 			botMu.Unlock()
 			continue
 		}

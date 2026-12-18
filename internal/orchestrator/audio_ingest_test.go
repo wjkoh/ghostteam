@@ -324,3 +324,48 @@ func TestIngestQuarantineAudio_AllBucketsRetained(t *testing.T) {
 		}
 	})
 }
+
+func TestReconcileUncompiledMeetings_ResumesInterruptedLocalAudio(t *testing.T) {
+	ctx := context.Background()
+	synth := &fakeAudioSynth{transcript: "Site visit takeaways: align API schemas and follow up next Tuesday."}
+	orch, st, _, comp := newAudioTestOrchestrator(t, &fakeQuarantineGate{}, synth, config.UnscheduledAudioQuarantine)
+
+	mp3Path := filepath.Join(t.TempDir(), "local_interrupted.mp3")
+	if err := os.WriteFile(mp3Path, []byte("ID3-saved-meeting-mp3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := st.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:      "local_deadbeef12345678",
+		Title:      "In-Person Partner Visit",
+		AudioPath:  mp3Path,
+		AudioBytes: 21,
+		SourceKind: "http_upload",
+		Visibility: "attendees_only",
+		LastEvent:  "local_audio.uploaded",
+	})
+	if err != nil {
+		t.Fatalf("UpsertMeetingArtifact: %v", err)
+	}
+
+	// Simulate supervisor tick 5 minutes after the interrupted upload.
+	futureNow := time.Now().UTC().Add(5 * time.Minute)
+	recovered := orch.ReconcileUncompiledMeetings(ctx, futureNow)
+	if recovered != 1 {
+		t.Fatalf("expected 1 recovered meeting audio artifact, got %d", recovered)
+	}
+	if comp.calls != 1 {
+		t.Fatalf("expected compiler invoked once after audio recovery, got %d", comp.calls)
+	}
+	art, err := st.GetMeetingArtifact(ctx, "local_deadbeef12345678")
+	if err != nil {
+		t.Fatalf("GetMeetingArtifact: %v", err)
+	}
+	if art.AudioTranscribedAt == "" || !strings.Contains(art.Transcript, "Site visit takeaways") || art.CompiledAt == "" {
+		t.Fatalf("expected recovered artifact transcribed and compiled, got %+v", art)
+	}
+
+	// Subsequent tick must be a no-op because the artifact is now compiled.
+	if again := orch.ReconcileUncompiledMeetings(ctx, futureNow.Add(5*time.Minute)); again != 0 {
+		t.Fatalf("expected 0 on subsequent tick after compilation, got %d", again)
+	}
+}
