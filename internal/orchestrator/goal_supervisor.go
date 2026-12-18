@@ -72,6 +72,11 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		o.log.Warn("passive group digest sweep error", "err", dErr)
 	}
 
+	// Step 0b2: Self-heal any completed team meeting whose initial webhook compilation timed out or failed.
+	if recovered := o.ReconcileUncompiledMeetings(ctx, now); recovered > 0 {
+		res.CompiledPatches += recovered
+	}
+
 	// Step 0c: Reconcile finished Cloud Run PR worker results (non-blocking GCS check) and run the
 	// change-triggered Autonomous Multi-Persona Self-Improvement Loop (default 4h cadence, max 2 PRs/day).
 	prDone := o.ReconcileCloudRunPRJobs(ctx, now)

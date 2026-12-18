@@ -269,23 +269,10 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 		(strings.TrimSpace(art.Transcript) != "" ||
 			len(art.ChatMessages) > 0 ||
 			(ev.Event == "recording.done" && (art.AudioPath != "" || art.AudioURL != "")))
-	if !shouldNotify {
-		return nil
-	}
-
-	recap, sErr := o.synth.SummarizeMeeting(ctx, MeetingSummaryRequest{
-		Title:        art.Title,
-		BotID:        art.BotID,
-		Participants: art.Participants,
-		Transcript:   art.Transcript,
-		ChatMessages: art.ChatMessages,
-		AudioSaved:   art.AudioPath != "",
-		AudioBytes:   art.AudioBytes,
-		GhostbookURL: o.wl.GhostbookURL,
-	}, o.directReplyLimit())
-	if sErr != nil || strings.TrimSpace(recap) == "" {
-		o.log.Warn("meeting summary synthesis fallback", "bot_id", ev.BotID, "err", sErr)
-		recap, _ = (TemplateSynthesizer{BookURL: o.wl.GhostbookURL}).SummarizeMeeting(ctx, MeetingSummaryRequest{
+	recap := art.Summary
+	if shouldNotify {
+		var sErr error
+		recap, sErr = o.synth.SummarizeMeeting(ctx, MeetingSummaryRequest{
 			Title:        art.Title,
 			BotID:        art.BotID,
 			Participants: art.Participants,
@@ -295,70 +282,142 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 			AudioBytes:   art.AudioBytes,
 			GhostbookURL: o.wl.GhostbookURL,
 		}, o.directReplyLimit())
+		if sErr != nil || strings.TrimSpace(recap) == "" {
+			o.log.Warn("meeting summary synthesis fallback", "bot_id", ev.BotID, "err", sErr)
+			recap, _ = (TemplateSynthesizer{BookURL: o.wl.GhostbookURL}).SummarizeMeeting(ctx, MeetingSummaryRequest{
+				Title:        art.Title,
+				BotID:        art.BotID,
+				Participants: art.Participants,
+				Transcript:   art.Transcript,
+				ChatMessages: art.ChatMessages,
+				AudioSaved:   art.AudioPath != "",
+				AudioBytes:   art.AudioBytes,
+				GhostbookURL: o.wl.GhostbookURL,
+			}, o.directReplyLimit())
+		}
+
+		_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+			BotID:      ev.BotID,
+			Summary:    recap,
+			NotifiedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+		o.notifyAdminsHTML(ctx, recap)
 	}
 
-	_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
-		BotID:      ev.BotID,
-		Summary:    recap,
-		NotifiedAt: time.Now().UTC().Format(time.RFC3339),
-	})
-	o.notifyAdminsHTML(ctx, recap)
-
-	// Run the HIGH-thinking Knowledge Compiler once per completed meeting to update private working memory
-	// and apply hybrid Master Book patches (auto-patch low-risk cited facts; 1-tap approval for major edits).
-	if art.CompiledAt == "" && combinedText != "" && o.compiler != nil {
-		var updatedChapters []string
-		var updatedLinks []string
-		eventTime := art.CreatedAt
-		if eventTime.IsZero() {
-			eventTime = time.Now().UTC()
-		}
-		if cRes, cErr := o.CompileAndApplyWithMeta(ctx, CompileMeta{
-			SourceKind:   "meeting",
-			SourceRef:    ev.BotID,
-			OwnerUserID:  0,
-			Title:        art.Title,
-			EventTime:    eventTime,
-			Participants: art.Participants,
-			RawContent:   combinedText,
-		}); cErr == nil {
-			updatedChapters = cRes.UpdatedChapters
-			updatedLinks = cRes.UpdatedLinks
-			_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
-				BotID:      ev.BotID,
-				CompiledAt: time.Now().UTC().Format(time.RFC3339),
-			})
-			if cRes.AutoPatched > 0 || cRes.PrivateNotes > 0 || cRes.QueuedPatches > 0 {
-				o.log.Info("post-meeting knowledge compilation complete",
-					"bot_id", ev.BotID,
-					"auto_patched", cRes.AutoPatched,
-					"queued_patches", cRes.QueuedPatches,
-					"private_notes", cRes.PrivateNotes,
-				)
-			}
-		} else {
-			o.log.Warn("post-meeting knowledge compilation failed", "bot_id", ev.BotID, "err", cErr)
-		}
-		// Only attach a Master Book URL when this meeting actually updated at least one chapter.
-		shareLink := ""
-		var chapterLinksNote string
-		if len(updatedLinks) > 0 {
-			shareLink = updatedLinks[0]
-			chapterLinksNote = "\nRelated Master Book pages and sections: " + strings.Join(updatedLinks, ", ")
-		} else if len(updatedChapters) > 0 {
-			shareLink = o.chapterURL(updatedChapters[0])
-			var urls []string
-			for _, slug := range updatedChapters {
-				urls = append(urls, o.chapterURL(slug))
-			}
-			chapterLinksNote = "\nRelated Master Book pages: " + strings.Join(urls, ", ")
-		}
-		o.NotifyInterestedTeammatesExcluding(ctx, "meeting_recap", "mtg:"+ev.BotID,
-			art.Title, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 1600), shareLink, art.Participants)
-		o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+ev.BotID,
-			art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)
+	// Run the HIGH-thinking Knowledge Compiler once per completed meeting (including retry on later webhooks
+	// if an earlier attempt timed out after NotifiedAt was already stamped).
+	if art.CompiledAt == "" && combinedText != "" && o.compiler != nil && (shouldNotify || art.NotifiedAt != "") {
+		o.compileAndRouteMeetingArtifact(ctx, art, recap, combinedText)
 	}
 	return nil
+}
+
+func (o *Orchestrator) compileAndRouteMeetingArtifact(ctx context.Context, art store.MeetingArtifact, recap, combinedText string) int {
+	if art.CompiledAt != "" || strings.TrimSpace(combinedText) == "" || o.compiler == nil {
+		return 0
+	}
+	var updatedChapters []string
+	var updatedLinks []string
+	eventTime := art.CreatedAt
+	if eventTime.IsZero() {
+		eventTime = time.Now().UTC()
+	}
+	cRes, cErr := o.CompileAndApplyWithMeta(ctx, CompileMeta{
+		SourceKind:   "meeting",
+		SourceRef:    art.BotID,
+		OwnerUserID:  0,
+		Title:        art.Title,
+		EventTime:    eventTime,
+		Participants: art.Participants,
+		RawContent:   combinedText,
+	})
+	if cErr != nil {
+		o.log.Warn("post-meeting knowledge compilation failed", "bot_id", art.BotID, "err", cErr)
+		return 0
+	}
+	updatedChapters = cRes.UpdatedChapters
+	updatedLinks = cRes.UpdatedLinks
+	_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:      art.BotID,
+		CompiledAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if cRes.AutoPatched > 0 || cRes.PrivateNotes > 0 || cRes.QueuedPatches > 0 {
+		o.log.Info("post-meeting knowledge compilation complete",
+			"bot_id", art.BotID,
+			"auto_patched", cRes.AutoPatched,
+			"queued_patches", cRes.QueuedPatches,
+			"private_notes", cRes.PrivateNotes,
+		)
+	}
+	// Only attach a Master Book URL when this meeting actually updated at least one chapter.
+	shareLink := ""
+	var chapterLinksNote string
+	if len(updatedLinks) > 0 {
+		shareLink = updatedLinks[0]
+		chapterLinksNote = "\nRelated Master Book pages and sections: " + strings.Join(updatedLinks, ", ")
+	} else if len(updatedChapters) > 0 {
+		shareLink = o.chapterURL(updatedChapters[0])
+		var urls []string
+		for _, slug := range updatedChapters {
+			urls = append(urls, o.chapterURL(slug))
+		}
+		chapterLinksNote = "\nRelated Master Book pages: " + strings.Join(urls, ", ")
+	}
+	o.NotifyInterestedTeammatesExcluding(ctx, "meeting_recap", "mtg:"+art.BotID,
+		art.Title, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 1600), shareLink, art.Participants)
+	o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+art.BotID,
+		art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)
+	return cRes.AutoPatched + cRes.QueuedPatches
+}
+
+// ReconcileUncompiledMeetings self-heals completed meetings whose earlier webhook compilation failed or timed out,
+// processing at most one uncompiled team meeting per supervisor tick under the per-bot mutex.
+func (o *Orchestrator) ReconcileUncompiledMeetings(ctx context.Context, now time.Time) int {
+	if o.compiler == nil {
+		return 0
+	}
+	if paused, err := o.store.IsPaused(ctx); err != nil || paused {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	artifacts, err := o.store.ListRecentMeetingArtifacts(ctx, 10)
+	if err != nil {
+		return 0
+	}
+	for _, item := range artifacts {
+		if item.CompiledAt != "" || item.NotifiedAt == "" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(item.Visibility), "uploader_only") {
+			continue
+		}
+		// Give in-flight webhooks a brief 2-minute grace window before supervisor retry takes over.
+		if !item.UpdatedAt.IsZero() && now.Sub(item.UpdatedAt) < 2*time.Minute {
+			continue
+		}
+		botLockAny, _ := o.botLocks.LoadOrStore(item.BotID, &sync.Mutex{})
+		botMu := botLockAny.(*sync.Mutex)
+		botMu.Lock()
+		fresh, gErr := o.store.GetMeetingArtifact(ctx, item.BotID)
+		if gErr != nil || fresh.CompiledAt != "" {
+			botMu.Unlock()
+			continue
+		}
+		combined := buildArtifactGateText(fresh)
+		if strings.TrimSpace(combined) == "" {
+			botMu.Unlock()
+			continue
+		}
+		o.log.Info("resuming uncompiled meeting compilation", "bot_id", fresh.BotID, "title", fresh.Title)
+		compileCtx, cancel := context.WithTimeout(ctx, 12*time.Minute)
+		patches := o.compileAndRouteMeetingArtifact(compileCtx, fresh, fresh.Summary, combined)
+		cancel()
+		botMu.Unlock()
+		return patches
+	}
+	return 0
 }
 
 func (o *Orchestrator) transcribeViaCloudRunSlices(ctx context.Context, audioLLM MeetingAudioTranscriber, req MeetingAudioRequest) (string, error) {

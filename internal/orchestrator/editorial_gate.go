@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/wjkoh/ghostteam/internal/config"
@@ -102,8 +103,10 @@ func (o *Orchestrator) runEditorialGate(
 	if err != nil {
 		o.log.Warn("editorial gate audit error under enforce mode; escalating draft to approval inbox", "slug", req.Slug, "err", err)
 		reason := fmt.Sprintf("Editorial blind audit unavailable after retry: %s", truncateRunes(err.Error(), 240))
-		queued := o.escalateEditorialHaltedDraft(ctx, req, citation, ticketID, ownerUserID, reason)
-		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		queued := o.escalateEditorialHaltedDraft(saveCtx, req, citation, ticketID, ownerUserID, reason)
+		_, _ = o.store.RecordTrajectory(saveCtx, store.Trajectory{
 			ActorID:    ownerUserID,
 			TicketID:   ticketID,
 			EventType:  "editorial_gate_halted",
@@ -141,8 +144,10 @@ func (o *Orchestrator) runEditorialGate(
 			outcome2, err2 := panel.AuditBookDraft(ctx, req2)
 			if err2 != nil {
 				reason := fmt.Sprintf("Editorial Round 2 audit unavailable after retry: %s", truncateRunes(err2.Error(), 240))
-				queued := o.escalateEditorialHaltedDraft(ctx, req2, citation, ticketID, ownerUserID, reason)
-				_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				queued := o.escalateEditorialHaltedDraft(saveCtx, req2, citation, ticketID, ownerUserID, reason)
+				_, _ = o.store.RecordTrajectory(saveCtx, store.Trajectory{
 					ActorID:    ownerUserID,
 					TicketID:   ticketID,
 					EventType:  "editorial_gate_halted",
@@ -174,8 +179,10 @@ func (o *Orchestrator) runEditorialGate(
 
 	// Hard veto or Round 2 still blocked -> halt live write, preserve draft + critiques in private_notes + Approval Inbox.
 	reason := formatEditorialAuditLog(outcome, req.PriorFixRound+1)
-	queued := o.escalateEditorialHaltedDraft(ctx, req, citation, ticketID, ownerUserID, reason)
-	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	queued := o.escalateEditorialHaltedDraft(saveCtx, req, citation, ticketID, ownerUserID, reason)
+	_, _ = o.store.RecordTrajectory(saveCtx, store.Trajectory{
 		ActorID:    ownerUserID,
 		TicketID:   ticketID,
 		EventType:  "editorial_gate_halted",
@@ -194,6 +201,11 @@ func (o *Orchestrator) escalateEditorialHaltedDraft(
 	ownerUserID int64,
 	auditReason string,
 ) bool {
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+	}
 	if ownerUserID == 0 {
 		if admins := o.wl.AdminUsers(); len(admins) > 0 {
 			ownerUserID = admins[0].TelegramID

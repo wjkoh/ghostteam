@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/persona"
@@ -378,5 +379,102 @@ func TestEditorialGateEnforceHardVetoAndRoundTwoExhaustionEscalate(t *testing.T)
 	}
 	if pendingLoop, _ := stLoop.ListApprovals(context.Background(), "pending", 10); len(pendingLoop) != 1 {
 		t.Fatalf("expected 1 escalated approval card after Round 2 block, got %+v", pendingLoop)
+	}
+}
+
+func TestEditorialGateEscalatesApprovalEvenWhenParentContextExpired(t *testing.T) {
+	comp := &fakeEditorialCompiler{
+		plan: CompilationResult{
+			NewChapters: []ChapterCreateProposal{{
+				Slug:    "briefing-2026-12-17-timeout-test",
+				Title:   "Briefing: Dec 17 Timeout Test",
+				Risk:    "low",
+				Summary: "Committee briefing",
+			}},
+		},
+		drafts: []string{"# Briefing: Dec 17 Timeout Test\n\nVerified committee summary."},
+	}
+	rev := &fakeEditorialReviewer{
+		errs: []error{context.DeadlineExceeded},
+	}
+	orch, st, _ := newEditorialTestHarness(t, config.EditorialGateEnforce, comp, rev)
+
+	expiredCtx, cancel := context.WithCancel(context.Background())
+	cancel() // Simulate an expired parent webhook timeout when editorial audit fails.
+
+	res := orch.runEditorialGate(expiredCtx, BookAuditRequest{
+		Mode:          "new_chapter",
+		Slug:          "briefing-2026-12-17-timeout-test",
+		Title:         "Briefing: Dec 17 Timeout Test",
+		DraftMarkdown: "# Briefing: Dec 17 Timeout Test\n\nVerified committee summary.",
+	}, "Meeting", "", 10001, nil)
+	if !res.Halted || !res.Queued {
+		t.Fatalf("expected fail-closed halt and queued approval despite expired parent ctx, got %+v", res)
+	}
+	pending, err := st.ListApprovals(context.Background(), "pending", 10)
+	if err != nil || len(pending) != 1 || pending[0].Kind != "book_patch" {
+		t.Fatalf("expected 1 persisted book_patch approval card after parent timeout, got %+v err=%v", pending, err)
+	}
+}
+
+func TestReconcileUncompiledMeetingsRecoversTimedOutMeetingAndSkipsPersonal(t *testing.T) {
+	comp := &fakeEditorialCompiler{
+		plan: CompilationResult{
+			NewChapters: []ChapterCreateProposal{{
+				Slug:    "briefing-2026-12-17-recovered-committee",
+				Title:   "Briefing: Dec 17 Committee",
+				Risk:    "low",
+				Summary: "Recovered meeting briefing",
+			}},
+		},
+		drafts: []string{"# Briefing: Dec 17 Committee\n\nRecovered meeting decisions."},
+	}
+	rev := &fakeEditorialReviewer{
+		outcomes: []persona.Outcome{{
+			Decision:    persona.DecisionApprove,
+			QuorumLabel: "2-of-2 Approved",
+			Votes: []persona.Vote{
+				{PersonaID: "fact_confidentiality", DisplayName: "Fact and Confidentiality", Score: 0.94, Verdict: "approve"},
+				{PersonaID: "editor_continuity", DisplayName: "Editor and Continuity", Score: 0.93, Verdict: "approve"},
+			},
+		}},
+	}
+	orch, st, book := newEditorialTestHarness(t, config.EditorialGateEnforce, comp, rev)
+	ctx := context.Background()
+
+	// 1. Personal uploader_only meeting must NEVER be auto-compiled into shared Master Book.
+	_, _ = st.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:       "bot_personal_1",
+		Title:       "Personal 1:1",
+		Transcript:  "Private personal conversation.",
+		NotifiedAt:  time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339),
+		OwnerUserID: 10001,
+		Visibility:  "uploader_only",
+	})
+	// 2. Team meeting whose earlier webhook timed out after NotifiedAt was stamped (CompiledAt == "").
+	_, _ = st.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:        "bot_team_committee",
+		Title:        "Committee Sync",
+		Transcript:   "Speaker A: MVP launches April 1.",
+		Summary:      "Committee recap",
+		Participants: []string{"Alice Smith", "Bob Jones"},
+		NotifiedAt:   time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339),
+		Visibility:   "attendees_only",
+	})
+
+	recovered := orch.ReconcileUncompiledMeetings(ctx, time.Now().UTC().Add(5*time.Minute))
+	if recovered != 1 {
+		t.Fatalf("expected 1 recovered meeting patch, got %d", recovered)
+	}
+	if len(book.createdSlugs) != 1 || book.createdSlugs[0] != "briefing-2026-12-17-recovered-committee" {
+		t.Fatalf("expected recovered briefing created in Master Book, got %+v", book.createdSlugs)
+	}
+	teamArt, _ := st.GetMeetingArtifact(ctx, "bot_team_committee")
+	if teamArt.CompiledAt == "" {
+		t.Fatal("expected CompiledAt stamped after recovery")
+	}
+	privArt, _ := st.GetMeetingArtifact(ctx, "bot_personal_1")
+	if privArt.CompiledAt != "" {
+		t.Fatal("personal uploader_only meeting must NOT be compiled by ReconcileUncompiledMeetings")
 	}
 }
