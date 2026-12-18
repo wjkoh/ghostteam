@@ -124,6 +124,67 @@ func TestPRReviewClientListGetAndCloseIssues(t *testing.T) {
 	}
 }
 
+func TestPRReviewClientCreateAndLabelIssues(t *testing.T) {
+	t.Parallel()
+
+	var createdReq map[string]any
+	var addedLabels map[string]any
+	var removedPath string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/ghostteam/issues":
+			_ = json.NewDecoder(r.Body).Decode(&createdReq)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{
+				"number": 31,
+				"html_url": "https://github.com/acme/ghostteam/issues/31",
+				"title": "Harden webhook timeout handling",
+				"body": "Evidence and plan.",
+				"state": "open",
+				"labels": [{"name": "agent-proposal"}]
+			}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/ghostteam/issues/31/labels":
+			_ = json.NewDecoder(r.Body).Decode(&addedLabels)
+			_, _ = w.Write([]byte(`[{"name": "agent-proposal"}, {"name": "in-progress"}]`))
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/repos/acme/ghostteam/issues/31/labels/"):
+			removedPath = r.URL.Path
+			w.WriteHeader(http.StatusNotFound) // 404 must be treated idempotently as success
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewPRReviewClient("test-token", srv.URL)
+	client.SetHTTPClient(srv.Client())
+
+	created, err := client.CreateIssue(context.Background(), "acme", "ghostteam", "Harden webhook timeout handling", "Evidence and plan.", []string{"agent-proposal"})
+	if err != nil {
+		t.Fatalf("CreateIssue: %v", err)
+	}
+	if created.Number != 31 || created.URL != "https://github.com/acme/ghostteam/issues/31" {
+		t.Fatalf("unexpected created issue: %+v", created)
+	}
+	if createdReq["title"] != "Harden webhook timeout handling" {
+		t.Fatalf("unexpected create payload: %+v", createdReq)
+	}
+
+	if err := client.AddIssueLabels(context.Background(), "acme", "ghostteam", 31, []string{"in-progress"}); err != nil {
+		t.Fatalf("AddIssueLabels: %v", err)
+	}
+	if labels, ok := addedLabels["labels"].([]any); !ok || len(labels) != 1 || labels[0] != "in-progress" {
+		t.Fatalf("unexpected added labels: %+v", addedLabels)
+	}
+
+	if err := client.RemoveIssueLabel(context.Background(), "acme", "ghostteam", 31, "ghostteam"); err != nil {
+		t.Fatalf("RemoveIssueLabel (404 idempotent): %v", err)
+	}
+	if !strings.HasSuffix(removedPath, "/labels/ghostteam") {
+		t.Fatalf("unexpected removed path: %s", removedPath)
+	}
+}
+
 func TestIssueRefExtractionHelpers(t *testing.T) {
 	t.Parallel()
 

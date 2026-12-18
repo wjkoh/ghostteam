@@ -245,6 +245,20 @@ func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now tim
 			continue
 		}
 		if o.wl.SelfImproveRequireApproval {
+			if o.issueGitHub() != nil {
+				issueSnap, created, iErr := o.proposeGitHubIssue(ctx, repo, prop, eval, scorecard, primaryAdminID, now)
+				if iErr == nil {
+					if created {
+						_ = o.store.SetRuntimeValue(ctx, propHash, fmt.Sprintf("issue:%s#%d", repo, issueSnap.Number))
+						res.DecisionCards++
+					} else {
+						// Deduplicated against an existing open issue or daily cap reached.
+						_ = o.store.SetRuntimeValue(ctx, propHash, "issue_dedup_or_capped:"+now.UTC().Format(time.RFC3339))
+					}
+					continue
+				}
+				o.log.Warn("github issue proposal failed; falling back to approval inbox", "repo", repo, "title", title, "err", iErr)
+			}
 			prMeta, _ := json.Marshal(selfImprovePRMeta{
 				Repo:          repo,
 				Title:         title,

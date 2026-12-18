@@ -19,7 +19,11 @@ import (
 type fakeGitHubIssueClient struct {
 	fakePRGitHub
 	issues        map[int]builder.IssueSnapshot
+	nextIssueNum  int
 	listCalls     int
+	createdIssues []builder.IssueSnapshot
+	addedLabels   map[int][]string
+	removedLabels map[int][]string
 	issueComments map[int][]string
 	closedIssues  map[int]string
 }
@@ -27,6 +31,9 @@ type fakeGitHubIssueClient struct {
 func newFakeGitHubIssueClient() *fakeGitHubIssueClient {
 	return &fakeGitHubIssueClient{
 		issues:        make(map[int]builder.IssueSnapshot),
+		nextIssueNum:  100,
+		addedLabels:   make(map[int][]string),
+		removedLabels: make(map[int][]string),
 		issueComments: make(map[int][]string),
 		closedIssues:  make(map[int]string),
 	}
@@ -65,6 +72,55 @@ func (f *fakeGitHubIssueClient) CloseIssue(_ context.Context, _, _ string, numbe
 	f.closedIssues[number] = reason
 	if iss, ok := f.issues[number]; ok {
 		iss.State = "closed"
+		f.issues[number] = iss
+	}
+	return nil
+}
+
+func (f *fakeGitHubIssueClient) CreateIssue(_ context.Context, owner, repo, title, body string, labels []string) (builder.IssueSnapshot, error) {
+	f.nextIssueNum++
+	num := f.nextIssueNum
+	snap := builder.IssueSnapshot{
+		Owner:     owner,
+		Repo:      repo,
+		Number:    num,
+		URL:       fmt.Sprintf("https://github.com/%s/%s/issues/%d", owner, repo, num),
+		Title:     title,
+		Body:      body,
+		State:     "open",
+		Author:    "acme-ghostteam[bot]",
+		Labels:    append([]string(nil), labels...),
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
+	}
+	f.issues[num] = snap
+	f.createdIssues = append(f.createdIssues, snap)
+	return snap, nil
+}
+
+func (f *fakeGitHubIssueClient) AddIssueLabels(_ context.Context, _, _ string, number int, labels []string) error {
+	f.addedLabels[number] = append(f.addedLabels[number], labels...)
+	if iss, ok := f.issues[number]; ok {
+		for _, lb := range labels {
+			if !hasIssueLabel(iss.Labels, lb) {
+				iss.Labels = append(iss.Labels, lb)
+			}
+		}
+		f.issues[number] = iss
+	}
+	return nil
+}
+
+func (f *fakeGitHubIssueClient) RemoveIssueLabel(_ context.Context, _, _ string, number int, label string) error {
+	f.removedLabels[number] = append(f.removedLabels[number], label)
+	if iss, ok := f.issues[number]; ok {
+		var kept []string
+		for _, lb := range iss.Labels {
+			if !strings.EqualFold(lb, label) {
+				kept = append(kept, lb)
+			}
+		}
+		iss.Labels = kept
 		f.issues[number] = iss
 	}
 	return nil
@@ -461,3 +517,246 @@ func TestClosedUnmergedPRDoesNotCloseIssue(t *testing.T) {
 }
 
 var _ cloudrun.JobRunner = (*fakeDevTaskCloudRun)(nil)
+
+type fakeIssueSelfImprovePanel struct {
+	proposals []ImprovementProposal
+}
+
+func (f *fakeIssueSelfImprovePanel) DiscoverImprovements(_ context.Context, _ SelfImproveDiscoveryRequest) ([]ImprovementProposal, error) {
+	return f.proposals, nil
+}
+
+func (f *fakeIssueSelfImprovePanel) EvaluateProposal(_ context.Context, _ ImprovementProposal, _ string) (PersonaPanelEvaluation, error) {
+	return PersonaPanelEvaluation{
+		Reviews: []PersonaReview{
+			{Persona: "architect", Score: 0.92, Critique: "Clean design"},
+			{Persona: "product_value", Score: 0.90, Critique: "High operator value"},
+			{Persona: "security", Score: 0.95, Critique: "Fail-closed"},
+			{Persona: "simplicity", Score: 0.89, Critique: "Small diff"},
+		},
+		MinScore: 0.89,
+		AvgScore: 0.915,
+		Summary:  "Strong consensus across all four personas.",
+	}, nil
+}
+
+func TestProposeGitHubIssueDedupAndDailyCap(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.GitHubIssueMaxProposalsPerDay = 2
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	gh := newFakeGitHubIssueClient()
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    policy.New(wl, st),
+		PRGitHub:  gh,
+	})
+
+	now := time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC)
+	adminID := wl.AdminUsers()[0].TelegramID
+	eval := PersonaPanelEvaluation{MinScore: 0.88, AvgScore: 0.91}
+
+	// 1. First proposal creates an agent-proposal GitHub issue.
+	iss1, created1, err := orch.proposeGitHubIssue(context.Background(), "acme/ghostteam", ImprovementProposal{
+		Repo:            "acme/ghostteam",
+		Title:           "Harden webhook retry backoff on transient errors",
+		ProblemEvidence: "Saw 3 transient 502 responses.",
+		ProposedChange:  "Add bounded exponential backoff.",
+		TriggerSource:   "telemetry",
+	}, eval, "- architect: 0.90", adminID, now)
+	if err != nil || !created1 || !hasIssueLabel(iss1.Labels, "agent-proposal") {
+		t.Fatalf("expected created agent-proposal issue, got created=%v iss=%+v err=%v", created1, iss1, err)
+	}
+
+	// 2. Reworded duplicate against open issue #101 is deduplicated cleanly.
+	_, createdDup, err := orch.proposeGitHubIssue(context.Background(), "acme/ghostteam", ImprovementProposal{
+		Repo:  "acme/ghostteam",
+		Title: "Harden webhook retry backoff on transient HTTP errors",
+	}, eval, "- architect: 0.90", adminID, now)
+	if err != nil || createdDup {
+		t.Fatalf("expected duplicate proposal skipped, got created=%v err=%v", createdDup, err)
+	}
+
+	// 3. Second distinct proposal succeeds (hits daily cap = 2).
+	_, created2, err := orch.proposeGitHubIssue(context.Background(), "acme/ghostteam", ImprovementProposal{
+		Repo:  "acme/ghostteam",
+		Title: "Add SQLite WAL checkpoint metric to readiness endpoint",
+	}, eval, "- architect: 0.91", adminID, now)
+	if err != nil || !created2 {
+		t.Fatalf("expected 2nd distinct proposal created, got created=%v err=%v", created2, err)
+	}
+
+	// 4. Third distinct proposal on same UTC day is blocked by daily cap (2/day).
+	_, created3, err := orch.proposeGitHubIssue(context.Background(), "acme/ghostteam", ImprovementProposal{
+		Repo:  "acme/ghostteam",
+		Title: "Trim verbose SSE heartbeat debug logs",
+	}, eval, "- architect: 0.90", adminID, now)
+	if err != nil || created3 {
+		t.Fatalf("expected 3rd proposal blocked by daily cap, got created=%v err=%v", created3, err)
+	}
+	if len(gh.createdIssues) != 2 {
+		t.Fatalf("expected exactly 2 created issues, got %d", len(gh.createdIssues))
+	}
+}
+
+func TestSelfImproveFilesGitHubIssueAndHumanLabelTriggersPR(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.SelfImproveRequireApproval = true
+	wl.GitHubIssuePollMinutes = 2
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Seed a fresh working note so RunAutonomousSelfImprovement has a real signal.
+	adminID := wl.AdminUsers()[0].TelegramID
+	_, _ = st.CreatePrivateNote(context.Background(), store.PrivateNote{
+		OwnerUserID: adminID,
+		SourceKind:  "telegram_group_digest",
+		SourceRef:   "chat:1:rowid:1",
+		Sensitivity: "working_draft",
+		Content:     "Webhook retries dropped one event during transient 502 outage.",
+	})
+
+	gh := newFakeGitHubIssueClient()
+	cr := &fakeDevTaskCloudRun{results: make(map[string][]byte)}
+	comp := &fakeIssueCompiler{}
+	panel := &fakeIssueSelfImprovePanel{
+		proposals: []ImprovementProposal{
+			{
+				Repo:            "acme/ghostteam",
+				Title:           "Add exponential retry backoff for webhook delivery",
+				ProblemEvidence: "Group digest reported dropped event during 502.",
+				ProposedChange:  "Retry transient 5xx responses up to 3 times.",
+				TriggerSource:   "telegram_group_digest",
+			},
+		},
+	}
+
+	orch := New(Dependencies{
+		Whitelist:   wl,
+		Store:       st,
+		Policy:      policy.New(wl, st),
+		CloudRun:    cr,
+		PRGitHub:    gh,
+		Compiler:    comp,
+		SelfImprove: panel,
+		PRReviewer:  &fakePRReviewPanel{results: []PRDiffReviewResult{{Decision: "recommend_approve", MinScore: 0.9, AvgScore: 0.9}}},
+	})
+
+	t0 := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+
+	// Step 1: Self-improvement files a GitHub Issue labeled "agent-proposal" instead of dispatching Cloud Run or creating an SQLite PR card.
+	sRes, err := orch.RunAutonomousSelfImprovement(context.Background(), t0)
+	if err != nil {
+		t.Fatalf("RunAutonomousSelfImprovement: %v", err)
+	}
+	if sRes.DispatchedPRs != 0 || len(cr.dispatched) != 0 {
+		t.Fatalf("agent-proposal must NOT auto-dispatch Cloud Run worker; dispatched=%d", len(cr.dispatched))
+	}
+	if len(gh.createdIssues) != 1 {
+		t.Fatalf("expected 1 GitHub agent-proposal issue created, got %d", len(gh.createdIssues))
+	}
+	issueNum := gh.createdIssues[0].Number
+	if hasPending, _ := st.HasPendingApprovalForTicket(context.Background(), "self_improve_pr", "improve:acme/ghostteam"); hasPending {
+		t.Fatalf("expected GitHub issue workflow instead of SQLite self_improve_pr approval card")
+	}
+
+	// Step 2: Sweep runs BEFORE human adds "ghostteam" label -> zero dispatch, zero redundant compilation.
+	ingested0, _, err := orch.RunGitHubIssueIngestSweep(context.Background(), t0.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("initial sweep: %v", err)
+	}
+	if ingested0 != 0 || comp.calls != 0 || len(cr.dispatched) != 0 {
+		t.Fatalf("expected newly proposed issue pre-seeded and untouched until human label; ingested=%d comp=%d dispatched=%d", ingested0, comp.calls, len(cr.dispatched))
+	}
+
+	// Step 3: Human approves on GitHub by applying the "ghostteam" label.
+	iss := gh.issues[issueNum]
+	iss.Labels = append(iss.Labels, "ghostteam")
+	iss.UpdatedAt = t0.Add(4 * time.Minute)
+	gh.issues[issueNum] = iss
+
+	_, _, err = orch.RunGitHubIssueIngestSweep(context.Background(), t0.Add(5*time.Minute))
+	if err != nil {
+		t.Fatalf("sweep after ghostteam label: %v", err)
+	}
+	if len(cr.dispatched) != 1 {
+		t.Fatalf("expected 1 Cloud Run dev task dispatched by ghostteam label, got %d", len(cr.dispatched))
+	}
+	if comp.calls != 0 {
+		t.Fatalf("workflow label swap must not waste LLM compilation calls, got %d", comp.calls)
+	}
+	if !hasIssueLabel(gh.issues[issueNum].Labels, "in-progress") || hasIssueLabel(gh.issues[issueNum].Labels, "ghostteam") {
+		t.Fatalf("expected label swap ghostteam -> in-progress, got labels=%v", gh.issues[issueNum].Labels)
+	}
+	if len(gh.issueComments[issueNum]) != 1 || !strings.Contains(gh.issueComments[issueNum][0], "Started working on this issue") {
+		t.Fatalf("expected work-started comment on issue #%d, got %+v", issueNum, gh.issueComments[issueNum])
+	}
+
+	// Step 4: Subsequent sweep does NOT double-dispatch even if issue updates again.
+	iss = gh.issues[issueNum]
+	iss.UpdatedAt = t0.Add(9 * time.Minute)
+	gh.issues[issueNum] = iss
+	_, _, err = orch.RunGitHubIssueIngestSweep(context.Background(), t0.Add(10*time.Minute))
+	if err != nil {
+		t.Fatalf("repeat sweep: %v", err)
+	}
+	if len(cr.dispatched) != 1 {
+		t.Fatalf("expected zero duplicate dispatch, got %d", len(cr.dispatched))
+	}
+
+	// Step 5: Worker opens PR #77 -> human merges -> GhostTeam removes in-progress and closes issue #101.
+	tasks, _ := st.ListDevTasks(context.Background(), adminID, 5)
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 persisted dev task, got %d", len(tasks))
+	}
+	cr.results["gs://test-bucket/results/"+tasks[0].ID+".json"] = []byte(`{
+		"status": "completed",
+		"pr_url": "https://github.com/acme/ghostteam/pull/77",
+		"summary": "Implemented exponential retry backoff."
+	}`)
+	if done := orch.ReconcileCloudRunPRJobs(context.Background(), t0.Add(12*time.Minute)); done != 1 {
+		t.Fatalf("expected 1 reconciled PR job, got %d", done)
+	}
+	gh.snap = builder.PRSnapshot{
+		Owner:  "acme",
+		Repo:   "ghostteam",
+		Number: 77,
+		URL:    "https://github.com/acme/ghostteam/pull/77",
+		Body:   fmt.Sprintf("Closes #%d", issueNum),
+		State:  "closed",
+		Merged: true,
+	}
+	if merged := orch.ReconcileOpenPRReviews(context.Background(), t0.Add(15*time.Minute)); merged != 1 {
+		t.Fatalf("expected 1 merged PR reconciled, got %d", merged)
+	}
+	if gh.closedIssues[issueNum] != "completed" {
+		t.Fatalf("expected issue #%d closed as completed on PR merge, got %+v", issueNum, gh.closedIssues)
+	}
+	if hasIssueLabel(gh.issues[issueNum].Labels, "in-progress") {
+		t.Fatalf("expected in-progress label removed on merge, got %v", gh.issues[issueNum].Labels)
+	}
+}

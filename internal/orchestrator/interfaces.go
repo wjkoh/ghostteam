@@ -580,11 +580,14 @@ type PRGitHubClient interface {
 	ClosePullRequest(ctx context.Context, owner, repo string, number int) error
 }
 
-// GitHubIssueClient abstracts GitHub REST issue listing, reading, commenting, and closing.
+// GitHubIssueClient abstracts GitHub REST issue listing, reading, creating, labeling, commenting, and closing.
 // *builder.PRReviewClient satisfies both PRGitHubClient and GitHubIssueClient automatically.
 type GitHubIssueClient interface {
 	ListIssues(ctx context.Context, owner, repo, state string, since time.Time, limit int) ([]builder.IssueSnapshot, error)
 	GetIssue(ctx context.Context, owner, repo string, number int) (builder.IssueSnapshot, error)
+	CreateIssue(ctx context.Context, owner, repo, title, body string, labels []string) (builder.IssueSnapshot, error)
+	AddIssueLabels(ctx context.Context, owner, repo string, number int, labels []string) error
+	RemoveIssueLabel(ctx context.Context, owner, repo string, number int, label string) error
 	PostIssueComment(ctx context.Context, owner, repo string, number int, body string) error
 	CloseIssue(ctx context.Context, owner, repo string, number int, reason string) error
 }

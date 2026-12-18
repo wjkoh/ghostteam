@@ -342,3 +342,97 @@ func (c *PRReviewClient) CloseIssue(ctx context.Context, owner, repo string, num
 	}
 	return nil
 }
+
+// CreateIssue opens a new standalone GitHub issue with optional labels and returns its snapshot.
+func (c *PRReviewClient) CreateIssue(ctx context.Context, owner, repo, title, body string, labels []string) (IssueSnapshot, error) {
+	var snap IssueSnapshot
+	if !c.Enabled() {
+		return snap, ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	title = strings.TrimSpace(title)
+	if owner == "" || repo == "" || title == "" {
+		return snap, fmt.Errorf("owner, repo, and title are required")
+	}
+	reqBody := map[string]any{
+		"title": title,
+		"body":  strings.TrimSpace(body),
+	}
+	var cleanLabels []string
+	for _, lb := range labels {
+		if trimmed := strings.TrimSpace(lb); trimmed != "" {
+			cleanLabels = append(cleanLabels, trimmed)
+		}
+	}
+	if len(cleanLabels) > 0 {
+		reqBody["labels"] = cleanLabels
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues", c.apiBase, owner, repo)
+	status, raw, err := c.do(ctx, http.MethodPost, endpoint, "application/vnd.github+json", reqBody, 256<<10)
+	if err != nil {
+		return snap, err
+	}
+	if status < 200 || status >= 300 {
+		return snap, fmt.Errorf("github create issue %s/%s status %d: %s", owner, repo, status, strings.TrimSpace(string(raw)))
+	}
+	var payload githubIssuePayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return snap, fmt.Errorf("decode created issue %s/%s: %w", owner, repo, err)
+	}
+	return decodeIssueSnapshot(owner, repo, payload), nil
+}
+
+// AddIssueLabels applies one or more labels to a GitHub issue (creating missing labels if needed).
+func (c *PRReviewClient) AddIssueLabels(ctx context.Context, owner, repo string, number int, labels []string) error {
+	if !c.Enabled() {
+		return ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" || number <= 0 {
+		return fmt.Errorf("invalid issue reference %s/%s#%d", owner, repo, number)
+	}
+	var clean []string
+	for _, lb := range labels {
+		if trimmed := strings.TrimSpace(lb); trimmed != "" {
+			clean = append(clean, trimmed)
+		}
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels", c.apiBase, owner, repo, number)
+	status, raw, err := c.do(ctx, http.MethodPost, endpoint, "application/vnd.github+json", map[string]any{
+		"labels": clean,
+	}, 64<<10)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("github add labels %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
+// RemoveIssueLabel removes a single label from a GitHub issue; a 404 (label already absent) is treated as success.
+func (c *PRReviewClient) RemoveIssueLabel(ctx context.Context, owner, repo string, number int, label string) error {
+	if !c.Enabled() {
+		return ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	label = strings.TrimSpace(label)
+	if owner == "" || repo == "" || number <= 0 || label == "" {
+		return fmt.Errorf("invalid issue label removal %s/%s#%d %q", owner, repo, number, label)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels/%s", c.apiBase, owner, repo, number, url.PathEscape(label))
+	status, raw, err := c.do(ctx, http.MethodDelete, endpoint, "application/vnd.github+json", nil, 64<<10)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusNotFound || (status >= 200 && status < 300) {
+		return nil
+	}
+	return fmt.Errorf("github remove label %q on %s/%s#%d status %d: %s", label, owner, repo, number, status, strings.TrimSpace(string(raw)))
+}

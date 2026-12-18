@@ -4,10 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"html"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/wjkoh/ghostteam/internal/builder"
 	"github.com/wjkoh/ghostteam/internal/policy"
@@ -15,12 +19,19 @@ import (
 )
 
 const (
-	githubIssueLastPollKey     = "github_issue_last_poll_at"
-	githubIssueCursorPrefix    = "github_issue_cursor:"
-	githubIssueDigestPrefix    = "github_issue_digest:"
-	githubIssueCommentedPrefix = "github_issue_commented:"
-	defaultGitHubIssuePollMins = 10
-	githubIssueBotStatusMarker = "<!-- ghostteam-issue-sync -->"
+	githubIssueLastPollKey         = "github_issue_last_poll_at"
+	githubIssueCursorPrefix        = "github_issue_cursor:"
+	githubIssueDigestPrefix        = "github_issue_digest:"
+	githubIssueCommentedPrefix     = "github_issue_commented:"
+	githubIssueDispatchedPrefix    = "github_issue_dispatched:"
+	githubIssueProposalsDayPrefix  = "github_issue_proposals_day:"
+	defaultGitHubIssuePollMins     = 3
+	defaultGitHubIssueTriggerLabel = "ghostteam"
+	defaultGitHubIssueProposalLbl  = "agent-proposal"
+	defaultGitHubIssueInProgLabel  = "in-progress"
+	defaultGitHubIssueMaxPropDay   = 2
+	githubIssueDispatchCooldown    = 10 * time.Minute
+	githubIssueBotStatusMarker     = "<!-- ghostteam-issue-sync -->"
 )
 
 func (o *Orchestrator) issueGitHub() GitHubIssueClient {
@@ -32,6 +43,27 @@ func (o *Orchestrator) issueGitHub() GitHubIssueClient {
 		return nil
 	}
 	return ic
+}
+
+func (o *Orchestrator) githubIssueTriggerLabel() string {
+	if o != nil && o.wl != nil && strings.TrimSpace(o.wl.GitHubIssueTriggerLabel) != "" {
+		return strings.TrimSpace(o.wl.GitHubIssueTriggerLabel)
+	}
+	return defaultGitHubIssueTriggerLabel
+}
+
+func (o *Orchestrator) githubIssueProposalLabel() string {
+	if o != nil && o.wl != nil && strings.TrimSpace(o.wl.GitHubIssueProposalLabel) != "" {
+		return strings.TrimSpace(o.wl.GitHubIssueProposalLabel)
+	}
+	return defaultGitHubIssueProposalLbl
+}
+
+func (o *Orchestrator) githubIssueMaxProposalsPerDay() int {
+	if o != nil && o.wl != nil && o.wl.GitHubIssueMaxProposalsPerDay > 0 {
+		return o.wl.GitHubIssueMaxProposalsPerDay
+	}
+	return defaultGitHubIssueMaxPropDay
 }
 
 // allowedGitHubIssueRepos returns the deduplicated list of owner/repo slugs eligible for
@@ -85,6 +117,19 @@ func splitRepoSlug(slug string) (owner, repo string, ok bool) {
 	return parts[0], parts[1], true
 }
 
+func hasIssueLabel(labels []string, target string) bool {
+	want := strings.ToLower(strings.TrimSpace(target))
+	if want == "" {
+		return false
+	}
+	for _, lb := range labels {
+		if strings.ToLower(strings.TrimSpace(lb)) == want {
+			return true
+		}
+	}
+	return false
+}
+
 func isOwnIssueStatusComment(c builder.PRComment) bool {
 	if strings.Contains(c.Body, githubIssueBotStatusMarker) {
 		return true
@@ -93,7 +138,13 @@ func isOwnIssueStatusComment(c builder.PRComment) bool {
 	return strings.HasSuffix(lowAuthor, "[bot]") && strings.Contains(lowAuthor, "ghostteam")
 }
 
-func computeIssueHumanDigest(issue builder.IssueSnapshot) string {
+func computeIssueHumanDigest(issue builder.IssueSnapshot, workflowLabels ...string) string {
+	skip := make(map[string]struct{}, len(workflowLabels))
+	for _, wl := range workflowLabels {
+		if norm := strings.ToLower(strings.TrimSpace(wl)); norm != "" {
+			skip[norm] = struct{}{}
+		}
+	}
 	var b strings.Builder
 	b.WriteString(strings.ToLower(strings.TrimSpace(issue.State)))
 	b.WriteByte('|')
@@ -101,10 +152,22 @@ func computeIssueHumanDigest(issue builder.IssueSnapshot) string {
 	b.WriteByte('|')
 	b.WriteString(strings.TrimSpace(issue.Body))
 	if len(issue.Labels) > 0 {
-		labels := append([]string(nil), issue.Labels...)
-		sort.Strings(labels)
-		b.WriteByte('|')
-		b.WriteString(strings.Join(labels, ","))
+		var semantic []string
+		for _, lb := range issue.Labels {
+			norm := strings.ToLower(strings.TrimSpace(lb))
+			if norm == "" {
+				continue
+			}
+			if _, isWF := skip[norm]; isWF {
+				continue
+			}
+			semantic = append(semantic, norm)
+		}
+		if len(semantic) > 0 {
+			sort.Strings(semantic)
+			b.WriteByte('|')
+			b.WriteString(strings.Join(semantic, ","))
+		}
 	}
 	for _, c := range issue.Comments {
 		if isOwnIssueStatusComment(c) {
@@ -166,7 +229,8 @@ func formatIssueForMemory(repo string, issue builder.IssueSnapshot) (text string
 
 // RunGitHubIssueIngestSweep polls allowlisted GitHub repositories for new or updated issues,
 // stores them in private working memory (searchable via search_chat_history and visible to
-// self-improvement signals), and compiles substantive open issues into the Master Book.
+// self-improvement signals), compiles substantive open issues into the Master Book, and dispatches
+// PR-first dev tasks when a human explicitly applies the trigger label (default "ghostteam").
 func (o *Orchestrator) RunGitHubIssueIngestSweep(ctx context.Context, now time.Time) (int, int, error) {
 	if paused, err := o.store.IsPaused(ctx); err != nil {
 		return 0, 0, err
@@ -202,6 +266,7 @@ func (o *Orchestrator) RunGitHubIssueIngestSweep(ctx context.Context, now time.T
 	if admins := o.wl.AdminUsers(); len(admins) > 0 {
 		primaryAdminID = admins[0].TelegramID
 	}
+	triggerLabel := o.githubIssueTriggerLabel()
 
 	ingested := 0
 	compiledPatches := 0
@@ -220,7 +285,7 @@ func (o *Orchestrator) RunGitHubIssueIngestSweep(ctx context.Context, now time.T
 		}
 
 		// On initial bootstrap with no cursor, fetch open issues so historical closed backlog is not re-ingested.
-		// Once a cursor exists, fetch "all" updated since the cursor to observe status transitions as well.
+		// Once a cursor exists, fetch "all" updated since the cursor to observe status transitions and label triggers.
 		listState := "open"
 		if !since.IsZero() {
 			listState = "all"
@@ -242,7 +307,13 @@ func (o *Orchestrator) RunGitHubIssueIngestSweep(ctx context.Context, now time.T
 				full = brief
 			}
 
-			digest := computeIssueHumanDigest(full)
+			// Always check explicit human trigger label (default "ghostteam") on open allowlisted dev repos
+			// even if the issue body was already ingested earlier.
+			if full.State == "open" && hasIssueLabel(full.Labels, triggerLabel) {
+				o.maybeDispatchTriggeredIssue(ctx, repoSlug, full, primaryAdminID, now)
+			}
+
+			digest := computeIssueHumanDigest(full, triggerLabel, defaultGitHubIssueInProgLabel)
 			digestKey := fmt.Sprintf("%s%s#%d", githubIssueDigestPrefix, strings.ToLower(repoSlug), full.Number)
 			if prevDigest, seen, _ := o.store.GetRuntimeValue(ctx, digestKey); seen && prevDigest == digest {
 				continue
@@ -302,6 +373,259 @@ func (o *Orchestrator) RunGitHubIssueIngestSweep(ctx context.Context, now time.T
 	}
 
 	return ingested, compiledPatches, nil
+}
+
+func (o *Orchestrator) hasActiveDevWorkForIssue(ctx context.Context, repo string, issueNum int) bool {
+	targetRepo := strings.ToLower(strings.TrimSpace(repo))
+	if raw, ok, _ := o.store.GetRuntimeValue(ctx, selfImprovePendingJobsKey); ok && strings.TrimSpace(raw) != "" {
+		var jobs []trackedWorkerJob
+		if json.Unmarshal([]byte(raw), &jobs) == nil {
+			for _, j := range jobs {
+				if !strings.EqualFold(strings.TrimSpace(j.Repo), targetRepo) {
+					continue
+				}
+				for _, n := range j.LinkedIssues {
+					if n == issueNum {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if raw, ok, _ := o.store.GetRuntimeValue(ctx, prReviewGateQueueKey); ok && strings.TrimSpace(raw) != "" {
+		var queue []trackedPRReview
+		if json.Unmarshal([]byte(raw), &queue) == nil {
+			for _, item := range queue {
+				if !strings.EqualFold(strings.TrimSpace(item.Repo), targetRepo) {
+					continue
+				}
+				for _, n := range item.LinkedIssues {
+					if n == issueNum {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) maybeDispatchTriggeredIssue(ctx context.Context, repoSlug string, issue builder.IssueSnapshot, primaryAdminID int64, now time.Time) bool {
+	if !o.isAllowedDevRepo(repoSlug) {
+		return false
+	}
+	triggerLabel := o.githubIssueTriggerLabel()
+	if !hasIssueLabel(issue.Labels, triggerLabel) || hasIssueLabel(issue.Labels, defaultGitHubIssueInProgLabel) {
+		return false
+	}
+	if o.hasActiveDevWorkForIssue(ctx, repoSlug, issue.Number) {
+		return false
+	}
+	cooldownKey := fmt.Sprintf("%s%s#%d", githubIssueDispatchedPrefix, strings.ToLower(repoSlug), issue.Number)
+	if rawTS, exists, _ := o.store.GetRuntimeValue(ctx, cooldownKey); exists && strings.TrimSpace(rawTS) != "" {
+		if prev, err := time.Parse(time.RFC3339, strings.TrimSpace(rawTS)); err == nil && now.Sub(prev) < githubIssueDispatchCooldown {
+			return false
+		}
+	}
+
+	var obj strings.Builder
+	fmt.Fprintf(&obj, "Resolve GitHub issue %s#%d: %s\n", repoSlug, issue.Number, strings.TrimSpace(issue.Title))
+	if issue.URL != "" {
+		fmt.Fprintf(&obj, "Issue URL: %s\n", issue.URL)
+	}
+	if strings.TrimSpace(issue.Body) != "" {
+		fmt.Fprintf(&obj, "\nIssue Description:\n%s\n", truncateRunes(strings.TrimSpace(issue.Body), 6000))
+	}
+	humanComments := 0
+	for _, c := range issue.Comments {
+		if isOwnIssueStatusComment(c) {
+			continue
+		}
+		if humanComments == 0 {
+			obj.WriteString("\nDiscussion Comments:\n")
+		}
+		fmt.Fprintf(&obj, "- [%s]: %s\n", c.Author, truncateRunes(strings.TrimSpace(c.Body), 1200))
+		humanComments++
+		if humanComments >= 10 {
+			break
+		}
+	}
+
+	task, err := o.SubmitDevTask(ctx, primaryAdminID, repoSlug, strings.TrimSpace(obj.String()))
+	if err != nil {
+		o.log.Warn("label-triggered dev task dispatch failed", "repo", repoSlug, "issue", issue.Number, "err", err)
+		return false
+	}
+
+	_ = o.store.SetRuntimeValue(ctx, cooldownKey, now.UTC().Format(time.RFC3339))
+	if gh := o.issueGitHub(); gh != nil {
+		if owner, repoName, ok := splitRepoSlug(repoSlug); ok {
+			if lErr := gh.AddIssueLabels(ctx, owner, repoName, issue.Number, []string{defaultGitHubIssueInProgLabel}); lErr != nil {
+				o.log.Warn("failed adding in-progress label", "repo", repoSlug, "issue", issue.Number, "err", lErr)
+			}
+			if rErr := gh.RemoveIssueLabel(ctx, owner, repoName, issue.Number, triggerLabel); rErr != nil {
+				o.log.Warn("failed removing trigger label", "repo", repoSlug, "issue", issue.Number, "label", triggerLabel, "err", rErr)
+			}
+		}
+	}
+
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:    primaryAdminID,
+		TicketID:   task.ID,
+		EventType:  "github_issue_label_dispatched",
+		BeforeText: fmt.Sprintf("%s#%d: %s", repoSlug, issue.Number, truncateRunes(issue.Title, 90)),
+		AfterText:  fmt.Sprintf("Trigger label %q dispatched dev task %s (%s)", triggerLabel, task.ID, task.Status),
+		Decision:   "dispatched",
+	})
+	o.notifyAdminsHTML(ctx, fmt.Sprintf(
+		"<b>GitHub Issue Picked Up</b>\n<code>%s#%d</code>\n• <b>%s</b>\n• Trigger: label <code>%s</code>\n• Dev task: <code>%s</code> (%s)\n\n<a href=\"%s\">Open Issue on GitHub</a>",
+		html.EscapeString(repoSlug),
+		issue.Number,
+		html.EscapeString(truncateRunes(issue.Title, 120)),
+		html.EscapeString(triggerLabel),
+		html.EscapeString(task.ID),
+		html.EscapeString(task.Status),
+		html.EscapeString(issue.URL),
+	))
+	return true
+}
+
+func issueTitleTokens(title string) map[string]struct{} {
+	norm := strings.ToLower(strings.TrimSpace(title))
+	fields := strings.FieldsFunc(norm, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	out := make(map[string]struct{}, len(fields))
+	for _, f := range fields {
+		if len(f) < 3 {
+			continue
+		}
+		out[f] = struct{}{}
+	}
+	return out
+}
+
+func isDuplicateIssueTitle(candidate, existing string) bool {
+	cNorm := strings.ToLower(strings.TrimSpace(candidate))
+	eNorm := strings.ToLower(strings.TrimSpace(existing))
+	if cNorm == "" || eNorm == "" {
+		return false
+	}
+	if cNorm == eNorm || strings.Contains(eNorm, cNorm) || strings.Contains(cNorm, eNorm) {
+		return true
+	}
+	cToks := issueTitleTokens(cNorm)
+	eToks := issueTitleTokens(eNorm)
+	if len(cToks) == 0 || len(eToks) == 0 {
+		return false
+	}
+	overlap := 0
+	for t := range cToks {
+		if _, ok := eToks[t]; ok {
+			overlap++
+		}
+	}
+	minLen := len(cToks)
+	if len(eToks) < minLen {
+		minLen = len(eToks)
+	}
+	return float64(overlap)/float64(minLen) >= 0.70
+}
+
+// proposeGitHubIssue files a deduplicated, rate-capped GitHub issue labeled "agent-proposal"
+// when the self-improvement panel identifies a high-confidence engineering improvement.
+// It never triggers code execution automatically; a human must apply the trigger label (default "ghostteam").
+func (o *Orchestrator) proposeGitHubIssue(
+	ctx context.Context,
+	repo string,
+	prop ImprovementProposal,
+	eval PersonaPanelEvaluation,
+	scorecard string,
+	primaryAdminID int64,
+	now time.Time,
+) (builder.IssueSnapshot, bool, error) {
+	var zero builder.IssueSnapshot
+	gh := o.issueGitHub()
+	if gh == nil {
+		return zero, false, fmt.Errorf("github issue client not configured")
+	}
+	owner, repoName, ok := splitRepoSlug(repo)
+	if !ok {
+		return zero, false, fmt.Errorf("invalid repo slug %q", repo)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	// 1. Strict per-repo daily cap prevents backlog spam.
+	dayKey := fmt.Sprintf("%s%s:%s", githubIssueProposalsDayPrefix, strings.ToLower(repo), now.UTC().Format("2006-01-02"))
+	countToday := 0
+	if raw, exists, _ := o.store.GetRuntimeValue(ctx, dayKey); exists {
+		countToday, _ = strconv.Atoi(strings.TrimSpace(raw))
+	}
+	maxPerDay := o.githubIssueMaxProposalsPerDay()
+	if countToday >= maxPerDay {
+		o.log.Info("github issue proposal skipped; daily per-repo cap reached", "repo", repo, "count", countToday, "cap", maxPerDay)
+		return zero, false, nil
+	}
+
+	// 2. Duplicate check against all open issues before creating a new one.
+	openIssues, err := gh.ListIssues(ctx, owner, repoName, "open", time.Time{}, 50)
+	if err != nil {
+		return zero, false, err
+	}
+	for _, existing := range openIssues {
+		if isDuplicateIssueTitle(prop.Title, existing.Title) {
+			o.log.Info("github issue proposal deduplicated against existing open issue",
+				"repo", repo, "title", prop.Title, "existing_issue", existing.Number, "existing_title", existing.Title)
+			return existing, false, nil
+		}
+	}
+
+	proposalLabel := o.githubIssueProposalLabel()
+	triggerLabel := o.githubIssueTriggerLabel()
+
+	body := fmt.Sprintf(
+		"### Problem Evidence\n%s\n\n### Proposed Change\n%s\n\n### Trigger Source\n%s\n\n### 4-Persona Evaluation\nMin score: %.2f, Avg score: %.2f\n\n%s\n\n### Next Step\nApply the `%s` label to start PR-first implementation, or close this issue to reject.\n\n%s",
+		strings.TrimSpace(prop.ProblemEvidence),
+		strings.TrimSpace(prop.ProposedChange),
+		strings.TrimSpace(prop.TriggerSource),
+		eval.MinScore,
+		eval.AvgScore,
+		strings.TrimSpace(scorecard),
+		triggerLabel,
+		githubIssueBotStatusMarker,
+	)
+
+	created, err := gh.CreateIssue(ctx, owner, repoName, strings.TrimSpace(prop.Title), body, []string{proposalLabel})
+	if err != nil {
+		return zero, false, err
+	}
+
+	_ = o.store.SetRuntimeValue(ctx, dayKey, strconv.Itoa(countToday+1))
+	// Pre-seed digest so our newly created proposal does not immediately trigger redundant compilation.
+	digest := computeIssueHumanDigest(created, triggerLabel, defaultGitHubIssueInProgLabel)
+	digestKey := fmt.Sprintf("%s%s#%d", githubIssueDigestPrefix, strings.ToLower(repo), created.Number)
+	_ = o.store.SetRuntimeValue(ctx, digestKey, digest)
+
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:    primaryAdminID,
+		EventType:  "github_issue_proposed",
+		BeforeText: fmt.Sprintf("%s: %s", repo, truncateRunes(prop.Title, 100)),
+		AfterText:  fmt.Sprintf("%s (min=%.2f avg=%.2f)", created.URL, eval.MinScore, eval.AvgScore),
+		Decision:   fmt.Sprintf("issue:%s#%d", repo, created.Number),
+	})
+	o.notifyAdminsHTML(ctx, fmt.Sprintf(
+		"<b>New Engineering Proposal on GitHub</b>\n<code>%s#%d</code>\n• <b>%s</b>\n• Panel: min %.2f, avg %.2f\n• Add label <code>%s</code> on GitHub to start PR implementation, or close to reject.\n\n<a href=\"%s\">Review Issue on GitHub</a>",
+		html.EscapeString(repo),
+		created.Number,
+		html.EscapeString(truncateRunes(created.Title, 120)),
+		eval.MinScore,
+		eval.AvgScore,
+		html.EscapeString(triggerLabel),
+		html.EscapeString(created.URL),
+	))
+	return created, true, nil
 }
 
 func mergeUniqueInts(groups ...[]int) []int {
@@ -402,6 +726,9 @@ func (o *Orchestrator) closeLinkedIssuesOnPRMerge(ctx context.Context, owner, re
 		if err != nil {
 			o.log.Warn("failed to inspect linked github issue on PR merge", "repo", repoSlug, "issue", num, "err", err)
 			continue
+		}
+		if hasIssueLabel(issue.Labels, defaultGitHubIssueInProgLabel) {
+			_ = gh.RemoveIssueLabel(ctx, owner, repoName, num, defaultGitHubIssueInProgLabel)
 		}
 		if strings.EqualFold(issue.State, "closed") {
 			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
