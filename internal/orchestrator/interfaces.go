@@ -11,6 +11,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/ghostbook"
 	"github.com/wjkoh/ghostteam/internal/observability"
 	"github.com/wjkoh/ghostteam/internal/persona"
 	"github.com/wjkoh/ghostteam/internal/store"
@@ -405,8 +406,25 @@ type OpinionReconciliationMeta struct {
 	SourceRef   string `json:"source_ref,omitempty"`
 }
 
+// OntologyBookClient is an optional extension of ghostbook.BookClient for querying
+// GhostBook's knowledge graph and updating src/ONTOLOGY.json without breaking mocks
+// or older GhostBook servers that do not expose ontology MCP tools.
+type OntologyBookClient interface {
+	QueryGraphTyped(ctx context.Context, req ghostbook.GraphQueryRequest) (ghostbook.GraphQueryResponse, error)
+	UpdateOntologyTyped(ctx context.Context, req ghostbook.OntologyUpdateRequest) (ghostbook.OntologyUpdateResponse, error)
+}
+
+// OntologyUpdateProposal captures newly introduced entities, aliases, and directed relations
+// extracted by the Knowledge Compiler for GhostBook's src/ONTOLOGY.json.
+type OntologyUpdateProposal struct {
+	EntityTypes   []string                     `json:"entity_types,omitempty"`
+	RelationTypes []string                     `json:"relation_types,omitempty"`
+	Entities      []ghostbook.OntologyEntity   `json:"entities,omitempty"`
+	Relations     []ghostbook.OntologyRelation `json:"relations,omitempty"`
+}
+
 // CompilationResult classifies newly extracted intelligence into Master Book new chapters, chapter patches,
-// private working notes, opinion conflicts, newly resolved tickets, and promoted next tasks for sub-agents.
+// private working notes, opinion conflicts, newly resolved tickets, promoted next tasks, and ontology updates.
 type CompilationResult struct {
 	NewChapters      []ChapterCreateProposal   `json:"new_chapters,omitempty"`
 	BookPatches      []ChapterPatchProposal    `json:"book_patches"`
@@ -415,6 +433,7 @@ type CompilationResult struct {
 	ResolvedTickets  []string                  `json:"resolved_tickets,omitempty"`
 	PromotedTasks    []PromotedTask            `json:"promoted_tasks,omitempty"`
 	NewGoals         []string                  `json:"new_goals,omitempty"`
+	OntologyUpdates  *OntologyUpdateProposal   `json:"ontology_updates,omitempty"`
 }
 
 // EditorialDraftRequest asks Pass 2 of the editorial Compiler to write pure native Markdown (never JSON-escaped)
@@ -509,6 +528,7 @@ type CompileSummary struct {
 	OpinionConflicts int
 	ResolvedTickets  int
 	NewGoals         int
+	OntologyUpdated  bool
 	UpdatedChapters  []string
 	UpdatedLinks     []string
 }

@@ -716,6 +716,10 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		}
 	}
 
+	if len(out.UpdatedChapters) > 0 && res.OntologyUpdates != nil {
+		out.OntologyUpdated = o.syncCompilerOntology(ctx, meta, out.UpdatedChapters, res.OntologyUpdates)
+	}
+
 	return out, nil
 }
 
