@@ -749,6 +749,63 @@ func TestUpsertPRStatusBlockIdempotent(t *testing.T) {
 	}
 }
 
+func TestUpsertPRStatusBlockMarkerEdgeCasesAndTableEscaping(t *testing.T) {
+	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	// 1. Markdown table cells escape pipes and replace newlines with spaces.
+	rendered := RenderPRStatusBlock(PRMergeStatus{
+		Verdict:    "Fix | Round 1\nof 2",
+		HeadSHA:    "abc1234deadbeef",
+		CIStatus:   "failure",
+		CISummary:  "lint | test\r\nfailed",
+		Scores:     "Arch: 0.74 | Simp: 0.85\nProd: 0.94",
+		PreviewURL: "https://example.com/pr?a=1|b=2\n",
+		UpdatedAt:  t0,
+	})
+	if !strings.Contains(rendered, `| **Verdict** | Fix \| Round 1 of 2 |`) {
+		t.Fatalf("expected escaped verdict cell, got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, `| **CI** | ❌ failure (lint \| test failed) |`) {
+		t.Fatalf("expected escaped CI cell, got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, `| **3-Persona Scores** | Arch: 0.74 \| Simp: 0.85 Prod: 0.94 |`) {
+		t.Fatalf("expected escaped scores cell, got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, `| **Live Preview** | https://example.com/pr?a=1\|b=2 |`) {
+		t.Fatalf("expected escaped preview URL cell, got:\n%s", rendered)
+	}
+
+	// 2. Inline marker mentions in author prose are never clobbered.
+	proseBody := "## 1. Why\nUse " + prStatusBlockStart + " and " + prStatusBlockEnd + " markers inline.\n"
+	block1 := RenderPRStatusBlock(PRMergeStatus{Verdict: "Round 1", HeadSHA: "1111111", CIStatus: "pending", UpdatedAt: t0})
+	block2 := RenderPRStatusBlock(PRMergeStatus{Verdict: "Round 2", HeadSHA: "2222222", CIStatus: "success", UpdatedAt: t0.Add(time.Minute)})
+
+	upserted1 := UpsertPRStatusBlock(proseBody, block1)
+	if !strings.HasSuffix(upserted1, proseBody) {
+		t.Fatalf("expected inline marker prose preserved on initial upsert, got:\n%s", upserted1)
+	}
+	upserted2 := UpsertPRStatusBlock(upserted1, block2)
+	if !strings.HasSuffix(upserted2, proseBody) {
+		t.Fatalf("expected inline marker prose preserved on replacement, got:\n%s", upserted2)
+	}
+	if strings.Contains(upserted2, "Round 1") || !strings.Contains(upserted2, "Round 2") {
+		t.Fatalf("expected top block replaced cleanly, got:\n%s", upserted2)
+	}
+
+	// 3. Out-of-order stray end marker before a valid block does not duplicate blocks.
+	strayEndBody := prStatusBlockEnd + "\n\n" + block1 + "\n\n## Author\nKeep me."
+	replaced := UpsertPRStatusBlock(strayEndBody, block2)
+	if strings.Contains(replaced, "Round 1") || !strings.Contains(replaced, "Round 2") {
+		t.Fatalf("expected valid block after stray end marker to be replaced, got:\n%s", replaced)
+	}
+	if strings.Count(replaced, prStatusBlockStart) != 1 {
+		t.Fatalf("expected exactly one start marker after replacement, got:\n%s", replaced)
+	}
+	if !strings.HasSuffix(replaced, "## Author\nKeep me.") {
+		t.Fatalf("expected author text preserved after stray-end replacement, got:\n%s", replaced)
+	}
+}
+
 func TestPRReviewGateMaintainsLiveStatusBlockAcrossLifecycle(t *testing.T) {
 	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
 	if err != nil {

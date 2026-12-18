@@ -200,6 +200,9 @@ func TestPRReviewClientUpdatePullRequestBody(t *testing.T) {
 	if err := client.UpdatePullRequestBody(context.Background(), "", "ghostteam", 12, want); err == nil {
 		t.Fatalf("expected error for empty owner")
 	}
+	if err := client.UpdatePullRequestBody(context.Background(), "acme", "ghostteam", 99, want); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("expected non-2xx HTTP error for unknown PR, got: %v", err)
+	}
 	disabled := NewPRReviewClient("", srv.URL)
 	if err := disabled.UpdatePullRequestBody(context.Background(), "acme", "ghostteam", 12, want); err == nil {
 		t.Fatalf("expected ErrNotConfigured when client is disabled")

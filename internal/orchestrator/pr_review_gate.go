@@ -89,13 +89,49 @@ func formatPersonaScoresSummary(review PRDiffReviewResult) string {
 	return summary
 }
 
+func sanitizeMarkdownTableCell(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "|", `\|`)
+	return strings.TrimSpace(s)
+}
+
+func findStandaloneMarkerLine(s, marker string, from int) (lineStart, lineEnd int, ok bool) {
+	if from < 0 {
+		from = 0
+	}
+	i := from
+	for i < len(s) {
+		nl := strings.IndexByte(s[i:], '\n')
+		var end int
+		if nl < 0 {
+			end = len(s)
+		} else {
+			end = i + nl
+		}
+		line := strings.TrimRight(s[i:end], "\r")
+		if strings.TrimSpace(line) == marker {
+			if nl >= 0 {
+				return i, end + 1, true
+			}
+			return i, end, true
+		}
+		if nl < 0 {
+			break
+		}
+		i = end + 1
+	}
+	return 0, 0, false
+}
+
 // RenderPRStatusBlock formats a deterministic, marker-delimited Merge Status summary block for the top of a PR description.
 func RenderPRStatusBlock(st PRMergeStatus) string {
-	verdict := strings.TrimSpace(st.Verdict)
+	verdict := sanitizeMarkdownTableCell(st.Verdict)
 	if verdict == "" {
 		verdict = "Pending Review"
 	}
-	shortSHA := strings.TrimSpace(st.HeadSHA)
+	shortSHA := sanitizeMarkdownTableCell(st.HeadSHA)
 	if len(shortSHA) > 7 {
 		shortSHA = shortSHA[:7]
 	}
@@ -114,6 +150,7 @@ func RenderPRStatusBlock(st PRMergeStatus) string {
 	if ciSummary != "" && !strings.EqualFold(ciSummary, strings.TrimSpace(st.CIStatus)) {
 		ciBadge = fmt.Sprintf("%s (%s)", ciBadge, truncateRunes(ciSummary, 100))
 	}
+	ciBadge = sanitizeMarkdownTableCell(ciBadge)
 	updatedAt := st.UpdatedAt
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
@@ -128,10 +165,10 @@ func RenderPRStatusBlock(st PRMergeStatus) string {
 		fmt.Fprintf(&b, "| **Commit** | `%s` |\n", shortSHA)
 	}
 	fmt.Fprintf(&b, "| **CI** | %s |\n", ciBadge)
-	if scores := strings.TrimSpace(st.Scores); scores != "" {
+	if scores := sanitizeMarkdownTableCell(st.Scores); scores != "" {
 		fmt.Fprintf(&b, "| **3-Persona Scores** | %s |\n", scores)
 	}
-	if preview := strings.TrimSpace(st.PreviewURL); preview != "" {
+	if preview := sanitizeMarkdownTableCell(st.PreviewURL); preview != "" {
 		fmt.Fprintf(&b, "| **Live Preview** | %s |\n", preview)
 	}
 	fmt.Fprintf(&b, "| **Updated** | %s |\n", updatedAt.UTC().Format("2006-01-02 15:04 UTC"))
@@ -149,20 +186,21 @@ func UpsertPRStatusBlock(existingBody, statusBlock string) string {
 	if strings.TrimSpace(existingBody) == "" {
 		return block
 	}
-	startIdx := strings.Index(existingBody, prStatusBlockStart)
-	endIdx := strings.Index(existingBody, prStatusBlockEnd)
-	if startIdx >= 0 && endIdx > startIdx {
-		before := strings.TrimSpace(existingBody[:startIdx])
-		after := strings.TrimLeft(existingBody[endIdx+len(prStatusBlockEnd):], "\r\n")
-		switch {
-		case before == "" && after == "":
-			return block
-		case before == "":
-			return block + "\n\n" + after
-		case after == "":
-			return before + "\n\n" + block
-		default:
-			return before + "\n\n" + block + "\n\n" + after
+	startLineStart, startLineEnd, okStart := findStandaloneMarkerLine(existingBody, prStatusBlockStart, 0)
+	if okStart {
+		if _, endLineEnd, okEnd := findStandaloneMarkerLine(existingBody, prStatusBlockEnd, startLineEnd); okEnd {
+			before := strings.TrimSpace(existingBody[:startLineStart])
+			after := strings.TrimLeft(existingBody[endLineEnd:], "\r\n")
+			switch {
+			case before == "" && after == "":
+				return block
+			case before == "":
+				return block + "\n\n" + after
+			case after == "":
+				return before + "\n\n" + block
+			default:
+				return before + "\n\n" + block + "\n\n" + after
+			}
 		}
 	}
 	return block + "\n\n" + strings.TrimLeft(existingBody, "\r\n")
