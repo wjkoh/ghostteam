@@ -1,0 +1,19 @@
+services:
+  ghostteam:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    env_file:
+      - .env
+    volumes:
+      - ./examples/whitelist.example.json:/config/whitelist.json:ro
+      - ghostteam-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  ghostteam-data:

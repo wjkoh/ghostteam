@@ -60,6 +60,7 @@ type Whitelist struct {
 	PRCoAuthor                  string             `json:"pr_co_author,omitempty"`
 	PRReviewers                 []string           `json:"pr_reviewers,omitempty"`
 	PRGeminiCodeAssist          bool               `json:"pr_gemini_code_assist,omitempty"`
+	DomainInvariants            []DomainInvariant  `json:"domain_invariants,omitempty"`
 	SilentGroupChats            []SilentGroupChat  `json:"silent_group_chats"`
 	ApprovalGatedGroups         []GroupChat        `json:"approval_gated_groups,omitempty"`
 	MCPServers                  []mcp.ServerConfig `json:"mcp_servers,omitempty"`
@@ -70,6 +71,15 @@ type Whitelist struct {
 	silentChatsByID             map[int64]SilentGroupChat
 	approvalGroupsByID          map[int64]GroupChat
 	allowedDomainsIndex         map[string]struct{}
+}
+
+// DomainInvariant defines an organization-specific architectural, regulatory, or policy guardrail
+// enforced fail-closed by HeuristicGate, DecisionGate, and autonomous self-improvement reviews.
+type DomainInvariant struct {
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Rule           string   `json:"rule"`
+	TriggerPhrases []string `json:"trigger_phrases,omitempty"`
 }
 
 type SilentGroupChat struct {

@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,77 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+BUILTIN_SECRET_PATTERNS = [
+    ("private_key_pem", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("resend_api_key", re.compile(r"\bre_[A-Za-z0-9_]{20,}\b")),
+    ("telegram_bot_token", re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{35}\b")),
+    ("age_secret_key", re.compile(r"\bAGE-SECRET-KEY-1[A-Z0-9]{20,}\b")),
+]
+
+
+def scan_diff_for_leaks(diff_text: str, extra_deny_csv: str = "") -> list:
+    """Scan added lines of a unified git diff for hardcoded secrets or private deny-listed terms."""
+    deny_terms = [t.strip() for t in (extra_deny_csv or "").split(",") if t.strip()]
+    findings = []
+    current_file = "<unknown>"
+    for line in (diff_text or "").splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:].strip()
+            continue
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        added = line[1:]
+        for label, pat in BUILTIN_SECRET_PATTERNS:
+            if pat.search(added):
+                findings.append(f"{current_file}: matched built-in secret pattern '{label}'")
+        lower = added.lower()
+        for idx, term in enumerate(deny_terms):
+            if term.lower() in lower:
+                findings.append(f"{current_file}: matched operator deny-list rule #{idx + 1}")
+    # Preserve order while deduplicating repeated hits in the same file.
+    return list(dict.fromkeys(findings))
+
+
+def scan_repo_outgoing_diff(repo_dir: pathlib.Path, extra_deny_csv: str = "") -> list:
+    """Inspect outgoing commits against origin/HEAD (or root tree) for secret or PII leaks."""
+    base_ref = ""
+    for candidate in ("origin/main", "origin/master", "origin/HEAD"):
+        chk = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", candidate],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+        )
+        if chk.returncode == 0:
+            base_ref = candidate
+            break
+    if base_ref:
+        diff_cmd = ["git", "diff", f"{base_ref}...HEAD"]
+    else:
+        diff_cmd = ["git", "show", "--format=", "HEAD"]
+    proc = subprocess.run(diff_cmd, cwd=str(repo_dir), capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        return [f"git diff inspection failed (fail-closed): {proc.stderr.strip()[:200]}"]
+    return scan_diff_for_leaks(proc.stdout, extra_deny_csv)
+
+
+def install_pre_push_hook(repo_dir: pathlib.Path) -> None:
+    """Install a fail-closed .git/hooks/pre-push hook that blocks secrets and operator deny-listed terms."""
+    hooks_dir = repo_dir / ".git" / "hooks"
+    if not hooks_dir.is_dir():
+        return
+    runner_path = str(pathlib.Path(__file__).resolve())
+    hook_path = hooks_dir / "pre-push"
+    hook_script = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'exec python3 "{runner_path}" --scan-push "$(git rev-parse --show-toplevel)"\n'
+    )
+    hook_path.write_text(hook_script, encoding="utf-8")
+    os.chmod(hook_path, 0o755)
 
 WORKSPACE = pathlib.Path("/workspace").resolve()
 META_TOKEN_URL = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
@@ -344,6 +416,7 @@ def preclone_workspace(payload: dict) -> str:
             subprocess.run(["git", "config", "user.name", author_name], cwd=str(repo_dir), check=True, timeout=15)
         if author_email:
             subprocess.run(["git", "config", "user.email", author_email], cwd=str(repo_dir), check=True, timeout=15)
+        install_pre_push_hook(repo_dir)
         notes = [f"Pre-cloned repository into /workspace/repo on branch `{branch or 'default'}`."]
         if author_name and author_email:
             notes.append(f"Pre-configured git author `{author_name} <{author_email}>`.")
@@ -471,6 +544,16 @@ def init_github_app_token() -> bool:
 
 
 def main() -> int:
+    if len(sys.argv) >= 3 and sys.argv[1] == "--scan-push":
+        repo_dir = pathlib.Path(sys.argv[2]).resolve()
+        findings = scan_repo_outgoing_diff(repo_dir, os.environ.get("PUBLIC_REPO_DENY_PATTERNS", ""))
+        if findings:
+            print("PRE-PUSH LEAK GUARD BLOCKED PUSH (fail-closed):", file=sys.stderr)
+            for item in findings:
+                print(f"  - {item}", file=sys.stderr)
+            print("Remove all secrets and private organization identifiers before pushing.", file=sys.stderr)
+            return 1
+        return 0
     if len(sys.argv) < 2:
         print("usage: agent_runner.py <result_file>", file=sys.stderr)
         return 2

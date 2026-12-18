@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
 )
 
@@ -13,6 +14,7 @@ import (
 type Compiler struct {
 	client     *Client
 	authorName string
+	invariants []config.DomainInvariant
 }
 
 // NewCompiler constructs a Gemini 4 Neon HIGH-thinking Knowledge Compiler.
@@ -23,6 +25,11 @@ func NewCompiler(client *Client) *Compiler {
 // SetAuthorName sets the display name used in newly drafted briefing metadata headers.
 func (c *Compiler) SetAuthorName(name string) {
 	c.authorName = strings.TrimSpace(name)
+}
+
+// SetInvariants configures organization-specific domain invariants for strategic alignment reviews.
+func (c *Compiler) SetInvariants(invariants []config.DomainInvariant) {
+	c.invariants = append([]config.DomainInvariant(nil), invariants...)
 }
 
 var (
@@ -44,9 +51,9 @@ func (c *Compiler) CompileKnowledge(ctx context.Context, req orchestrator.Compil
 		"Analyze the provided full meeting transcript, chat log, research dossier, or Master Book human commit diff against STYLE_GUIDE, the Master Book table of contents, and open /board gaps. " +
 		"Responsibilities: " +
 		"1) Standalone Meeting Briefings (new_chapters): For any substantive project discovery call, strategy sync, or partner review that belongs in the Master Book (skip solo tests or strictly confidential internal HR/HQ demos), propose ONE dedicated briefing chapter under parent_slug='appendix-g-alignment-and-archive-log' with slug 'briefing-YYYY-MM-DD-<short-topic>' and concise title 'Briefing: Mon DD <Topic>'. Put a brief structured outline in content (Pass 2 will expand it to full STYLE_GUIDE native Markdown). " +
-		"2) Thematic Chapter Patches (book_patches): Maintain Master Book neatness by folding new verified facts cleanly INTO existing tables and narrative rather than stacking repetitive call addenda at the bottom. If the TOC includes a dedicated platform or agent-adoption appendix (such as an adoption or rollout appendix), route cross-team tooling, context-layer, or AI-agent rollout updates strictly into that adoption appendix instead of core business chapters. Emit surgical book_patches ONLY for verified factual additions, cross-chapter consistency syncs, or answering open /board gaps. When a standalone briefing chapter is also created, keep thematic book_patches concise and cross-link the briefing. Tag risk='low' for routine factual notes/dates; risk='high' for architectural, regulatory, or commercial updates. " +
+		"2) Thematic Chapter Patches (book_patches): Maintain Master Book neatness by folding new verified facts cleanly INTO existing tables and narrative rather than stacking repetitive call addenda at the bottom. Enforce single-owner canonical distillation: place detailed affiliate, partner, or vendor specifications in ONE canonical chapter or appendix to stay under the 2,500-word soft ceiling, and in secondary chapters emit only a concise cross-link instead of copying the same table or breakdown across multiple pages. If the TOC includes a dedicated platform or agent-adoption appendix (such as an adoption or rollout appendix), route cross-team tooling, context-layer, or AI-agent rollout updates strictly into that adoption appendix instead of core business chapters. Emit surgical book_patches ONLY for verified factual additions, cross-chapter consistency syncs, or answering open /board gaps. When a standalone briefing chapter is also created, keep thematic book_patches concise and cross-link the briefing. Tag risk='low' for routine factual notes/dates; risk='high' for architectural, regulatory, or commercial updates. " +
 		"3) Cross-Briefing Continuity: Compare the new source against the provided latest Appendix G briefing. Explicitly connect follow-ups or surface meaningful strategic tensions in opinion_conflicts. " +
-		"4) Strictly follow STYLE_GUIDE prose standards: Strunk & White active voice, 12-20 word sentences, Markdown tables over nested bullets, zero inline parentheses, zero em dashes, zero scare quotes, zero backticks around prose/numbers/names. " +
+		"4) Strictly follow STYLE_GUIDE prose standards: Strunk & White active voice, 12-20 word sentences, Markdown tables over nested bullets, zero inline parentheses, zero em dashes, zero scare quotes, zero backticks around prose/numbers/names, and NEVER expose internal ticket or task IDs (such as T1-005 or OPEN-...) in Master Book prose or tables. " +
 		"5) Keep immature, trivial, or strictly confidential internal organizational items OUT of new_chapters and book_patches; store them in private_notes. Exception for valuable out-of-scope or third-party confidential reference benchmarks (such as future-phase partner decks): keep confidential client figures and personal names strictly in private_notes, and emit ONE concise, sanitized Reference Stub row or 2-sentence placeholder in the appropriate backlog chapter stating what the benchmark covers, why full detail is intentionally withheld for now, and noting that the AI agent holds the sanitized breakdown in working memory and can expand it on request. " +
 		"6) Opinion Conflicts (opinion_conflicts): If this source reveals a meaningful strategic, product, or GTM disagreement between two teammates or against an existing Master Book stance or the latest briefing (even when neither violates hard compliance invariants), emit an opinion_conflicts entry with both positions, exact sources, stakeholder names, a neutral recommended synthesis, and a short clarifying question instead of silently overwriting either side. " +
 		"7) If the input definitively answers any open /board ticket ID, list that exact ticket ID in resolved_tickets. " +
@@ -119,11 +126,11 @@ func (c *Compiler) DraftChapterMarkdown(ctx context.Context, req orchestrator.Ed
 			"ZERO inline parentheses (...), ZERO em dashes (—), ZERO scare quotes, ZERO inline backticks around prose, numbers, percentages, currencies, dates, or names, and ZERO body horizontal rules (---). " +
 			"Escape literal dollar signs in prose and tables as \\$ (for example \\$2M, \\$0.01) so KaTeX math rendering never triggers. " +
 			"Structure cleanly with: # Title, ONE single-line metadata header directly under the title (format: 'Weekday, Month DD, YYYY · Participants: Name 1, Name 2 · Author: " + authorLabel + "'; NEVER use a Call Overview metadata table), ## 1. Executive Summary, structured analytical sections with Markdown tables, outbound relative Markdown links (/chapters/<slug>) to relevant Master Book chapters from the TOC, explicit connection to the most recent briefing where relevant, and a closing section containing a Markdown Action Items table with columns | Action Item | Owner | Timing & Scope |. " +
-			"Ground EVERY number, name, and claim strictly in the provided source transcript, anchoring relative timing phrases (such as 'this year' or Korean '연내') to explicit calendar years or quarters. Output ONLY the finished Markdown with no code fence wrapper."
+			"Ground EVERY number, name, and claim strictly in the provided source transcript, anchoring relative timing phrases (such as 'this year' or Korean '연내') to explicit calendar years or quarters, and NEVER expose internal ticket or task IDs (such as T1-005 or OPEN-...) in prose or tables. Output ONLY the finished Markdown with no code fence wrapper."
 	} else {
 		sysPrompt = "You are writing a concise, publication-grade Markdown section to append cleanly to an existing Master Book chapter. " +
 			"Read the existing chapter excerpt carefully so your heading level, tone, numbering, established proper-noun casing, and cross-links match seamlessly without duplicating existing content. " +
-			"Anchor any relative timing phrases (such as 'this year' or Korean '연내') to explicit calendar years or quarters. " +
+			"Anchor any relative timing phrases (such as 'this year' or Korean '연내') to explicit calendar years or quarters, and NEVER expose internal ticket or task IDs (such as T1-005 or OPEN-...) in prose or tables. " +
 			"Strictly obey the provided Master Book STYLE_GUIDE and Strunk & White prose standards: " +
 			"active voice, crisp 12-20 word sentences, Markdown tables over nested bullet walls, " +
 			"bold lead-ins for bullets and first-column table labels only, " +
@@ -187,7 +194,7 @@ func (c *Compiler) DraftSurgicalPatch(ctx context.Context, req orchestrator.Edit
 		"PREFER surgical in-place integration over stacking a new subsection at the bottom: locate the exact existing table, bullet list, or narrative paragraph in ExistingChapter where the new evidence belongs, copy that verbatim contiguous block into old_text, and write the cleanly updated block (preserving existing verified facts while adding the new signal and relative /chapters/... cross-link) in new_text. " +
 		"Only leave old_text empty (appending a concise new ### section) if no existing section in the chapter fits the update. " +
 		"REFERENCE STUB SAFETY: When the editorial intent is a Reference Stub or placeholder for an out-of-scope or third-party confidential benchmark, NEVER copy confidential third-party client financials, personal advisor names, or private PII from the raw source into new_text; keep new_text to a concise sanitized stub explaining what the benchmark covers, why full detail is withheld for now, and noting that the AI agent holds the breakdown in working memory and can expand it on request. " +
-		"ENTITY CASING & DATE ANCHORING: Preserve exact established proper-noun spelling and capitalization already used in ExistingChapter unless the source explicitly announces a rename. Always anchor relative timing phrases (such as 'this year' or Korean '연내') to an explicit calendar year or quarter supported by the source. " +
+		"ENTITY CASING & DATE ANCHORING: Preserve exact established proper-noun spelling and capitalization already used in ExistingChapter unless the source explicitly announces a rename. Always anchor relative timing phrases (such as 'this year' or Korean '연내') to an explicit calendar year or quarter supported by the source. NEVER expose internal ticket or task IDs (such as T1-005 or OPEN-...) in Master Book prose or tables. " +
 		"Strictly obey STYLE_GUIDE: Strunk & White active voice, 12-20 word sentences, bold lead-ins only, zero inline parentheses, zero em dashes, zero scare quotes, zero inline backticks around prose/numbers/names, escape literal dollar signs as \\$ (e.g. \\$2M), and no duplicate Source: footer. " +
 		"Respond ONLY with JSON: {\"old_text\":\"verbatim excerpt from ExistingChapter or empty string\",\"new_text\":\"updated Markdown replacement\"}."
 
@@ -206,7 +213,7 @@ func (c *Compiler) DraftSurgicalPatch(ctx context.Context, req orchestrator.Edit
 		fmt.Fprintf(&b, "\nSTYLE_GUIDE:\n%s\n", truncateRunes(strings.TrimSpace(req.StyleGuide), 4500))
 	}
 	if strings.TrimSpace(req.ExistingChapter) != "" {
-		fmt.Fprintf(&b, "\nExistingChapter (copy old_text verbatim from here when editing in place):\n%s\n", truncateRunes(strings.TrimSpace(req.ExistingChapter), 18000))
+		fmt.Fprintf(&b, "\nExistingChapter (copy old_text verbatim from here when editing in place):\n%s\n", truncateRunes(strings.TrimSpace(req.ExistingChapter), 36000))
 	}
 	if strings.TrimSpace(req.DraftSeed) != "" {
 		fmt.Fprintf(&b, "\nPass-1 proposed update:\n%s\n", truncateRunes(strings.TrimSpace(req.DraftSeed), 3000))

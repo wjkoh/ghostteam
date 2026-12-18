@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -137,6 +138,19 @@ func TestVertexDecisionGateAndSynthesizer(t *testing.T) {
 
 	ctx := context.Background()
 	gate := NewDecisionGate(cli)
+	gate.SetInvariants([]config.DomainInvariant{
+		{
+			ID:             "custody_conflict",
+			Name:           "zero-custody invariant",
+			Rule:           "Platform must remain zero-custody direct-wire.",
+			TriggerPhrases: []string{"custody required"},
+		},
+		{
+			ID:   "advisory_conflict",
+			Name: "non-advisory boundary",
+			Rule: "Platform must not provide bespoke licensed investment advice.",
+		},
+	})
 
 	// 1. Deterministic heuristic guardrail triggers without hitting upstream LLM.
 	detCheck, err := gate.CheckContradiction(ctx, "04-rails", "custody required for this flow")
@@ -654,10 +668,17 @@ func TestDecisionGateThirdPartyCustodyScopingPrompt(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. Native gemini-decision-2 path.
+	// 1. Native gemini-decision-2 path with custom domain_invariants.
 	decCli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL, DecisionModel: "gemini-decision-2"})
 	decCli.SetHTTPClient(srv.Client())
 	decGate := NewDecisionGate(decCli)
+	decGate.SetInvariants([]config.DomainInvariant{
+		{
+			ID:   "custody_conflict",
+			Name: "Zero-Custody Direct Wire",
+			Rule: "Never require our own platform to take custody of client funds.",
+		},
+	})
 
 	partnerCheck, err := decGate.CheckContradiction(ctx, "briefing-2026-12-17-partner-bank", "Acme Bank runs a licensed digital asset platform where Fireblocks provides custody for Acme Bank retail accounts.")
 	if err != nil || partnerCheck.Conflict || !seenDecisionScope {
@@ -737,5 +758,61 @@ func TestCompilerEntityCasingAndDateAnchoringPrompts(t *testing.T) {
 		RawContent:      "Slide 4 under 2027 column: regulator rules.",
 	}); err != nil || !seenFactDateRule || !seenEditorCasingRule {
 		t.Fatalf("AuditBookDraft missing date/casing audit rules: fact=%v editor=%v err=%v", seenFactDateRule, seenEditorCasingRule, err)
+	}
+}
+
+func TestCompilerEnforcesSingleOwnerDistillationTicketBanAnd36KWindow(t *testing.T) {
+	var seenSingleOwner, seenTicketBanCompile, seenTicketBanSurgical, seenPast18K bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		s := string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(s, "Knowledge Compiler and Master Book Guardian"):
+			if strings.Contains(s, "single-owner canonical distillation") {
+				seenSingleOwner = true
+			}
+			if strings.Contains(s, "NEVER expose internal ticket or task IDs") {
+				seenTicketBanCompile = true
+			}
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"new_chapters\":[],\"book_patches\":[],\"private_notes\":[],\"opinion_conflicts\":[],\"resolved_tickets\":[],\"promoted_tasks\":[],\"new_goals\":[]}"}]}}]}`))
+		case strings.Contains(s, "senior technical editor integrating newly verified field evidence"):
+			if strings.Contains(s, "NEVER expose internal ticket or task IDs") {
+				seenTicketBanSurgical = true
+			}
+			if strings.Contains(s, "SECTION_FOUR_TAIL_MARKER") {
+				seenPast18K = true
+			}
+			_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"old_text\":\"SECTION_FOUR_TAIL_MARKER\",\"new_text\":\"SECTION_FOUR_UPDATED\"}"}]}}]}`))
+		default:
+			http.Error(w, "unexpected prompt", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL})
+	cli.SetHTTPClient(srv.Client())
+	comp := NewCompiler(cli)
+	ctx := context.Background()
+
+	if _, err := comp.CompileKnowledge(ctx, orchestrator.CompileKnowledgeRequest{
+		SourceKind: "meeting_transcript",
+		SourceRef:  "mtg-1",
+		Title:      "Partner sync",
+		RawContent: "Alice shared Q1 2027 launch details.",
+	}); err != nil || !seenSingleOwner || !seenTicketBanCompile {
+		t.Fatalf("CompileKnowledge missing rules: singleOwner=%v ticketBan=%v err=%v", seenSingleOwner, seenTicketBanCompile, err)
+	}
+
+	longExisting := strings.Repeat("Acme chapter prose line with verified metrics. ", 450) + "SECTION_FOUR_TAIL_MARKER"
+	if len(longExisting) < 20000 {
+		t.Fatalf("expected longExisting > 20000 chars, got %d", len(longExisting))
+	}
+	if _, err := comp.DraftSurgicalPatch(ctx, orchestrator.EditorialDraftRequest{
+		Slug:            "appendix-c-partner-rails",
+		ExistingChapter: longExisting,
+		RawContent:      "Update tail marker.",
+	}); err != nil || !seenTicketBanSurgical || !seenPast18K {
+		t.Fatalf("DraftSurgicalPatch missing ticket ban or 36K window: ticketBan=%v past18K=%v err=%v", seenTicketBanSurgical, seenPast18K, err)
 	}
 }

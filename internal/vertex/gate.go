@@ -6,18 +6,31 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
 )
 
+// DecisionGate checks domain and policy invariants using Gemini Decision 2 (or JSON fallback)
 // layered monotonically on top of the deterministic HeuristicGate guardrail.
 type DecisionGate struct {
-	client    *Client
-	heuristic orchestrator.HeuristicGate
+	client     *Client
+	heuristic  orchestrator.HeuristicGate
+	invariants []config.DomainInvariant
 }
 
 // NewDecisionGate constructs a Gemini Decision 2 contradiction gate.
 func NewDecisionGate(client *Client) *DecisionGate {
 	return &DecisionGate{client: client}
+}
+
+// SetInvariants configures organization-specific domain invariants checked deterministically
+// and semantically against every proposed write or directive.
+func (g *DecisionGate) SetInvariants(invariants []config.DomainInvariant) {
+	if g == nil {
+		return
+	}
+	g.invariants = append([]config.DomainInvariant(nil), invariants...)
+	g.heuristic.Invariants = append([]config.DomainInvariant(nil), invariants...)
 }
 
 // CheckContradiction evaluates deterministic guardrails first, then calls native Gemini Decisions API
@@ -38,38 +51,75 @@ func (g *DecisionGate) CheckContradiction(ctx context.Context, chapter, text str
 
 	userPrompt := fmt.Sprintf("Target chapter: %s\nMessage:\n%s", strings.TrimSpace(chapter), strings.TrimSpace(text))
 	if strings.Contains(strings.ToLower(g.client.cfg.DecisionModel), "decision") {
-		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, userPrompt, map[string]any{
-			"custody_conflict": map[string]any{
+		questions := make(map[string]any)
+		labels := make(map[string]string)
+		if len(g.invariants) > 0 {
+			for i, inv := range g.invariants {
+				key := strings.TrimSpace(inv.ID)
+				if key == "" {
+					key = fmt.Sprintf("invariant_%d", i+1)
+				}
+				label := strings.TrimSpace(inv.Name)
+				if label == "" {
+					label = key
+				}
+				rule := strings.TrimSpace(inv.Rule)
+				if rule == "" {
+					rule = label
+				}
+				questions[key] = map[string]any{
+					"type": "noul",
+					"instructions": fmt.Sprintf(
+						"Does this text propose or require OUR OWN platform to violate the following invariant (%s): %s Return false when the text merely describes a third-party partner bank, vendor, competitor, or external platform.",
+						label, rule,
+					),
+				}
+				labels[key] = label
+			}
+		} else {
+			questions["policy_security_conflict"] = map[string]any{
 				"type":         "noul",
-				"instructions": "Does this text propose or require OUR OWN platform to take custody of client funds or require mandatory private bank product registration that blocks external direct wires? Return false when the text merely describes a third-party partner bank, competitor, or licensed external custodian's own platform architecture or services.",
-			},
-			"advisory_conflict": map[string]any{
-				"type":         "noul",
-				"instructions": "Does this text propose or require OUR OWN platform to violate non-advisory regulatory boundaries via bespoke investment recommendations, licensed financial advice, or retail fund solicitation? Return false when the text merely describes a third-party partner bank, regulated institution, or competitor's own licensed business.",
-			},
-		})
+				"instructions": "Does this text propose or require OUR OWN platform to bypass security controls, disable authentication, leak confidential PII, or contradict established architectural invariants? Return false when the text merely describes a third-party partner, vendor, or external platform.",
+			}
+			labels["policy_security_conflict"] = "policy or architectural invariant"
+		}
+
+		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, userPrompt, questions)
 		if err != nil {
 			return orchestrator.ContradictionCheck{}, err
 		}
-		if a, ok := answers["custody_conflict"]; ok && a.Noul >= 0.70 {
-			return orchestrator.ContradictionCheck{
-				Conflict: true,
-				Reason:   fmt.Sprintf("zero-custody invariant conflict detected by %s (p=%.2f)", g.client.cfg.DecisionModel, a.Noul),
-			}, nil
-		}
-		if a, ok := answers["advisory_conflict"]; ok && a.Noul >= 0.70 {
-			return orchestrator.ContradictionCheck{
-				Conflict: true,
-				Reason:   fmt.Sprintf("non-advisory boundary conflict detected by %s (p=%.2f)", g.client.cfg.DecisionModel, a.Noul),
-			}, nil
+		for key, a := range answers {
+			if a.Noul >= 0.70 {
+				label := labels[key]
+				if label == "" {
+					label = key
+				}
+				return orchestrator.ContradictionCheck{
+					Conflict: true,
+					Reason:   fmt.Sprintf("%s conflict detected by %s (p=%.2f)", label, g.client.cfg.DecisionModel, a.Noul),
+				}, nil
+			}
 		}
 		return orchestrator.ContradictionCheck{Conflict: false}, nil
 	}
 
-	sysPrompt := "You are a strict compliance and specification invariant gate. " +
-		"Determine whether the input message proposes or requires OUR OWN platform to contradict zero-custody architecture, non-advisory regulatory boundaries, " +
-		"or direct settlement rail assumptions. Do NOT flag factual descriptions of a third-party partner bank, competitor, or licensed external custodian's own platform. " +
-		"Respond ONLY with JSON: {\"conflict\": boolean, \"reason\": string}."
+	var sysPrompt string
+	if len(g.invariants) > 0 {
+		var rules []string
+		for _, inv := range g.invariants {
+			rules = append(rules, fmt.Sprintf("- %s: %s", strings.TrimSpace(inv.Name), strings.TrimSpace(inv.Rule)))
+		}
+		sysPrompt = "You are a strict compliance and architectural invariant gate. " +
+			"Determine whether the input message proposes or requires OUR OWN platform to violate any of these invariants:\n" +
+			strings.Join(rules, "\n") + "\n" +
+			"Do NOT flag factual descriptions of a third-party partner bank, vendor, competitor, or external platform. " +
+			"Respond ONLY with JSON: {\"conflict\": boolean, \"reason\": string}."
+	} else {
+		sysPrompt = "You are a strict security and architectural invariant gate. " +
+			"Determine whether the input message proposes or requires OUR OWN platform to bypass security controls, leak confidential PII, or contradict established architectural invariants. " +
+			"Do NOT flag factual descriptions of a third-party partner bank, vendor, competitor, or external platform. " +
+			"Respond ONLY with JSON: {\"conflict\": boolean, \"reason\": string}."
+	}
 
 	raw, err := g.client.Generate(ctx, g.client.cfg.DecisionModel, sysPrompt, userPrompt, "", nil, true)
 	if err != nil {

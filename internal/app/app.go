@@ -174,10 +174,10 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	}
 
 	pol := policy.New(wl, st)
-	tgToken := os.Getenv("TELEGRAM_BOT_TOKEN")
-	resendKey := os.Getenv("RESEND_API_KEY")
-	webhookSecret := os.Getenv("RESEND_WEBHOOK_SECRET")
-	bookToken := os.Getenv("GHOSTBOOK_BEARER_TOKEN")
+	tgToken := config.SecretEnv("TELEGRAM_BOT_TOKEN")
+	resendKey := config.SecretEnv("RESEND_API_KEY")
+	webhookSecret := config.SecretEnv("RESEND_WEBHOOK_SECRET")
+	bookToken := config.SecretEnv("GHOSTBOOK_BEARER_TOKEN")
 
 	tgClient := telegram.NewClient(tgToken, pol, st)
 	if strings.TrimSpace(cfg.TelegramBaseURL) != "" {
@@ -211,7 +211,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	}
 	scoutWorker := scout.New(bookClient, st, scout.Config{
 		DailyBudgetUSD:   wl.DailyEnrichmentBudget,
-		BrightDataAPIKey: os.Getenv("BRIGHTDATA_API_KEY"),
+		BrightDataAPIKey: config.SecretEnv("BRIGHTDATA_API_KEY"),
 		BrightDataZone:   os.Getenv("BRIGHTDATA_ZONE"),
 	})
 
@@ -235,8 +235,8 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	ghCfg := builder.GitHubConfig{
 		Owner:             os.Getenv("BUILDER_GITHUB_OWNER"),
 		Repo:              os.Getenv("BUILDER_GITHUB_REPO"),
-		Token:             os.Getenv("BUILDER_GITHUB_TOKEN"),
-		ReviewerToken:     os.Getenv("BUILDER_GITHUB_REVIEWER_TOKEN"),
+		Token:             config.SecretEnv("BUILDER_GITHUB_TOKEN"),
+		ReviewerToken:     config.SecretEnv("BUILDER_GITHUB_REVIEWER_TOKEN"),
 		BaseBranch:        os.Getenv("BUILDER_BASE_BRANCH"),
 		StagingTarget:     os.Getenv("BUILDER_STAGING_TARGET"),
 		VerifyWorkflow:    os.Getenv("BUILDER_VERIFY_WORKFLOW"),
@@ -283,12 +283,15 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		vClient := vertex.NewClient(vCfg)
 		vClient.SetTelemetry(col, logger)
 		vClient.SetUsageRecorder(st)
-		gate = vertex.NewDecisionGate(vClient)
+		vGate := vertex.NewDecisionGate(vClient)
+		vGate.SetInvariants(wl.DomainInvariants)
+		gate = vGate
 		synth = vertex.NewSynthesizer(vClient, wl.GhostbookURL)
 		comp := vertex.NewCompiler(vClient)
 		if bookAuthor != "" {
 			comp.SetAuthorName(bookAuthor)
 		}
+		comp.SetInvariants(wl.DomainInvariants)
 		compiler = comp
 		selfImprove = comp
 		prReviewer = comp
@@ -325,9 +328,9 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 
 	var recallClient *recall.Client
 	rCfg := recall.Config{
-		APIKey:        os.Getenv("RECALL_API_KEY"),
+		APIKey:        config.SecretEnv("RECALL_API_KEY"),
 		Region:        os.Getenv("RECALL_REGION"),
-		WebhookSecret: os.Getenv("RECALL_WEBHOOK_SECRET"),
+		WebhookSecret: config.SecretEnv("RECALL_WEBHOOK_SECRET"),
 		BotName:       os.Getenv("RECALL_BOT_NAME"),
 		BaseURL:       cfg.RecallBaseURL,
 	}
@@ -349,12 +352,12 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	}
 
 	var prGitHub orchestrator.PRGitHubClient
-	prToken := strings.TrimSpace(os.Getenv("GITHUB_PR_REVIEW_TOKEN"))
+	prToken := config.SecretEnv("GITHUB_PR_REVIEW_TOKEN")
 	if prToken == "" {
-		prToken = strings.TrimSpace(os.Getenv("BUILDER_GITHUB_TOKEN"))
+		prToken = config.SecretEnv("BUILDER_GITHUB_TOKEN")
 	}
 	if prToken == "" {
-		prToken = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+		prToken = config.SecretEnv("GITHUB_TOKEN")
 	}
 	if ghAppProvider != nil || prToken != "" {
 		prClient := builder.NewPRReviewClient(prToken, "")
@@ -446,7 +449,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	})
 	mux.Handle("/webhooks/resend", mailClient.WebhookHandler(orch.HandleInboundEmail))
 
-	calFeedToken := strings.TrimSpace(os.Getenv("CALENDAR_FEED_TOKEN"))
+	calFeedToken := config.SecretEnv("CALENDAR_FEED_TOKEN")
 	mux.HandleFunc("/calendar.ics", func(w http.ResponseWriter, r *http.Request) {
 		if calFeedToken == "" {
 			http.Error(w, "calendar feed disabled", http.StatusNotFound)
@@ -471,7 +474,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		_, _ = w.Write([]byte(feed))
 	})
 
-	dashToken := strings.TrimSpace(os.Getenv("DASHBOARD_TOKEN"))
+	dashToken := config.SecretEnv("DASHBOARD_TOKEN")
 	dash := web.NewDashboard(dashToken, wl, st, orch)
 	dash.SetTelemetry(col)
 	dash.Register(mux)
@@ -486,7 +489,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		startWorker = func(fn func()) { go fn() }
 	}
 
-	audioIngestToken := strings.TrimSpace(os.Getenv("GHOSTTEAM_AUDIO_INGEST_TOKEN"))
+	audioIngestToken := config.SecretEnv("GHOSTTEAM_AUDIO_INGEST_TOKEN")
 	requireAudioAuth := func(w http.ResponseWriter, r *http.Request) bool {
 		if audioIngestToken == "" {
 			http.Error(w, "audio ingest disabled", http.StatusNotFound)

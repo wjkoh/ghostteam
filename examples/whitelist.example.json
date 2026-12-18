@@ -10,6 +10,28 @@
   "max_telegram_chars": 200,
   "max_email_summary_chars": 300,
   "daily_enrichment_budget_usd": 15.0,
+  "domain_invariants": [
+    {
+      "id": "security_auth",
+      "name": "Fail-Closed Authentication and Data Isolation",
+      "rule": "Never propose bypassing authentication checks, disabling tenant isolation, or committing real customer PII into public repositories.",
+      "trigger_phrases": [
+        "bypass authentication",
+        "disable tenant isolation",
+        "commit real customer pii"
+      ]
+    },
+    {
+      "id": "direct_settlement",
+      "name": "Direct Settlement Architecture",
+      "rule": "Keep platform flows non-custodial and non-advisory on direct settlement rails.",
+      "trigger_phrases": [
+        "custody required",
+        "advisory license required",
+        "cannot wire directly"
+      ]
+    }
+  ],
   "silent_group_chats": [
     {
       "chat_id": -1001000001,

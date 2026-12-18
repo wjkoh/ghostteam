@@ -92,7 +92,11 @@ type Dependencies struct {
 func New(deps Dependencies) *Orchestrator {
 	gate := deps.Gate
 	if gate == nil {
-		gate = HeuristicGate{}
+		var invariants []config.DomainInvariant
+		if deps.Whitelist != nil {
+			invariants = deps.Whitelist.DomainInvariants
+		}
+		gate = HeuristicGate{Invariants: invariants}
 	}
 	synth := deps.Synthesizer
 	if synth == nil {

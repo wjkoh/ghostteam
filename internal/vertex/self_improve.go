@@ -108,8 +108,8 @@ func (c *Compiler) EvaluateProposal(ctx context.Context, proposal orchestrator.I
 			Operation:     "persona:proposal:strategic_alignment",
 			ThinkingLevel: "MEDIUM",
 			SystemPrompt: "You are the independent Strategic Alignment reviewer evaluating a proposed autonomous PR BLIND (you cannot see any other reviewer). " +
-				"Assess strictly whether this aligns with zero-custody and non-advisory invariants, or whether a genuine human product trade-off requires direction before coding. " +
-				"If needs_human_decision is true, also provide a crisp Korean decision_question (Strunk & White, zero parentheses, single quotes, em dashes, or middots) and 3 short decision_options (<=18 chars each). " +
+				c.strategicAlignmentRule() +
+				"If needs_human_decision is true, also provide a crisp decision_question (Strunk & White, zero parentheses, single quotes, em dashes, or middots) and 3 short decision_options (<=18 chars each). " +
 				`Respond ONLY with JSON: {"score":0.0,"verdict":"approve|request_changes|reject","veto":false,"needs_human_decision":false,"decision_question":"","decision_options":[],"critique":"concise specialty-scoped critique"}.`,
 		},
 	}
@@ -147,4 +147,23 @@ func (c *Compiler) EvaluateProposal(ctx context.Context, proposal orchestrator.I
 		eval.VetoReason = outcome.DissentSummary
 	}
 	return eval, nil
+}
+
+func (c *Compiler) strategicAlignmentRule() string {
+	if len(c.invariants) == 0 {
+		return "Assess strictly whether this aligns with established architectural, security, and product invariants, or whether a genuine human product trade-off requires direction before coding. "
+	}
+	parts := make([]string, 0, len(c.invariants))
+	for _, inv := range c.invariants {
+		name := strings.TrimSpace(inv.Name)
+		rule := strings.TrimSpace(inv.Rule)
+		if name != "" && rule != "" {
+			parts = append(parts, fmt.Sprintf("%s (%s)", name, rule))
+		} else if name != "" {
+			parts = append(parts, name)
+		} else if rule != "" {
+			parts = append(parts, rule)
+		}
+	}
+	return "Assess strictly whether this aligns with configured project invariants [" + strings.Join(parts, "; ") + "], or whether a genuine human product trade-off requires direction before coding. "
 }

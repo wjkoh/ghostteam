@@ -276,6 +276,12 @@ func TestVoiceNoteDownloadTranscribeSnoozeAndConflict(t *testing.T) {
 			"ogg-conflict": "PB 등록 필수라서 외부 송금이 막힌다",
 		},
 	}
+	wl.DomainInvariants = append(wl.DomainInvariants, config.DomainInvariant{
+		ID:             "kr_direct_wire",
+		Name:           "Korean Direct Wire Rule",
+		Rule:           "Do not require mandatory pre-registration that blocks external wires.",
+		TriggerPhrases: []string{"pb 등록 필수", "외부 송금이 막힌다"},
+	})
 	orch := New(Dependencies{
 		Whitelist:   wl,
 		Store:       st,

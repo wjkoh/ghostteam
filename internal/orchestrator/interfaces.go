@@ -203,13 +203,36 @@ type Synthesizer interface {
 	ReplyDM(ctx context.Context, req DMReplyRequest, maxChars int) (string, error)
 }
 
-type HeuristicGate struct{}
+type HeuristicGate struct {
+	Invariants []config.DomainInvariant
+}
 
-func (HeuristicGate) CheckContradiction(_ context.Context, _, text string) (ContradictionCheck, error) {
+func (g HeuristicGate) CheckContradiction(_ context.Context, _, text string) (ContradictionCheck, error) {
 	lower := strings.ToLower(text)
+	if len(g.Invariants) > 0 {
+		for _, inv := range g.Invariants {
+			for _, tr := range inv.TriggerPhrases {
+				needle := strings.ToLower(strings.TrimSpace(tr))
+				if needle != "" && strings.Contains(lower, needle) {
+					label := strings.TrimSpace(inv.Name)
+					if label == "" {
+						label = strings.TrimSpace(inv.ID)
+					}
+					if label == "" {
+						label = "configured domain invariant"
+					}
+					return ContradictionCheck{
+						Conflict: true,
+						Reason:   fmt.Sprintf("domain invariant conflict detected (%s)", label),
+					}, nil
+				}
+			}
+		}
+		return ContradictionCheck{Conflict: false}, nil
+	}
 	triggers := []string{
-		"pb 등록 필수",
-		"외부 송금이 막힌다",
+		"bypass authentication",
+		"disable approval gate",
 		"custody required",
 		"advisory license required",
 		"cannot wire directly",
@@ -218,7 +241,7 @@ func (HeuristicGate) CheckContradiction(_ context.Context, _, text string) (Cont
 		if strings.Contains(lower, tr) {
 			return ContradictionCheck{
 				Conflict: true,
-				Reason:   "potential zero-custody or non-advisory invariant conflict detected",
+				Reason:   "potential policy or architectural invariant conflict detected",
 			}, nil
 		}
 	}

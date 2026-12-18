@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/wjkoh/ghostteam/internal/config"
 )
 
 // GitHubAppConfig configures pure-Go RS256 JWT + short-lived installation token minting
@@ -35,7 +37,7 @@ func GitHubAppConfigFromEnv() GitHubAppConfig {
 	return GitHubAppConfig{
 		AppID:          strings.TrimSpace(os.Getenv("GITHUB_APP_ID")),
 		InstallationID: strings.TrimSpace(os.Getenv("GITHUB_APP_INSTALLATION_ID")),
-		PrivateKeyPEM:  strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY")),
+		PrivateKeyPEM:  config.SecretEnv("GITHUB_APP_PRIVATE_KEY"),
 		PrivateKeyPath: strings.TrimSpace(os.Getenv("GITHUB_APP_PRIVATE_KEY_PATH")),
 		APIBase:        strings.TrimSpace(os.Getenv("GITHUB_API_BASE")),
 	}

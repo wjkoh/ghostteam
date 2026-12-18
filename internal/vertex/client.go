@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
 	"github.com/wjkoh/ghostteam/internal/telemetry"
@@ -65,7 +66,7 @@ func ConfigFromEnv() Config {
 		project = strings.TrimSpace(os.Getenv("GOOGLE_CLOUD_PROJECT"))
 	}
 	return Config{
-		APIKey:         strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		APIKey:         config.SecretEnv("GEMINI_API_KEY"),
 		VertexProject:  project,
 		VertexLocation: strings.TrimSpace(os.Getenv("VERTEX_LOCATION")),
 		DecisionModel:  strings.TrimSpace(os.Getenv("GEMINI_DECISION_MODEL")),
