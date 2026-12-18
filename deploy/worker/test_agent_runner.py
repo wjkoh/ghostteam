@@ -100,6 +100,16 @@ class TestPrePushLeakGuard(unittest.TestCase):
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
 
+    def test_turn_budget_notice_preserves_function_response_part_count(self):
+        fn_responses = [
+            {"functionResponse": {"name": "read_file", "response": {"content": "hello"}}},
+            {"functionResponse": {"name": "run_shell", "response": {"exit_code": 0}}},
+        ]
+        agent_runner.attach_turn_budget_notice(fn_responses, remaining=8, max_turns=75)
+        self.assertEqual(len(fn_responses), 2)
+        self.assertIn("Only 8 turns remaining", fn_responses[-1]["functionResponse"]["response"]["_turn_budget_notice"])
+        self.assertNotIn("_turn_budget_notice", fn_responses[0]["functionResponse"]["response"])
+
 
 if __name__ == "__main__":
     unittest.main()

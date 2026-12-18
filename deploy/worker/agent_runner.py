@@ -263,8 +263,14 @@ def call_vertex(project: str, location: str, model: str, system_prompt: str, con
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             last_err = err
+            err_body = ""
+            try:
+                err_body = err.read().decode("utf-8", errors="replace").strip()[:1000]
+            except Exception:
+                pass
+            print(f"vertex HTTP {err.code}: {err_body}", file=sys.stderr, flush=True)
             if err.code not in retryable_codes or attempt == 4:
-                raise
+                raise RuntimeError(f"vertex HTTP {err.code}: {err_body or err.reason}") from err
             delay = min(30, 2 ** (attempt + 1))
             print(f"vertex transient HTTP {err.code}; retrying in {delay}s (attempt {attempt + 1}/5)", file=sys.stderr, flush=True)
             time.sleep(delay)
@@ -543,6 +549,23 @@ def init_github_app_token() -> bool:
     return False
 
 
+def attach_turn_budget_notice(fn_responses: list, remaining: int, max_turns: int) -> None:
+    """Attach a wrap-up notice inside the last functionResponse payload without altering part count.
+
+    Vertex AI requires len(functionResponse parts) == len(functionCall parts); appending a bare text
+    part to a functionResponse turn triggers HTTP 400 Bad Request.
+    """
+    if remaining not in (8, 3) or not fn_responses:
+        return
+    last = fn_responses[-1]
+    fr = last.get("functionResponse")
+    if isinstance(fr, dict) and isinstance(fr.get("response"), dict):
+        fr["response"]["_turn_budget_notice"] = (
+            f"Only {remaining} turns remaining out of {max_turns}. "
+            "Finish verification tests, git commit, git push, and open the GitHub PR via github_pr now so your work is not lost."
+        )
+
+
 def main() -> int:
     if len(sys.argv) >= 3 and sys.argv[1] == "--scan-push":
         repo_dir = pathlib.Path(sys.argv[2]).resolve()
@@ -596,57 +619,58 @@ def main() -> int:
     final_text = ""
     turns_used = 0
     exhausted_turns = False
-    for turn in range(1, max_turns + 1):
-        turns_used = turn
-        resp = call_vertex(project, location, model, system_prompt, contents)
-        candidates = resp.get("candidates") or []
-        if not candidates:
-            final_text = "No candidate returned by Vertex AI."
-            break
-        model_content = candidates[0].get("content") or {}
-        parts = model_content.get("parts") or []
-        contents.append({"role": "model", "parts": parts})
-
-        fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
-        if not fn_calls:
-            texts = [p.get("text", "") for p in parts if p.get("text") and not p.get("thought")]
-            final_text = "\n".join(texts).strip()
-            break
-
-        # Execute independent batched tool calls concurrently (preserving deterministic order) unless
-        # multiple calls mutate the same file path.
-        can_parallel = len(fn_calls) > 1 and all(fc.get("name") in ("read_file", "run_shell", "github_pr") for fc in fn_calls)
-        if can_parallel:
-            with ThreadPoolExecutor(max_workers=min(8, len(fn_calls))) as pool:
-                futures = [pool.submit(execute_tool, fc.get("name", ""), fc.get("args") or {}, state) for fc in fn_calls]
-                fn_responses = [
-                    {"functionResponse": {"name": fc.get("name", ""), "response": fut.result()}}
-                    for fc, fut in zip(fn_calls, futures)
-                ]
-        else:
-            fn_responses = []
-            for fc in fn_calls:
-                name = fc.get("name", "")
-                args = fc.get("args") or {}
-                res = execute_tool(name, args, state)
-                fn_responses.append({"functionResponse": {"name": name, "response": res}})
-
-        remaining = max_turns - turn
-        if remaining in (8, 3):
-            fn_responses.append({
-                "text": (
-                    f"TURN BUDGET NOTICE: Only {remaining} turns remaining out of {max_turns}. "
-                    "Finish verification tests, git commit, git push, and open the GitHub PR via github_pr now so your work is not lost."
-                )
-            })
-        elif remaining == 0:
-            exhausted_turns = True
-        contents.append({"role": "user", "parts": fn_responses})
-
     status = "ok"
     err_msg = ""
+    try:
+        for turn in range(1, max_turns + 1):
+            turns_used = turn
+            resp = call_vertex(project, location, model, system_prompt, contents)
+            candidates = resp.get("candidates") or []
+            if not candidates:
+                final_text = "No candidate returned by Vertex AI."
+                break
+            model_content = candidates[0].get("content") or {}
+            parts = model_content.get("parts") or []
+            contents.append({"role": "model", "parts": parts})
+
+            fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
+            if not fn_calls:
+                texts = [p.get("text", "") for p in parts if p.get("text") and not p.get("thought")]
+                final_text = "\n".join(texts).strip()
+                break
+
+            # Execute independent batched tool calls concurrently (preserving deterministic order) unless
+            # multiple calls mutate the same file path.
+            can_parallel = len(fn_calls) > 1 and all(fc.get("name") in ("read_file", "run_shell", "github_pr") for fc in fn_calls)
+            if can_parallel:
+                with ThreadPoolExecutor(max_workers=min(8, len(fn_calls))) as pool:
+                    futures = [pool.submit(execute_tool, fc.get("name", ""), fc.get("args") or {}, state) for fc in fn_calls]
+                    fn_responses = [
+                        {"functionResponse": {"name": fc.get("name", ""), "response": fut.result()}}
+                        for fc, fut in zip(fn_calls, futures)
+                    ]
+            else:
+                fn_responses = []
+                for fc in fn_calls:
+                    name = fc.get("name", "")
+                    args = fc.get("args") or {}
+                    res = execute_tool(name, args, state)
+                    fn_responses.append({"functionResponse": {"name": name, "response": res}})
+
+            remaining = max_turns - turn
+            if remaining in (8, 3):
+                attach_turn_budget_notice(fn_responses, remaining, max_turns)
+            elif remaining == 0:
+                exhausted_turns = True
+            contents.append({"role": "user", "parts": fn_responses})
+    except Exception as exc:
+        status = "error"
+        err_msg = f"Worker failed on turn {turns_used}: {exc}"
+        final_text = err_msg
+        print(err_msg, file=sys.stderr, flush=True)
+
     files_written = sorted(set(state["files_written"]))
-    if exhausted_turns and not final_text:
+    if status == "ok" and exhausted_turns and not final_text:
         status = "incomplete"
         err_msg = f"Worker reached max_turns ({max_turns}) before completing final summary/PR (modified {len(files_written)} files)."
         final_text = err_msg
