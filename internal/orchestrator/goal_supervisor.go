@@ -162,6 +162,16 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		}
 	}
 
+	if o.wl == nil || !o.wl.EnableAutonomousGoalLoops {
+		return res, nil
+	}
+
+	const dailyAgentTurnBudgetUSD = 2.00
+	if spend, sErr := o.store.GetDailyLLMOpSpendUSD(ctx, now.UTC().Format("2006-01-02"), "agent_turn"); sErr == nil && spend >= dailyAgentTurnBudgetUSD {
+		o.log.Info("skipping background goal loops: daily agent_turn spend cap reached", "spend_usd", spend, "cap_usd", dailyAgentTurnBudgetUSD)
+		return res, nil
+	}
+
 	activeGoals, err := o.store.ListGoals(ctx, "active")
 	if err != nil {
 		return res, err
@@ -180,6 +190,9 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 	freshSignals := res.BookCommits > 0 || res.GroupDigests > 0
 	var batch []store.Goal
 	for _, g := range activeGoals {
+		if isSkippedNonTicketGoal(g) {
+			continue
+		}
 		if !g.LastWorkedAt.IsZero() {
 			cooldown := o.goalCooldown(ctx, g.ID, freshSignals)
 			if now.Sub(g.LastWorkedAt) < cooldown {
@@ -258,12 +271,25 @@ const passiveGroupDigestCursorKey = "passive_group_digest_rowid"
 // RunPassiveGroupDigestSweep reads newly observed inbound Telegram group messages past the stored rowid cursor,
 // filters out service events and trivial acknowledgments, batches substantive discussions per room into private
 
+func isSkippedNonTicketGoal(g store.Goal) bool {
+	if strings.TrimSpace(g.TicketID) != "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(g.Title))
+	return strings.HasPrefix(low, "[builder]") || strings.HasPrefix(low, "[coordinator]")
+}
+
 func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now time.Time) (worked bool, queuedApprovals int, compiledPatches int) {
 	notes := goal.Notes
 	var scoutText strings.Builder
 
+	maxTurns := 8
+	if strings.TrimSpace(goal.TicketID) == "" {
+		maxTurns = 3
+	}
+
 	// 1. Multi-turn Research & Execution Agent (gemini-4-neon HIGH + native/MCP tools), falling back to fixed Scout pass offline.
-	if findings, turns, calls, usedLoop := o.runGoalWithAgentLoop(ctx, goal, now); usedLoop {
+	if findings, turns, calls, usedLoop := o.runGoalWithAgentLoop(ctx, goal, now, maxTurns); usedLoop {
 		if findings != "" {
 			scoutText.WriteString(findings)
 			scoutText.WriteByte('\n')
@@ -292,9 +318,11 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 	}
 
 	// 3. Coordinator sub-agent (approval-gated per pilot_admin preference):
-	// if linked to an open ticket with an owner and no pending approval yet, queue a 1-tap approval to pilot_admin.
-	nextStatus := "active"
+	// Non-ticket promoted goals auto-complete after one bounded pass so they never spin indefinitely.
+	// Ticket-linked goals stay active until resolved or awaiting a human reply.
+	nextStatus := "completed"
 	if goal.TicketID != "" {
+		nextStatus = "active"
 		t, err := o.store.GetTicket(ctx, goal.TicketID)
 		if err == nil && t.Status == "resolved" {
 			nextStatus = "completed"

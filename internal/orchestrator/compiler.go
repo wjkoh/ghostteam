@@ -211,6 +211,17 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		}
 	}
 
+	seenGoalTitles := make(map[string]bool)
+	if existingGoals, gErr := o.store.ListGoals(ctx, ""); gErr == nil {
+		for _, eg := range existingGoals {
+			if eg.Status == "active" || eg.Status == "completed" {
+				if norm := normalizeGoalTitleKey(eg.Title); norm != "" {
+					seenGoalTitles[norm] = true
+				}
+			}
+		}
+	}
+
 	for _, pt := range res.PromotedTasks {
 		title := strings.TrimSpace(pt.Title)
 		if title == "" {
@@ -222,6 +233,11 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		default:
 			role = "scout"
 		}
+		fullTitle := fmt.Sprintf("[%s] %s", role, title)
+		normKey := normalizeGoalTitleKey(fullTitle)
+		if normKey != "" && seenGoalTitles[normKey] {
+			continue
+		}
 		prio := pt.Priority
 		if prio <= 0 {
 			prio = 40
@@ -231,12 +247,15 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			desc = fmt.Sprintf("Promoted from %s (%s)", sourceKind, sourceRef)
 		}
 		if _, err := o.store.UpsertGoal(ctx, store.Goal{
-			Title:       fmt.Sprintf("[%s] %s", role, title),
+			Title:       fullTitle,
 			Description: desc,
 			Priority:    prio,
 			Status:      "active",
 			OwnerUserID: ownerUserID,
 		}); err == nil {
+			if normKey != "" {
+				seenGoalTitles[normKey] = true
+			}
 			out.NewGoals++
 		}
 	}
@@ -246,6 +265,10 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		if gTitle == "" {
 			continue
 		}
+		normKey := normalizeGoalTitleKey(gTitle)
+		if normKey != "" && seenGoalTitles[normKey] {
+			continue
+		}
 		if _, err := o.store.UpsertGoal(ctx, store.Goal{
 			Title:       gTitle,
 			Description: fmt.Sprintf("Extracted from %s (%s)", sourceKind, sourceRef),
@@ -253,6 +276,9 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			Status:      "active",
 			OwnerUserID: ownerUserID,
 		}); err == nil {
+			if normKey != "" {
+				seenGoalTitles[normKey] = true
+			}
 			out.NewGoals++
 		}
 	}
@@ -282,6 +308,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		if slug == "" || title == "" {
 			continue
 		}
+		mutCtx, mutCancel := context.WithTimeout(ctx, compilerMutationTimeout)
 		citation := strings.TrimSpace(nc.Citation)
 		if citation == "" {
 			citation = fmt.Sprintf("%s %s", sourceKind, sourceRef)
@@ -303,21 +330,29 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			DraftSeed:      draftSeed,
 		}
 		if hasWriter {
-			if drafted, wErr := writer.DraftChapterMarkdown(ctx, newChapterReq); wErr == nil && strings.TrimSpace(drafted) != "" {
+			if drafted, wErr := writer.DraftChapterMarkdown(mutCtx, newChapterReq); wErr == nil && strings.TrimSpace(drafted) != "" {
 				body = strings.TrimSpace(drafted)
 			}
 		}
 		body = sanitizeMasterBookMarkdown(body, true)
 		if body == "" {
+			mutCancel()
 			continue
 		}
-		check, err := o.gate.CheckContradiction(ctx, slug, body)
+		check, err := o.gate.CheckContradiction(mutCtx, slug, body)
 		if err != nil {
-			return out, err
+			mutCancel()
+			if ctx.Err() != nil {
+				return out, err
+			}
+			o.log.Warn("compiler new_chapter contradiction check failed; continuing", "slug", slug, "err", err)
+			out.HaltedPatches++
+			continue
 		}
 		if check.Conflict {
-			_ = o.escalateConflict(ctx, config.User{DisplayName: "Compiler (" + sourceKind + ")"}, nc.TicketID, truncateRunes(body, 900), check.Reason)
+			_ = o.escalateConflict(mutCtx, config.User{DisplayName: "Compiler (" + sourceKind + ")"}, nc.TicketID, truncateRunes(body, 900), check.Reason)
 			out.HaltedPatches++
+			mutCancel()
 			continue
 		}
 		if shouldRunEditorialGate("new_chapter", nc.Risk, body, hasConflictOrSensitive) {
@@ -327,14 +362,14 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 					revReq := newChapterReq
 					revReq.DraftSeed = body
 					revReq.RevisionFeedback = feedback
-					if drafted, wErr := writer.DraftChapterMarkdown(ctx, revReq); wErr == nil && strings.TrimSpace(drafted) != "" {
+					if drafted, wErr := writer.DraftChapterMarkdown(mutCtx, revReq); wErr == nil && strings.TrimSpace(drafted) != "" {
 						clean := sanitizeMasterBookMarkdown(strings.TrimSpace(drafted), true)
 						return clean, "", clean != ""
 					}
 					return "", "", false
 				}
 			}
-			eg := o.runEditorialGate(ctx, BookAuditRequest{
+			eg := o.runEditorialGate(mutCtx, BookAuditRequest{
 				Mode:           "new_chapter",
 				Slug:           slug,
 				Title:          title,
@@ -355,6 +390,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 				if eg.Queued {
 					out.QueuedPatches++
 				}
+				mutCancel()
 				continue
 			}
 			body = eg.DraftMarkdown
@@ -364,8 +400,9 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			if strings.TrimSpace(nc.Summary) != "" {
 				commitMsg = fmt.Sprintf("ghostteam(compiler): %s", truncateRunes(strings.TrimSpace(nc.Summary), 72))
 			}
-			if cErr := creator.CreateChapter(ctx, slug, title, strings.TrimSpace(nc.ParentSlug), strings.TrimSpace(nc.PartTitle), commitMsg, body); cErr != nil {
+			if cErr := creator.CreateChapter(mutCtx, slug, title, strings.TrimSpace(nc.ParentSlug), strings.TrimSpace(nc.PartTitle), commitMsg, body); cErr != nil {
 				o.log.Warn("compiler create_chapter failed", "slug", slug, "err", cErr)
+				mutCancel()
 				continue
 			}
 			createdBriefings = append(createdBriefings, createdBriefing{
@@ -374,9 +411,9 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 				parentSlug: strings.TrimSpace(nc.ParentSlug),
 			})
 			if strings.TrimSpace(nc.TicketID) != "" {
-				_ = o.store.UpdateTicketStatus(ctx, nc.TicketID, "resolved", citation)
+				_ = o.store.UpdateTicketStatus(mutCtx, nc.TicketID, "resolved", citation)
 			}
-			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+			_, _ = o.store.RecordTrajectory(mutCtx, store.Trajectory{
 				TicketID:  nc.TicketID,
 				EventType: "compiler_created_chapter",
 				AfterText: fmt.Sprintf("%s: %s", slug, truncateRunes(nc.Summary, 400)),
@@ -392,10 +429,11 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 				if chapURL != "" {
 					msg += fmt.Sprintf("\n\n<a href=\"%s\">Open %s</a>", html.EscapeString(chapURL), html.EscapeString(title))
 				}
-				o.notifyAdminsHTML(ctx, msg)
+				o.notifyAdminsHTML(mutCtx, msg)
 			}
 			out.AutoPatched++
 		}
+		mutCancel()
 	}
 
 	var updatedThematic []string
@@ -406,6 +444,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		if chapter == "" || newText == "" {
 			continue
 		}
+		mutCtx, mutCancel := context.WithTimeout(ctx, compilerMutationTimeout)
 		citation := strings.TrimSpace(patch.Citation)
 		if citation == "" {
 			citation = fmt.Sprintf("%s %s", sourceKind, sourceRef)
@@ -416,7 +455,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		usedSurgical := false
 		if (hasSurgical || hasWriter) && strings.TrimSpace(patch.OldText) == "" {
 			if o.book != nil {
-				if rawCh, rErr := o.book.ReadChapter(ctx, chapter); rErr == nil {
+				if rawCh, rErr := o.book.ReadChapter(mutCtx, chapter); rErr == nil {
 					existingMD = extractChapterMarkdown(rawCh)
 				}
 			}
@@ -437,7 +476,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 				RelatedLinks:    out.UpdatedLinks,
 			}
 			if hasSurgical && existingMD != "" {
-				if sp, sErr := surgicalWriter.DraftSurgicalPatch(ctx, baseDraftReq); sErr == nil && strings.TrimSpace(sp.NewText) != "" {
+				if sp, sErr := surgicalWriter.DraftSurgicalPatch(mutCtx, baseDraftReq); sErr == nil && strings.TrimSpace(sp.NewText) != "" {
 					cleanNew := sanitizeMasterBookMarkdown(sp.NewText, false)
 					if oldTrim := strings.TrimSpace(sp.OldText); oldTrim != "" && strings.Contains(existingMD, oldTrim) {
 						patch.OldText = oldTrim
@@ -454,7 +493,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			if !usedSurgical && hasWriter {
 				baseDraftReq.Mode = "chapter_patch"
 				baseDraftReq.ExistingChapter = truncateRunes(existingMD, 9000)
-				if drafted, wErr := writer.DraftChapterMarkdown(ctx, baseDraftReq); wErr == nil && strings.TrimSpace(drafted) != "" {
+				if drafted, wErr := writer.DraftChapterMarkdown(mutCtx, baseDraftReq); wErr == nil && strings.TrimSpace(drafted) != "" {
 					newText = sanitizeMasterBookMarkdown(drafted, false)
 					patch.NewText = newText
 				}
@@ -465,13 +504,20 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		}
 
 		// Fail-closed contradiction check before any Master Book write or approval proposal.
-		check, err := o.gate.CheckContradiction(ctx, chapter, newText)
+		check, err := o.gate.CheckContradiction(mutCtx, chapter, newText)
 		if err != nil {
-			return out, err
+			mutCancel()
+			if ctx.Err() != nil {
+				return out, err
+			}
+			o.log.Warn("compiler patch contradiction check failed; continuing", "chapter", chapter, "err", err)
+			out.HaltedPatches++
+			continue
 		}
 		if check.Conflict {
-			_ = o.escalateConflict(ctx, config.User{DisplayName: "Compiler (" + sourceKind + ")"}, patch.TicketID, newText, check.Reason)
+			_ = o.escalateConflict(mutCtx, config.User{DisplayName: "Compiler (" + sourceKind + ")"}, patch.TicketID, newText, check.Reason)
 			out.HaltedPatches++
+			mutCancel()
 			continue
 		}
 
@@ -486,7 +532,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 					revReq := baseDraftReq
 					revReq.DraftSeed = newText
 					revReq.RevisionFeedback = feedback
-					if sp, sErr := surgicalWriter.DraftSurgicalPatch(ctx, revReq); sErr == nil && strings.TrimSpace(sp.NewText) != "" {
+					if sp, sErr := surgicalWriter.DraftSurgicalPatch(mutCtx, revReq); sErr == nil && strings.TrimSpace(sp.NewText) != "" {
 						cleanNew := sanitizeMasterBookMarkdown(sp.NewText, false)
 						oldTrim := strings.TrimSpace(sp.OldText)
 						if oldTrim != "" && !strings.Contains(existingMD, oldTrim) {
@@ -518,14 +564,14 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 					}
 					revReq.DraftSeed = newText
 					revReq.RevisionFeedback = feedback
-					if drafted, wErr := writer.DraftChapterMarkdown(ctx, revReq); wErr == nil && strings.TrimSpace(drafted) != "" {
+					if drafted, wErr := writer.DraftChapterMarkdown(mutCtx, revReq); wErr == nil && strings.TrimSpace(drafted) != "" {
 						clean := sanitizeMasterBookMarkdown(drafted, false)
 						return clean, patch.OldText, clean != ""
 					}
 					return "", "", false
 				}
 			}
-			eg := o.runEditorialGate(ctx, BookAuditRequest{
+			eg := o.runEditorialGate(mutCtx, BookAuditRequest{
 				Mode:            patchMode,
 				Slug:            chapter,
 				Title:           title,
@@ -548,6 +594,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 				if eg.Queued {
 					out.QueuedPatches++
 				}
+				mutCancel()
 				continue
 			}
 			newText = eg.DraftMarkdown
@@ -561,26 +608,29 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		// team whitelist, non-contradictory patches write directly and notify pilot_admin without gating on approval.
 		// Only unresolved contradictions or opinion conflicts escalate to the Approval Inbox.
 		if o.wl.AutoPatchMasterBook || strings.EqualFold(strings.TrimSpace(patch.Risk), "low") {
-			if err := o.applyPatchToGhostbook(ctx, patch, citation); err != nil {
+			if err := o.applyPatchToGhostbook(mutCtx, patch, citation); err != nil {
 				if errors.Is(err, ErrSurgicalPatchAlreadyApplied) {
 					o.log.Info("skipping already-applied surgical patch", "chapter", chapter)
+					mutCancel()
 					continue
 				}
 				if o.wl.AutoPatchMasterBook {
 					o.log.Warn("compiler auto-patch failed; skipping approval queue under auto_patch_master_book", "chapter", chapter, "err", err)
-					_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+					_, _ = o.store.RecordTrajectory(mutCtx, store.Trajectory{
 						TicketID:   patch.TicketID,
 						EventType:  "compiler_auto_patch_failed",
 						BeforeText: chapter,
 						AfterText:  truncateRunes(err.Error(), 300),
 						Decision:   "failed:" + chapter,
 					})
+					mutCancel()
 					continue
 				}
 				o.log.Warn("compiler auto-patch failed, queueing approval fallback", "chapter", chapter, "err", err)
 				if qErr := o.queueBookPatchApproval(ctx, patch, citation); qErr == nil {
 					out.QueuedPatches++
 				}
+				mutCancel()
 				continue
 			}
 			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
@@ -607,6 +657,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			updatedThematic = appendUniqueSlug(updatedThematic, chapter)
 			out.UpdatedLinks = appendUniqueString(out.UpdatedLinks, sectionURL)
 			out.AutoPatched++
+			mutCancel()
 			continue
 		}
 
@@ -615,6 +666,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			out.UpdatedLinks = appendUniqueString(out.UpdatedLinks, sectionURL)
 			out.QueuedPatches++
 		}
+		mutCancel()
 	}
 
 	// Pass 2C: Keep Appendix G active rolling briefing log table in sync whenever a new briefing chapter is created.
@@ -1226,4 +1278,30 @@ func (o *Orchestrator) appendBriefingToArchiveLog(ctx context.Context, slug, tit
 		}
 	}
 	_ = o.book.PatchChapter(ctx, archiveSlug, fmt.Sprintf("ghostteam(compiler): index %s in Appendix G log", slug), newRow)
+}
+
+const compilerMutationTimeout = 6 * time.Minute
+
+func normalizeGoalTitleKey(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "[") {
+		if idx := strings.Index(s, "]"); idx > 0 && idx < 20 {
+			s = strings.TrimSpace(s[idx+1:])
+		}
+	}
+	var b strings.Builder
+	prevSpace := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || (r >= 0xAC00 && r <= 0xD7A3) {
+			b.WriteRune(r)
+			prevSpace = false
+		} else if !prevSpace && b.Len() > 0 {
+			b.WriteByte(' ')
+			prevSpace = true
+		}
+	}
+	return strings.TrimSpace(b.String())
 }

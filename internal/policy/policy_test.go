@@ -329,3 +329,88 @@ func TestApprovalGatedGroupPostEnforcesAdminPreApproveAndSilentLock(t *testing.T
 		t.Fatalf("expected ErrSystemPaused while paused, got %v", err)
 	}
 }
+
+func TestAutoMeetingRecapPolicyFailClosed(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "auto_grp_policy.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	wl := &config.Whitelist{
+		TeamID:               "acme-test",
+		BotHandle:            "@acme_bot",
+		EmailAddress:         "desk@example.com",
+		GhostbookURL:         "https://book.example.com",
+		AllowedEmailDomains:  []string{"example.com"},
+		MaxProactiveDMPerDay: 1,
+		MaxTelegramChars:     200,
+		MaxEmailSummaryChars: 300,
+		SilentGroupChats: []config.SilentGroupChat{
+			{ChatID: -999101, Name: "Silent Room", Mode: config.ModeSilentObserverOnly},
+		},
+		ApprovalGatedGroups: []config.GroupChat{
+			{ChatID: -999102, Name: "Gated Only Room", Mode: config.ModeApprovalGatedPost, AutoPostMeetingRecaps: false},
+			{ChatID: -999103, Name: "Auto Debrief Room", Mode: config.ModeApprovalGatedPost, AutoPostMeetingRecaps: true},
+		},
+		Users: []config.User{
+			{TelegramID: 1, DisplayName: "Alice", Emails: []string{"alice@example.com"}, Tier: config.TierPilotAdmin, Timezone: "UTC"},
+		},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	eng := New(wl, st)
+	ctx := context.Background()
+
+	// 1. Silent group stays hard-blocked even when AutoMeetingRecap=true.
+	if _, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:           -999101,
+		Kind:             KindGroupRecap,
+		Text:             "Never silent",
+		AutoMeetingRecap: true,
+	}); !errors.Is(err, ErrSilentGroupWriteBlocked) {
+		t.Fatalf("expected ErrSilentGroupWriteBlocked, got %v", err)
+	}
+
+	// 2. Non-opted-in approval group stays blocked without AdminPreApprove.
+	if _, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:           -999102,
+		Kind:             KindGroupRecap,
+		Text:             "Needs approval",
+		AutoMeetingRecap: true,
+	}); !errors.Is(err, ErrGroupApprovalRequired) {
+		t.Fatalf("expected ErrGroupApprovalRequired for non-opted-in group, got %v", err)
+	}
+
+	// 3. Opted-in group allows KindGroupRecap with AutoMeetingRecap=true, but still rejects other kinds.
+	dec, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:           -999103,
+		Kind:             KindGroupRecap,
+		Text:             "<b>Meeting Debrief</b>\n• Milestone confirmed.",
+		ParseMode:        "HTML",
+		AutoMeetingRecap: true,
+	})
+	if err != nil || !dec.Allow || dec.Reason != "auto_meeting_group_recap" {
+		t.Fatalf("expected auto_meeting_group_recap allowed, got dec=%+v err=%v", dec, err)
+	}
+	if _, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:           -999103,
+		Kind:             KindProactiveQuestion,
+		Text:             "Not a recap",
+		AutoMeetingRecap: true,
+	}); !errors.Is(err, ErrGroupApprovalRequired) {
+		t.Fatalf("expected ErrGroupApprovalRequired for non-recap kind, got %v", err)
+	}
+
+	// 4. Global /pause blocks auto meeting recaps fail-closed.
+	_ = st.SetPaused(ctx, true, "test_pause")
+	if _, err := eng.CheckTelegramSend(ctx, TelegramRequest{
+		ChatID:           -999103,
+		Kind:             KindGroupRecap,
+		Text:             "Paused recap",
+		AutoMeetingRecap: true,
+	}); !errors.Is(err, ErrSystemPaused) {
+		t.Fatalf("expected ErrSystemPaused while paused, got %v", err)
+	}
+}

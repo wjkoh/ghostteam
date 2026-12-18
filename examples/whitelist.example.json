@@ -10,6 +10,8 @@
   "max_telegram_chars": 200,
   "max_email_summary_chars": 300,
   "daily_enrichment_budget_usd": 15.0,
+  "enable_autonomous_goal_loops": false,
+  "self_improve_require_approval": true,
   "domain_invariants": [
     {
       "id": "security_auth",

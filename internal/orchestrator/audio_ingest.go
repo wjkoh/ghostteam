@@ -768,6 +768,7 @@ func (o *Orchestrator) finalizeMeetingArtifact(ctx context.Context, art store.Me
 			}
 			o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+art.BotID,
 				art.Title, art.Participants, truncateRunes(recap+"\n"+art.Transcript, 3000), shareLink)
+			o.SendMeetingDebriefEmails(ctx, art, recap, "", shareLink)
 		}
 	}
 	return nil

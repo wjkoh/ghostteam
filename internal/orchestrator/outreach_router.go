@@ -266,6 +266,11 @@ func (o *Orchestrator) QueueGroupRecapApproval(ctx context.Context, sourceKind, 
 	if paused, err := o.store.IsPaused(ctx); err != nil || paused {
 		return ""
 	}
+	if sourceRef != "" {
+		if sentAt, ok, _ := o.store.GetRuntimeValue(ctx, "group_recap_sent:"+sourceRef); ok && strings.TrimSpace(sentAt) != "" {
+			return ""
+		}
+	}
 	if hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "group_post", sourceRef); hasPending {
 		return ""
 	}
@@ -278,6 +283,37 @@ func (o *Orchestrator) QueueGroupRecapApproval(ctx context.Context, sourceKind, 
 	if !ok {
 		return ""
 	}
+
+	body := truncateRunes(strings.TrimSpace(routed.Message), o.groupRecapLimit())
+
+	// Auto-post completed team meeting recaps directly to groups explicitly opted-in via auto_post_meeting_recaps,
+	// still strictly enforced through internal/policy.Engine (never bypassing silent_observer_only or /pause).
+	if sourceKind == "meeting_recap" && grp.AutoPostMeetingRecaps && o.tg != nil {
+		dec, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID:           grp.ChatID,
+			Kind:             policy.KindGroupRecap,
+			Text:             body,
+			ParseMode:        "HTML",
+			AutoMeetingRecap: true,
+		}, nil)
+		if err == nil && dec.Allow {
+			if sourceRef != "" {
+				_ = o.store.SetRuntimeValue(ctx, "group_recap_sent:"+sourceRef, time.Now().UTC().Format(time.RFC3339))
+			}
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				TicketID:   sourceRef,
+				ActorID:    grp.ChatID,
+				EventType:  "group_post_auto_sent",
+				BeforeText: title,
+				AfterText:  fmt.Sprintf("group=%s rationale=%s", grp.Name, truncateRunes(routed.Rationale, 200)),
+				Decision:   "auto_sent",
+			})
+			o.notifyAdminsInfo(ctx, fmt.Sprintf("[Auto-Posted Meeting Debrief -> %s] %s", grp.Name, truncateRunes(title, 120)))
+			return "auto:" + sourceRef
+		}
+		o.log.Warn("auto meeting group recap send failed; falling back to approval queue", "group", grp.Name, "err", err)
+	}
+
 	impScore, impOK := o.checkOutreachImportance(ctx, "group_post", grp.Name+" ("+grp.Audience+")", "", title, summary+"\n"+routed.Message)
 	if !impOK {
 		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
@@ -302,7 +338,7 @@ func (o *Orchestrator) QueueGroupRecapApproval(ctx context.Context, sourceKind, 
 		Kind:         "group_post",
 		TargetUserID: grp.ChatID,
 		TicketID:     sourceRef,
-		Body:         truncateRunes(strings.TrimSpace(routed.Message), o.groupRecapLimit()),
+		Body:         body,
 		MetadataJSON: string(metaBytes),
 	})
 	if err != nil {

@@ -35,42 +35,44 @@ const (
 )
 
 type Whitelist struct {
-	TeamID                      string             `json:"team_id"`
-	BotHandle                   string             `json:"bot_handle"`
-	EmailAddress                string             `json:"email_address"`
-	GhostbookURL                string             `json:"ghostbook_url"`
-	AllowedEmailDomains         []string           `json:"allowed_email_domains"`
-	MaxProactiveDMPerDay        int                `json:"max_proactive_dm_per_user_per_day"`
-	MaxTelegramChars            int                `json:"max_telegram_chars"`
-	MaxDirectReplyChars         int                `json:"max_direct_reply_chars,omitempty"`
-	MaxEmailSummaryChars        int                `json:"max_email_summary_chars"`
-	DailyEnrichmentBudget       float64            `json:"daily_enrichment_budget_usd"`
-	OutreachImportanceThreshold float64            `json:"outreach_importance_threshold,omitempty"`
-	AutoPatchMasterBook         bool               `json:"auto_patch_master_book,omitempty"`
-	AutoSendWorkingLevelDMs     bool               `json:"auto_send_working_level_dms,omitempty"`
-	GroupOnlyOutreach           bool               `json:"group_only_outreach,omitempty"`
-	UnscheduledAudioMode        string             `json:"unscheduled_audio_mode,omitempty"`
-	EditorialPersonaGateMode    string             `json:"editorial_persona_gate_mode,omitempty"`
-	SelfImproveRepos            []string           `json:"self_improve_repos,omitempty"`
-	SelfImproveIntervalHours    int                `json:"self_improve_interval_hours,omitempty"`
-	SelfImproveMaxPRsPerDay     int                `json:"self_improve_max_prs_per_day,omitempty"`
-	SelfImproveMinScore         float64            `json:"self_improve_min_score,omitempty"`
-	SelfImproveRequireApproval  bool               `json:"self_improve_require_approval,omitempty"`
-	PRCommitAuthor              string             `json:"pr_commit_author,omitempty"`
-	PRCoAuthor                  string             `json:"pr_co_author,omitempty"`
-	PRReviewers                 []string           `json:"pr_reviewers,omitempty"`
-	PRGeminiCodeAssist          bool               `json:"pr_gemini_code_assist,omitempty"`
-	DomainInvariants            []DomainInvariant  `json:"domain_invariants,omitempty"`
-	SilentGroupChats            []SilentGroupChat  `json:"silent_group_chats"`
-	ApprovalGatedGroups         []GroupChat        `json:"approval_gated_groups,omitempty"`
-	MCPServers                  []mcp.ServerConfig `json:"mcp_servers,omitempty"`
-	Users                       []User             `json:"users"`
-	InitialGaps                 []GapSeed          `json:"initial_gaps"`
-	usersByTelegramID           map[int64]User
-	usersByEmail                map[string]User
-	silentChatsByID             map[int64]SilentGroupChat
-	approvalGroupsByID          map[int64]GroupChat
-	allowedDomainsIndex         map[string]struct{}
+	TeamID                       string             `json:"team_id"`
+	BotHandle                    string             `json:"bot_handle"`
+	EmailAddress                 string             `json:"email_address"`
+	GhostbookURL                 string             `json:"ghostbook_url"`
+	AllowedEmailDomains          []string           `json:"allowed_email_domains"`
+	MaxProactiveDMPerDay         int                `json:"max_proactive_dm_per_user_per_day"`
+	MaxTelegramChars             int                `json:"max_telegram_chars"`
+	MaxDirectReplyChars          int                `json:"max_direct_reply_chars,omitempty"`
+	MaxEmailSummaryChars         int                `json:"max_email_summary_chars"`
+	DailyEnrichmentBudget        float64            `json:"daily_enrichment_budget_usd"`
+	OutreachImportanceThreshold  float64            `json:"outreach_importance_threshold,omitempty"`
+	AutoPatchMasterBook          bool               `json:"auto_patch_master_book,omitempty"`
+	AutoSendWorkingLevelDMs      bool               `json:"auto_send_working_level_dms,omitempty"`
+	AutoSendMeetingDebriefEmails bool               `json:"auto_send_meeting_debrief_emails,omitempty"`
+	GroupOnlyOutreach            bool               `json:"group_only_outreach,omitempty"`
+	EnableAutonomousGoalLoops    bool               `json:"enable_autonomous_goal_loops,omitempty"`
+	UnscheduledAudioMode         string             `json:"unscheduled_audio_mode,omitempty"`
+	EditorialPersonaGateMode     string             `json:"editorial_persona_gate_mode,omitempty"`
+	SelfImproveRepos             []string           `json:"self_improve_repos,omitempty"`
+	SelfImproveIntervalHours     int                `json:"self_improve_interval_hours,omitempty"`
+	SelfImproveMaxPRsPerDay      int                `json:"self_improve_max_prs_per_day,omitempty"`
+	SelfImproveMinScore          float64            `json:"self_improve_min_score,omitempty"`
+	SelfImproveRequireApproval   bool               `json:"self_improve_require_approval,omitempty"`
+	PRCommitAuthor               string             `json:"pr_commit_author,omitempty"`
+	PRCoAuthor                   string             `json:"pr_co_author,omitempty"`
+	PRReviewers                  []string           `json:"pr_reviewers,omitempty"`
+	PRGeminiCodeAssist           bool               `json:"pr_gemini_code_assist,omitempty"`
+	DomainInvariants             []DomainInvariant  `json:"domain_invariants,omitempty"`
+	SilentGroupChats             []SilentGroupChat  `json:"silent_group_chats"`
+	ApprovalGatedGroups          []GroupChat        `json:"approval_gated_groups,omitempty"`
+	MCPServers                   []mcp.ServerConfig `json:"mcp_servers,omitempty"`
+	Users                        []User             `json:"users"`
+	InitialGaps                  []GapSeed          `json:"initial_gaps"`
+	usersByTelegramID            map[int64]User
+	usersByEmail                 map[string]User
+	silentChatsByID              map[int64]SilentGroupChat
+	approvalGroupsByID           map[int64]GroupChat
+	allowedDomainsIndex          map[string]struct{}
 }
 
 // DomainInvariant defines an organization-specific architectural, regulatory, or policy guardrail
@@ -88,12 +90,14 @@ type SilentGroupChat struct {
 	Mode   string `json:"mode"`
 }
 
-// GroupChat configures a Telegram group where GhostTeam may post ONLY after explicit pilot_admin approval.
+// GroupChat configures a Telegram group where GhostTeam may post ONLY after explicit pilot_admin approval
+// unless AutoPostMeetingRecaps is explicitly enabled for completed team meeting debriefs.
 type GroupChat struct {
-	ChatID   int64  `json:"chat_id"`
-	Name     string `json:"name"`
-	Mode     string `json:"mode"`
-	Audience string `json:"audience,omitempty"`
+	ChatID                int64  `json:"chat_id"`
+	Name                  string `json:"name"`
+	Mode                  string `json:"mode"`
+	Audience              string `json:"audience,omitempty"`
+	AutoPostMeetingRecaps bool   `json:"auto_post_meeting_recaps,omitempty"`
 }
 
 type User struct {

@@ -478,3 +478,52 @@ func TestReconcileUncompiledMeetingsRecoversTimedOutMeetingAndSkipsPersonal(t *t
 		t.Fatal("personal uploader_only meeting must NOT be compiled by ReconcileUncompiledMeetings")
 	}
 }
+
+func TestEditorialGateRound2HighScoreAutoPassesWithoutVeto(t *testing.T) {
+	comp := &fakeEditorialCompiler{
+		drafts: []string{"# Briefing: Dec 17 Sync\n\nRevised concise summary."},
+	}
+	rev := &fakeEditorialReviewer{
+		outcomes: []persona.Outcome{
+			{
+				Decision:        persona.DecisionRequestFix,
+				QuorumLabel:     "1-of-2 Approved: Fixable Issues",
+				MinScore:        0.82,
+				AvgScore:        0.88,
+				FixInstructions: "Clarify QP threshold wording.",
+				Votes: []persona.Vote{
+					{PersonaID: "fact_confidentiality", DisplayName: "Fact and Confidentiality", Score: 0.82, Verdict: "request_changes", Findings: "Minor wording ambiguity."},
+					{PersonaID: "editor_continuity", DisplayName: "Editor and Continuity", Score: 0.94, Verdict: "approve", Findings: "Clean."},
+				},
+			},
+			{
+				Decision:    persona.DecisionReject,
+				QuorumLabel: "1-of-2 Approved: Rejected After Fix Rounds",
+				MinScore:    0.90,
+				AvgScore:    0.92,
+				HardVetoed:  false,
+				Votes: []persona.Vote{
+					{PersonaID: "fact_confidentiality", DisplayName: "Fact and Confidentiality", Score: 0.90, Verdict: "request_changes", Findings: "Minor cosmetic phrasing nit."},
+					{PersonaID: "editor_continuity", DisplayName: "Editor and Continuity", Score: 0.94, Verdict: "approve", Findings: "Publication ready."},
+				},
+			},
+		},
+	}
+	orch, st, _ := newEditorialTestHarness(t, config.EditorialGateEnforce, comp, rev)
+
+	res := orch.runEditorialGate(context.Background(), BookAuditRequest{
+		Mode:          "new_chapter",
+		Slug:          "briefing-2026-12-17-high-score-pass",
+		Title:         "Briefing: Dec 17 Sync",
+		DraftMarkdown: "# Briefing: Dec 17 Sync\n\nInitial summary.",
+	}, "Sync", "", 10001, func(string) (string, string, bool) {
+		return "# Briefing: Dec 17 Sync\n\nRevised concise summary.", "", true
+	})
+	if !res.Proceed || res.Halted || res.Queued {
+		t.Fatalf("expected Round 2 min_score >= 0.90 without veto to auto-pass, got %+v", res)
+	}
+	pending, _ := st.ListApprovals(context.Background(), "pending", 10)
+	if len(pending) != 0 {
+		t.Fatalf("expected zero approval cards queued for Round 2 0.90+ non-veto pass, got %+v", pending)
+	}
+}

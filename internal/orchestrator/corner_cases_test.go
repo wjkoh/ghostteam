@@ -876,3 +876,250 @@ func TestBookGuardianDrainsBurstOfSevenCommitsWithoutSkipping(t *testing.T) {
 		t.Fatalf("tick 3 expected 0 commits, got %+v err=%v", res3, err)
 	}
 }
+
+type countingAgentLoop struct {
+	calls        int
+	lastMaxTurns int
+}
+
+func (c *countingAgentLoop) RunAgentLoop(_ context.Context, req AgentLoopRequest) (AgentLoopResult, error) {
+	c.calls++
+	c.lastMaxTurns = req.MaxTurns
+	return AgentLoopResult{Text: "Verified findings", TurnsUsed: 1}, nil
+}
+
+func TestSupervisorDefaultEventDrivenSkipsGoalSpinning(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	if wl.EnableAutonomousGoalLoops {
+		t.Fatal("example whitelist must default enable_autonomous_goal_loops to false")
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "event_driven.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	loop := &countingAgentLoop{}
+
+	ctx := context.Background()
+	_, _ = st.UpsertGoal(ctx, store.Goal{ID: "goal_promoted_1", Title: "[scout] Audit settlement docs", Status: "active", Priority: 20})
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, AgentLoop: loop})
+
+	res, err := orch.RunSupervisorTick(ctx, time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("RunSupervisorTick: %v", err)
+	}
+	if res.GoalsWorked != 0 || loop.calls != 0 {
+		t.Fatalf("default event-driven mode must skip goal loops, got res=%+v loopCalls=%d", res, loop.calls)
+	}
+}
+
+func TestOptInGoalLoopAutoCompletesSinglePassSkipsBuilderAndEnforcesBudget(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.EnableAutonomousGoalLoops = true
+	st, err := store.Open(filepath.Join(t.TempDir(), "optin_goal.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	loop := &countingAgentLoop{}
+	ctx := context.Background()
+	now := time.Date(2026, 12, 18, 18, 0, 0, 0, time.UTC)
+
+	_, _ = st.UpsertGoal(ctx, store.Goal{ID: "goal_b1", Title: "[builder] Refactor worker", Status: "active", Priority: 10})
+	_, _ = st.UpsertGoal(ctx, store.Goal{ID: "goal_s1", Title: "[scout] Check MAS filing", Status: "active", Priority: 20})
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, AgentLoop: loop})
+
+	res, err := orch.RunSupervisorTick(ctx, now)
+	if err != nil {
+		t.Fatalf("RunSupervisorTick: %v", err)
+	}
+	if res.GoalsWorked != 1 || loop.calls != 1 || loop.lastMaxTurns != 3 {
+		t.Fatalf("expected 1 scout goal worked with maxTurns=3 (builder skipped), got res=%+v calls=%d maxTurns=%d", res, loop.calls, loop.lastMaxTurns)
+	}
+	goals, _ := st.ListGoals(ctx, "")
+	for _, g := range goals {
+		if g.ID == "goal_s1" && g.Status != "completed" {
+			t.Fatalf("expected non-ticket scout goal auto-completed after single pass, got %s", g.Status)
+		}
+		if g.ID == "goal_b1" && g.Status != "active" {
+			t.Fatalf("expected skipped builder goal untouched, got %s", g.Status)
+		}
+	}
+
+	// Recording >= $2.00 daily agent_turn spend halts further background loops.
+	_ = st.RecordLLMUsage(ctx, now, "agent_turn", "gemini-4-neon", 2_000_000, 100_000, 0, true)
+	_, _ = st.UpsertGoal(ctx, store.Goal{ID: "goal_s2", Title: "[scout] Another research task", Status: "active", Priority: 15})
+	res2, err := orch.RunSupervisorTick(ctx, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("RunSupervisorTick over cap: %v", err)
+	}
+	if res2.GoalsWorked != 0 || loop.calls != 1 {
+		t.Fatalf("expected $2.00 daily cap to halt further agent_turn loops, got res=%+v calls=%d", res2, loop.calls)
+	}
+}
+
+func TestCompilerDeduplicatesPromotedGoals(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "dedup_goals.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	comp := &fakeCompiler{
+		res: CompilationResult{
+			PromotedTasks: []PromotedTask{
+				{Role: "scout", Title: "Verify Acme Onboarding Flow!", Priority: 30},
+			},
+		},
+	}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, Compiler: comp})
+	ctx := context.Background()
+
+	out1, err := orch.CompileAndApply(ctx, "meeting", "m1", 10001, "Sync 1", "Summary 1")
+	if err != nil || out1.NewGoals != 1 {
+		t.Fatalf("first compile expected 1 new goal, got %+v err=%v", out1, err)
+	}
+	// Second compile with slightly different role/punctuation must deduplicate.
+	comp.res.PromotedTasks = []PromotedTask{
+		{Role: "builder", Title: "verify acme onboarding flow", Priority: 20},
+	}
+	out2, err := orch.CompileAndApply(ctx, "meeting", "m2", 10001, "Sync 2", "Summary 2")
+	if err != nil || out2.NewGoals != 0 {
+		t.Fatalf("second compile expected 0 duplicate goals, got %+v err=%v", out2, err)
+	}
+	goals, _ := st.ListGoals(ctx, "")
+	if len(goals) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated goal row, got %d", len(goals))
+	}
+}
+
+func TestAutoMeetingDebriefGroupAndParticipantEmails(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.AutoSendMeetingDebriefEmails = true
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{
+			ChatID:                -99021,
+			Name:                  "Acme Working Group",
+			Mode:                  config.ModeApprovalGatedPost,
+			Audience:              "Core team debriefs for Alice Smith and Bob Jones",
+			AutoPostMeetingRecaps: true,
+		},
+	}
+	// Give Bob two email aliases to verify user-level deduplication.
+	for i := range wl.Users {
+		if wl.Users[i].TelegramID == 10002 {
+			wl.Users[i].Emails = []string{"bob@example.com", "robert.jones@example.com"}
+		}
+		if wl.Users[i].TelegramID == 10004 {
+			wl.Users[i].Emails = []string{"observer@example.com"}
+		}
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "debrief_auto.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	mail := &fakeMail{pol: pol}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, Email: mail})
+	ctx := context.Background()
+
+	_ = st.UpsertMeeting(ctx, store.Meeting{
+		UID:            "mtg_uid_1",
+		Summary:        "Acme Committee Bi-Weekly",
+		OrganizerEmail: "alice@example.com",
+		Attendees: []string{
+			"alice@example.com",
+			"bob@example.com",
+			"robert.jones@example.com",
+			"observer@example.com",
+			"guest@external.org",
+			"desk@example.com",
+		},
+		Status: "scheduled",
+		BotID:  "bot_committee_1",
+	})
+	_, _ = st.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:        "bot_committee_1",
+		MeetingUID:   "mtg_uid_1",
+		Title:        "Acme Committee Bi-Weekly",
+		Participants: []string{"Alice Smith", "Bob Jones"},
+		Summary:      "<b>Acme Committee Bi-Weekly</b>\n• Confirmed April 1 MVP launch.",
+		Transcript:   "Alice: MVP launches April 1.",
+		Visibility:   "attendees_only",
+	})
+
+	grpRes, sentCount, err := orch.DeliverMeetingDebrief(ctx, "bot_committee_1", []string{"https://book.example.com/chapters/briefing-1"})
+	if err != nil {
+		t.Fatalf("DeliverMeetingDebrief: %v", err)
+	}
+	if !strings.HasPrefix(grpRes, "auto:") {
+		t.Fatalf("expected auto-posted group recap result, got %q", grpRes)
+	}
+	if sentCount != 2 {
+		t.Fatalf("expected exactly 2 whitelisted internal emails (Alice + deduplicated Bob; observer blocked, guest drafted, bot skipped), got %d sent=%+v", sentCount, mail.sent)
+	}
+	// Verify Telegram group received direct post without pending group_post approval.
+	groupSent := 0
+	for _, m := range tg.sent {
+		if m.ChatID == -99021 {
+			groupSent++
+		}
+	}
+	if groupSent != 1 {
+		t.Fatalf("expected 1 auto-posted Telegram group message to -99021, got %d", groupSent)
+	}
+	// Verify guest@external.org was NOT emailed directly (DraftOnly).
+	for _, em := range mail.sent {
+		if em.To == "guest@external.org" || em.To == "observer@example.com" || em.To == "desk@example.com" {
+			t.Fatalf("unexpected direct email to %q", em.To)
+		}
+		if strings.Contains(em.Body, "<b>") {
+			t.Fatalf("expected HTML tags stripped from debrief email body, got %q", em.Body)
+		}
+		if !strings.Contains(em.Body, "https://book.example.com/chapters/briefing-1") {
+			t.Fatalf("expected Master Book link in debrief email body, got %q", em.Body)
+		}
+	}
+
+	// Second invocation must be idempotent (zero duplicate group posts or duplicate emails).
+	grpRes2, sentCount2, err := orch.DeliverMeetingDebrief(ctx, "bot_committee_1", []string{"https://book.example.com/chapters/briefing-1"})
+	if err != nil || grpRes2 != "" || sentCount2 != 0 {
+		t.Fatalf("expected idempotent retry with 0 new sends, got grp=%q emails=%d err=%v", grpRes2, sentCount2, err)
+	}
+
+	// Personal uploader_only meeting must fail closed with zero group posts and zero emails.
+	_, _ = st.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:          "bot_private_1",
+		Title:          "Personal Sync",
+		Summary:        "Private notes",
+		AttendeeEmails: []string{"alice@example.com"},
+		Visibility:     "uploader_only",
+	})
+	if _, _, err := orch.DeliverMeetingDebrief(ctx, "bot_private_1", nil); err == nil {
+		t.Fatal("expected uploader_only meeting debrief broadcast to fail closed")
+	}
+}

@@ -34,12 +34,13 @@ const (
 )
 
 type TelegramRequest struct {
-	ChatID          int64
-	Kind            OutboundKind
-	Text            string
-	ParseMode       string
-	AdminPreApprove bool
-	Now             time.Time
+	ChatID           int64
+	Kind             OutboundKind
+	Text             string
+	ParseMode        string
+	AdminPreApprove  bool
+	AutoMeetingRecap bool
+	Now              time.Time
 }
 
 type EmailAttachment struct {
@@ -91,7 +92,8 @@ func (e *Engine) CheckTelegramSend(ctx context.Context, req TelegramRequest) (De
 		if paused {
 			return Decision{Reason: "paused"}, ErrSystemPaused
 		}
-		if req.Kind != KindGroupRecap || !req.AdminPreApprove {
+		autoAllowed := req.AutoMeetingRecap && grp.AutoPostMeetingRecaps
+		if req.Kind != KindGroupRecap || (!req.AdminPreApprove && !autoAllowed) {
 			return Decision{Reason: "group_approval_required"}, ErrGroupApprovalRequired
 		}
 		limit := e.wl.MaxDirectReplyChars
@@ -104,7 +106,11 @@ func (e *Engine) CheckTelegramSend(ctx context.Context, req TelegramRequest) (De
 		if utf8.RuneCountInString(req.Text) > limit {
 			return Decision{Reason: "telegram_char_limit"}, ErrMessageTooLong
 		}
-		return Decision{Allow: true, Reason: "admin_approved_group_recap"}, nil
+		reason := "admin_approved_group_recap"
+		if !req.AdminPreApprove && autoAllowed {
+			reason = "auto_meeting_group_recap"
+		}
+		return Decision{Allow: true, Reason: reason}, nil
 	}
 
 	user, ok := e.wl.LookupUser(req.ChatID)

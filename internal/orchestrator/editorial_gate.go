@@ -157,14 +157,19 @@ func (o *Orchestrator) runEditorialGate(
 				})
 				return editorialGateResult{Proceed: false, Halted: true, Queued: queued}
 			}
-			if outcome2.Decision == persona.DecisionApprove {
+			if outcome2.Decision == persona.DecisionApprove ||
+				(!outcome2.HardVetoed && !outcome2.NeedsHumanDecision && outcome2.MinScore >= 0.90) {
+				decisionTag := "revised_and_passed:round_2"
+				if outcome2.Decision != persona.DecisionApprove {
+					decisionTag = "revised_and_passed:round_2_high_score"
+				}
 				_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 					ActorID:    ownerUserID,
 					TicketID:   ticketID,
 					EventType:  "editorial_gate_revised",
 					BeforeText: fmt.Sprintf("%s (%s)", req.Slug, req.Mode),
 					AfterText:  formatEditorialAuditLog(outcome2, 2),
-					Decision:   "revised_and_passed:round_2",
+					Decision:   decisionTag,
 				})
 				return editorialGateResult{
 					DraftMarkdown: revisedMD,
@@ -225,7 +230,7 @@ func (o *Orchestrator) escalateEditorialHaltedDraft(
 		Citation: citation,
 		OldText:  strings.TrimSpace(req.OldText),
 		NewText:  strings.TrimSpace(req.DraftMarkdown),
-		Summary:  fmt.Sprintf("Editorial gate review needed: %s", truncateRunes(auditReason, 180)),
+		Summary:  fmt.Sprintf("Editorial gate review needed: %s", truncateRunes(auditReason, 320)),
 		TicketID: strings.TrimSpace(ticketID),
 	})
 	body := fmt.Sprintf("Chapter %s (%s): Blind editorial gate halted autonomous write.\n\nAuditor Findings:\n%s\n\nSource: %s",
@@ -248,9 +253,9 @@ func formatEditorialAuditLog(outcome persona.Outcome, round int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Round %d %s, min %.2f, avg %.2f", round, outcome.QuorumLabel, outcome.MinScore, outcome.AvgScore)
 	for _, v := range outcome.Votes {
-		fmt.Fprintf(&b, "\n- %s %.2f %s: %s", v.DisplayName, v.Score, v.Verdict, truncateRunes(strings.TrimSpace(v.Findings), 180))
+		fmt.Fprintf(&b, "\n- %s %.2f %s: %s", v.DisplayName, v.Score, v.Verdict, truncateRunes(strings.TrimSpace(v.Findings), 500))
 		if strings.TrimSpace(v.FixSuggestions) != "" {
-			fmt.Fprintf(&b, " Fix: %s", truncateRunes(strings.TrimSpace(v.FixSuggestions), 140))
+			fmt.Fprintf(&b, " Fix: %s", truncateRunes(strings.TrimSpace(v.FixSuggestions), 400))
 		}
 	}
 	return strings.TrimSpace(b.String())

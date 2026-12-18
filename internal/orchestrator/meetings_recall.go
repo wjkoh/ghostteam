@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/calendar"
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
+	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/recall"
 	"github.com/wjkoh/ghostteam/internal/store"
 )
@@ -367,7 +370,203 @@ func (o *Orchestrator) compileAndRouteMeetingArtifact(ctx context.Context, art s
 		art.Title, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 1600), shareLink, art.Participants)
 	o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+art.BotID,
 		art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)
+	o.SendMeetingDebriefEmails(ctx, art, recap, chapterLinksNote, shareLink)
 	return cRes.AutoPatched + cRes.QueuedPatches
+}
+
+var (
+	anchorTagRE = regexp.MustCompile(`(?is)<a\s+href="([^"]+)"[^>]*>(.*?)</a>`)
+	htmlTagRE   = regexp.MustCompile(`(?s)<[^>]+>`)
+)
+
+func stripTelegramHTMLForEmail(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = anchorTagRE.ReplaceAllStringFunc(s, func(match string) string {
+		parts := anchorTagRE.FindStringSubmatch(match)
+		if len(parts) != 3 {
+			return match
+		}
+		href := strings.TrimSpace(html.UnescapeString(parts[1]))
+		label := strings.TrimSpace(html.UnescapeString(htmlTagRE.ReplaceAllString(parts[2], "")))
+		if label == "" || strings.EqualFold(label, href) {
+			return href
+		}
+		return label + ": " + href
+	})
+	s = htmlTagRE.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+	return strings.TrimSpace(s)
+}
+
+func (o *Orchestrator) collectMeetingAttendeeEmails(ctx context.Context, art store.MeetingArtifact) []string {
+	var rawEmails []string
+	rawEmails = append(rawEmails, art.AttendeeEmails...)
+	if strings.TrimSpace(art.MeetingUID) != "" && o.store != nil {
+		if mtg, err := o.store.GetMeeting(ctx, art.MeetingUID); err == nil {
+			rawEmails = append(rawEmails, mtg.Attendees...)
+			if strings.TrimSpace(mtg.OrganizerEmail) != "" {
+				rawEmails = append(rawEmails, mtg.OrganizerEmail)
+			}
+		}
+	}
+
+	botEmail := ""
+	if o.wl != nil {
+		botEmail = strings.ToLower(strings.TrimSpace(o.wl.EmailAddress))
+	}
+	seenEmail := make(map[string]bool)
+	seenUserID := make(map[int64]bool)
+	var out []string
+	for _, raw := range rawEmails {
+		addr := strings.ToLower(strings.TrimSpace(raw))
+		if addr == "" || !strings.Contains(addr, "@") || addr == botEmail {
+			continue
+		}
+		if seenEmail[addr] {
+			continue
+		}
+		if o.wl != nil {
+			if u, ok := o.wl.LookupEmail(addr); ok && u.TelegramID != 0 {
+				if seenUserID[u.TelegramID] {
+					seenEmail[addr] = true
+					continue
+				}
+				seenUserID[u.TelegramID] = true
+			}
+		}
+		seenEmail[addr] = true
+		out = append(out, addr)
+	}
+	return out
+}
+
+// SendMeetingDebriefEmails delivers plain-text meeting debriefs to meeting participants strictly through
+// internal/policy.Engine: whitelisted internal attendees receive direct emails, never_dm_observer_only
+// users are hard-blocked, and external or unlisted attendees fail closed into email_draft approvals.
+// Personal uploader_only audio artifacts never trigger participant emails.
+func (o *Orchestrator) SendMeetingDebriefEmails(ctx context.Context, art store.MeetingArtifact, recap, chapterLinksNote, shareLink string) int {
+	if o.wl == nil || !o.wl.AutoSendMeetingDebriefEmails || o.mail == nil {
+		return 0
+	}
+	if strings.EqualFold(strings.TrimSpace(art.Visibility), "uploader_only") {
+		return 0
+	}
+	if paused, err := o.store.IsPaused(ctx); err != nil || paused {
+		return 0
+	}
+	recipients := o.collectMeetingAttendeeEmails(ctx, art)
+	if len(recipients) == 0 {
+		return 0
+	}
+
+	title := strings.TrimSpace(art.Title)
+	if title == "" {
+		title = "Team Meeting"
+	}
+	eventTime := art.CreatedAt
+	if eventTime.IsZero() {
+		eventTime = time.Now().UTC()
+	}
+	subject := fmt.Sprintf("[Meeting Debrief] %s (%s)", title, eventTime.UTC().Format("2006-01-02"))
+
+	cleanRecap := stripTelegramHTMLForEmail(recap)
+	if cleanRecap == "" {
+		cleanRecap = "Meeting recap recorded."
+	}
+	var body strings.Builder
+	body.WriteString(cleanRecap)
+	if links := strings.TrimSpace(chapterLinksNote); links != "" {
+		if !strings.Contains(cleanRecap, shareLink) || shareLink == "" {
+			body.WriteString("\n\n")
+			body.WriteString(links)
+		}
+	} else if strings.TrimSpace(shareLink) != "" && !strings.Contains(cleanRecap, shareLink) {
+		body.WriteString("\n\nMaster Book: ")
+		body.WriteString(strings.TrimSpace(shareLink))
+	}
+	body.WriteString("\n\nSent automatically by GhostTeam.")
+	emailBody := strings.TrimSpace(body.String())
+
+	sentCount := 0
+	for _, addr := range recipients {
+		stateKey := fmt.Sprintf("meeting_debrief_email:%s:%s", art.BotID, addr)
+		if prev, ok, _ := o.store.GetRuntimeValue(ctx, stateKey); ok && strings.TrimSpace(prev) != "" {
+			continue
+		}
+		dec, err := o.mail.SendReply(ctx, policy.EmailRequest{
+			To:      addr,
+			Subject: subject,
+			Body:    emailBody,
+			Summary: false,
+		})
+		if err != nil {
+			o.log.Warn("meeting debrief email blocked or failed", "bot_id", art.BotID, "to", addr, "err", err)
+			continue
+		}
+		if dec.Allow {
+			_ = o.store.SetRuntimeValue(ctx, stateKey, time.Now().UTC().Format(time.RFC3339))
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				TicketID:   "mtg:" + art.BotID,
+				EventType:  "meeting_debrief_email_sent",
+				BeforeText: title,
+				AfterText:  "to=" + addr,
+				Decision:   "sent",
+			})
+			sentCount++
+		} else if dec.DraftOnly {
+			_ = o.store.SetRuntimeValue(ctx, stateKey, "draft:"+time.Now().UTC().Format(time.RFC3339))
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				TicketID:   "mtg:" + art.BotID,
+				EventType:  "meeting_debrief_email_drafted",
+				BeforeText: title,
+				AfterText:  fmt.Sprintf("to=%s reason=%s", addr, dec.Reason),
+				Decision:   "draft_only",
+			})
+		}
+	}
+	if sentCount > 0 {
+		o.notifyAdminsInfo(ctx, fmt.Sprintf("[Auto-Emailed Meeting Debrief -> %d participants] %s", sentCount, truncateRunes(title, 120)))
+	}
+	return sentCount
+}
+
+// DeliverMeetingDebrief routes a completed team meeting debrief to the matching Telegram group
+// (auto-posting when opted in) and sends participant debrief emails strictly via internal/policy.Engine.
+func (o *Orchestrator) DeliverMeetingDebrief(ctx context.Context, botID string, links []string) (groupResult string, emailsSent int, err error) {
+	botID = strings.TrimSpace(botID)
+	if botID == "" {
+		return "", 0, errors.New("bot_id is required")
+	}
+	art, err := o.store.GetMeetingArtifact(ctx, botID)
+	if err != nil {
+		return "", 0, err
+	}
+	if strings.EqualFold(strings.TrimSpace(art.Visibility), "uploader_only") {
+		return "", 0, errors.New("uploader_only meetings cannot be broadcast to groups or participants")
+	}
+	recap := strings.TrimSpace(art.Summary)
+	if recap == "" {
+		recap = truncateRunes(strings.TrimSpace(art.Transcript), 1400)
+	}
+	shareLink := ""
+	var chapterLinksNote string
+	var cleanLinks []string
+	for _, l := range links {
+		if trimmed := strings.TrimSpace(l); trimmed != "" {
+			cleanLinks = append(cleanLinks, trimmed)
+		}
+	}
+	if len(cleanLinks) > 0 {
+		shareLink = cleanLinks[0]
+		chapterLinksNote = "\nRelated Master Book pages: " + strings.Join(cleanLinks, ", ")
+	}
+	groupResult = o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+art.BotID,
+		art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)
+	emailsSent = o.SendMeetingDebriefEmails(ctx, art, recap, chapterLinksNote, shareLink)
+	return groupResult, emailsSent, nil
 }
 
 // ReconcileUncompiledMeetings self-heals completed meetings whose earlier webhook compilation failed or timed out,
@@ -411,7 +610,7 @@ func (o *Orchestrator) ReconcileUncompiledMeetings(ctx context.Context, now time
 			continue
 		}
 		o.log.Info("resuming uncompiled meeting compilation", "bot_id", fresh.BotID, "title", fresh.Title)
-		compileCtx, cancel := context.WithTimeout(ctx, 12*time.Minute)
+		compileCtx, cancel := context.WithTimeout(ctx, 25*time.Minute)
 		patches := o.compileAndRouteMeetingArtifact(compileCtx, fresh, fresh.Summary, combined)
 		cancel()
 		botMu.Unlock()

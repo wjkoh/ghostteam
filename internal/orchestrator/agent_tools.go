@@ -608,9 +608,12 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 	return truncateRunes(strings.TrimSpace(res.Text), maxChars), true
 }
 
-func (o *Orchestrator) runGoalWithAgentLoop(ctx context.Context, goal store.Goal, now time.Time) (findings string, turns int, toolCalls []string, ok bool) {
+func (o *Orchestrator) runGoalWithAgentLoop(ctx context.Context, goal store.Goal, now time.Time, maxTurns int) (findings string, turns int, toolCalls []string, ok bool) {
 	if o.agentLoop == nil {
 		return "", 0, nil, false
+	}
+	if maxTurns <= 0 {
+		maxTurns = 8
 	}
 	sysPrompt := "You are the autonomous GhostTeam Research and Execution Agent working a tracked team goal in a bounded multi-turn tool loop. " +
 		"Investigate the goal thoroughly using search_book, read_chapter, list_recent_meetings, list_open_gaps, list_private_notes, search_chat_history, lookup_public_registry, search_web_brightdata, and any configured MCP tools. " +
@@ -624,7 +627,7 @@ func (o *Orchestrator) runGoalWithAgentLoop(ctx context.Context, goal store.Goal
 		ThinkingLevel: "HIGH",
 		SystemPrompt:  sysPrompt,
 		UserPrompt:    prompt,
-		MaxTurns:      8,
+		MaxTurns:      maxTurns,
 		Tools:         o.buildAgentTools(false),
 		Execute: func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
 			return o.executeAgentTool(tctx, false, config.User{Tier: config.TierPilotAdmin}, name, args)

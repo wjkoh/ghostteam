@@ -1161,6 +1161,7 @@ func TestHybridCompilerPrivateMemorySupervisorAndRecallReconciler(t *testing.T) 
 	}
 
 	// 2. 24/7 Supervisor works open /board gap and queues approval-gated teammate outreach (never auto-DMs).
+	wl.EnableAutonomousGoalLoops = true
 	if _, err := orch.SeedInitialGaps(ctx); err != nil {
 		t.Fatalf("SeedInitialGaps: %v", err)
 	}
@@ -1625,6 +1626,7 @@ func TestMultiTurnAgentLoopToolsEnforceReadOnlyAndPolicyGuards(t *testing.T) {
 	}
 
 	// 2. Supervisor goal cycle uses HIGH-thinking multi-turn loop and queues approval instead of DMing directly.
+	wl.EnableAutonomousGoalLoops = true
 	_, _ = st.UpsertGoal(ctx, store.Goal{ID: "goal_loop_1", Title: "Audit wire timing", Status: "active", Priority: 10})
 	supRes, err := orch.RunSupervisorTick(ctx, time.Now().UTC())
 	if err != nil || supRes.GoalsWorked != 1 {

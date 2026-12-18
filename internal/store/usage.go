@@ -154,3 +154,23 @@ func (s *Store) LLMUsageSummary(ctx context.Context, now time.Time, days int) (L
 	}
 	return out, gRows.Err()
 }
+
+// GetDailyLLMOpSpendUSD returns total estimated USD spend for one operation on a given UTC day (YYYY-MM-DD).
+func (s *Store) GetDailyLLMOpSpendUSD(ctx context.Context, dayUTC, op string) (float64, error) {
+	dayUTC = strings.TrimSpace(dayUTC)
+	op = strings.TrimSpace(op)
+	if dayUTC == "" || op == "" {
+		return 0, nil
+	}
+	var total float64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(estimated_usd), 0)
+		FROM llm_usage_daily
+		WHERE day_utc = ? AND op = ?`,
+		dayUTC, op,
+	).Scan(&total)
+	if err != nil {
+		return 0, err
+	}
+	return total, nil
+}

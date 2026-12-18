@@ -612,7 +612,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	if recallClient != nil {
 		mux.Handle("/webhooks/recall", recallClient.WebhookHandler(func(_ context.Context, ev recall.WebhookEvent) error {
 			startWorker(func() {
-				jobCtx, cancel := context.WithTimeout(workCtx, 12*time.Minute)
+				jobCtx, cancel := context.WithTimeout(workCtx, 25*time.Minute)
 				defer cancel()
 				if err := orch.HandleRecallWebhook(jobCtx, ev); err != nil {
 					logger.Warn("async recall webhook processing failed", "bot_id", ev.BotID, "event", ev.Event, "err", err)

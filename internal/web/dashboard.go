@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"html"
 	"html/template"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -60,6 +61,7 @@ func (d *Dashboard) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/approvals/decide", d.handleDecide)
 	mux.HandleFunc("/runtime/pause", d.handlePause)
 	mux.HandleFunc("/api/telemetry", d.handleTelemetry)
+	mux.HandleFunc("/api/meetings/debrief", d.handleMeetingDebrief)
 	mux.HandleFunc("/preview/telegram", d.handlePreviewTelegram)
 	mux.HandleFunc("/partials/activity", d.handleActivityPartial)
 	mux.HandleFunc("/static/dashboard.css", d.handleStaticCSS)
@@ -174,6 +176,37 @@ func (d *Dashboard) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	snap := d.telemetry.Snapshot()
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(snap)
+}
+
+func (d *Dashboard) handleMeetingDebrief(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ok, redirected := d.authenticate(w, r)
+	if !ok || redirected {
+		return
+	}
+	var req struct {
+		BotID string   `json:"bot_id"`
+		Links []string `json:"links,omitempty"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "invalid json payload", http.StatusBadRequest)
+		return
+	}
+	groupRes, emailsSent, err := d.orch.DeliverMeetingDebrief(r.Context(), req.BotID, req.Links)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"bot_id":       strings.TrimSpace(req.BotID),
+		"group_result": groupRes,
+		"emails_sent":  emailsSent,
+	})
 }
 
 func (d *Dashboard) csrfToken() string {

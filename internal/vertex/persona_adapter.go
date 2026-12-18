@@ -58,8 +58,8 @@ func (c *Compiler) AuditBookDraft(ctx context.Context, req orchestrator.BookAudi
 			SystemPrompt: "You are the independent Fact and Confidentiality Auditor auditing a Master Book draft BLIND (you cannot see any other reviewer). " +
 				"Your sole focus is factual fidelity against the raw source material, exact dates (flagging ambiguous relative timing phrases like 'this year' when a calendar year or column heading should be explicit), numbers, percentages, attributions, third-party confidentiality boundaries, and preserving teammate disagreements instead of silently overwriting either side. " +
 				"Use verdict=\"reject\" (hard veto) if the draft invents unsupported figures, leaks confidential third-party client balance sheets or private personal identifiers that belong in a sanitized Reference Stub, or silently overwrites an unresolved strategic conflict. " +
-				"Use verdict=\"request_changes\" for fixable date, attribution, or precision errors. " +
-				"Use verdict=\"approve\" ONLY when every claim is strictly grounded and confidentiality boundaries hold.\n\n" +
+				"Use verdict=\"request_changes\" ONLY for material factual, date, numerical, attribution, or confidentiality errors. Do NOT use request_changes for minor wording compressions or stylistic phrasing preferences when the underlying fact is already stated accurately elsewhere in the draft. " +
+				"Use verdict=\"approve\" when claims are grounded and confidentiality boundaries hold.\n\n" +
 				brevityRule + jsonContract,
 			BuildEvidence: func(string) string {
 				return buildBookFactEvidence(req)
