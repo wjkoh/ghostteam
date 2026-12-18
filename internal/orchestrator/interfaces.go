@@ -604,6 +604,11 @@ type GitHubRepoInspector interface {
 	ListFailedWorkflowRuns(ctx context.Context, owner, repo, branch string, limit int) ([]builder.WorkflowRunSummary, error)
 }
 
+// GitHubRepoVisibilityReader optionally checks whether a target repository is private or public.
+type GitHubRepoVisibilityReader interface {
+	IsRepoPrivate(ctx context.Context, owner, repo string) (bool, error)
+}
+
 // ServiceObserver executes read-only health, telemetry, Cloud Logging, and CI checks for monitored services.
 type ServiceObserver interface {
 	ProbeService(ctx context.Context, svc config.MonitoredService, now time.Time) observability.ServiceReport

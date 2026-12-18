@@ -275,7 +275,7 @@ func (o *Orchestrator) RunWeeklyCodebaseAudit(ctx context.Context, now time.Time
 		now = time.Now().UTC()
 	}
 
-	if spend, sErr := o.store.GetDailyLLMOpSpendUSD(ctx, now.UTC().Format("2006-01-02"), "agent_turn"); sErr == nil && spend >= githubIssueDailyAgentTurnCapUSD {
+	if spend, sErr := o.store.GetDailyLLMOpSpendUSD(ctx, now.UTC().Format("2006-01-02"), llmOpCodebaseAudit); sErr == nil && spend >= codebaseAuditDailyCapUSD {
 		return 0, 0, nil
 	}
 
@@ -342,6 +342,7 @@ func (o *Orchestrator) RunWeeklyCodebaseAudit(ctx context.Context, now time.Time
 		)
 
 		res, aErr := o.agentLoop.RunAgentLoop(ctx, AgentLoopRequest{
+			Operation:     llmOpCodebaseAudit,
 			ThinkingLevel: "HIGH",
 			SystemPrompt:  systemPrompt,
 			UserPrompt:    fmt.Sprintf("Audit `%s` starting from the repository root and key source files.", repoSlug),

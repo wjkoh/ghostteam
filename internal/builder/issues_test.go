@@ -300,3 +300,34 @@ func TestIssueRefExtractionHelpers(t *testing.T) {
 		t.Fatalf("ExtractClosingIssueNumbers got %v, want %v", closing, wantClosing)
 	}
 }
+
+func TestIsRepoPrivate(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/private-app":
+			_, _ = w.Write([]byte(`{"private": true}`))
+		case "/repos/acme/public-book":
+			_, _ = w.Write([]byte(`{"private": false}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+		}
+	}))
+	defer srv.Close()
+
+	client := NewPRReviewClient("test-token", srv.URL)
+	client.SetHTTPClient(srv.Client())
+
+	if priv, err := client.IsRepoPrivate(context.Background(), "acme", "private-app"); err != nil || !priv {
+		t.Fatalf("expected private-app=true, got priv=%v err=%v", priv, err)
+	}
+	if priv, err := client.IsRepoPrivate(context.Background(), "acme", "public-book"); err != nil || priv {
+		t.Fatalf("expected public-book=false, got priv=%v err=%v", priv, err)
+	}
+	if priv, err := client.IsRepoPrivate(context.Background(), "acme", "missing"); err == nil || priv {
+		t.Fatalf("expected error + fail-closed false for missing repo, got priv=%v err=%v", priv, err)
+	}
+}

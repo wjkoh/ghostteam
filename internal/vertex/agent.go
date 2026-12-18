@@ -71,6 +71,11 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 		},
 	}
 
+	op := strings.TrimSpace(req.Operation)
+	if op == "" {
+		op = operationFromContext(ctx, "agent_turn")
+	}
+
 	var out orchestrator.AgentLoopResult
 	for turn := 1; turn <= maxTurns; turn++ {
 		out.TurnsUsed = turn
@@ -93,7 +98,7 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 			payload["tools"] = []map[string]any{{"functionDeclarations": decls}}
 		}
 
-		rawModelContent, parts, err := r.callGenerateRaw(ctx, cfg, model, payload)
+		rawModelContent, parts, err := r.callGenerateRaw(ctx, op, cfg, model, payload)
 		if err != nil {
 			return out, err
 		}
@@ -168,7 +173,7 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 				"parts": []map[string]any{{"text": strings.TrimSpace(req.SystemPrompt)}},
 			}
 		}
-		if _, parts, err := r.callGenerateRaw(ctx, cfg, model, payload); err == nil {
+		if _, parts, err := r.callGenerateRaw(ctx, op, cfg, model, payload); err == nil {
 			var texts []string
 			for _, p := range parts {
 				if !p.Thought && strings.TrimSpace(p.Text) != "" {
@@ -190,7 +195,10 @@ type rawModelPart struct {
 	} `json:"functionCall,omitempty"`
 }
 
-func (r *AgentRunner) callGenerateRaw(ctx context.Context, cfg Config, model string, payload map[string]any) (json.RawMessage, []rawModelPart, error) {
+func (r *AgentRunner) callGenerateRaw(ctx context.Context, op string, cfg Config, model string, payload map[string]any) (json.RawMessage, []rawModelPart, error) {
+	if strings.TrimSpace(op) == "" {
+		op = "agent_turn"
+	}
 	endpoint, authHeader, apiKeyHeader, err := r.client.resolveEndpoint(ctx, cfg, model)
 	if err != nil {
 		return nil, nil, err
@@ -214,7 +222,7 @@ func (r *AgentRunner) callGenerateRaw(ctx context.Context, cfg Config, model str
 	resp, err := r.client.http.Do(httpReq)
 	if err != nil {
 		retErr := fmt.Errorf("vertex agent loop request: %w", err)
-		r.client.recordLLM("agent_turn", model, "", start, usageMetadata{}, retErr)
+		r.client.recordLLM(op, model, "", start, usageMetadata{}, retErr)
 		return nil, nil, retErr
 	}
 	defer func() {
@@ -223,12 +231,12 @@ func (r *AgentRunner) callGenerateRaw(ctx context.Context, cfg Config, model str
 	}()
 	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		r.client.recordLLM("agent_turn", model, "", start, usageMetadata{}, err)
+		r.client.recordLLM(op, model, "", start, usageMetadata{}, err)
 		return nil, nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		retErr := fmt.Errorf("vertex agent loop status %d: %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
-		r.client.recordLLM("agent_turn", model, "", start, usageMetadata{}, retErr)
+		r.client.recordLLM(op, model, "", start, usageMetadata{}, retErr)
 		return nil, nil, retErr
 	}
 	var parsed struct {
@@ -239,12 +247,12 @@ func (r *AgentRunner) callGenerateRaw(ctx context.Context, cfg Config, model str
 	}
 	if err := json.Unmarshal(rawResp, &parsed); err != nil {
 		retErr := fmt.Errorf("vertex agent loop decode: %w", err)
-		r.client.recordLLM("agent_turn", model, "", start, parsed.UsageMetadata, retErr)
+		r.client.recordLLM(op, model, "", start, parsed.UsageMetadata, retErr)
 		return nil, nil, retErr
 	}
 	if len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content) == 0 {
 		retErr := fmt.Errorf("vertex agent loop returned empty candidates")
-		r.client.recordLLM("agent_turn", model, "", start, parsed.UsageMetadata, retErr)
+		r.client.recordLLM(op, model, "", start, parsed.UsageMetadata, retErr)
 		return nil, nil, retErr
 	}
 	var contentObj struct {
@@ -252,9 +260,9 @@ func (r *AgentRunner) callGenerateRaw(ctx context.Context, cfg Config, model str
 	}
 	if err := json.Unmarshal(parsed.Candidates[0].Content, &contentObj); err != nil {
 		retErr := fmt.Errorf("vertex agent loop parts decode: %w", err)
-		r.client.recordLLM("agent_turn", model, "", start, parsed.UsageMetadata, retErr)
+		r.client.recordLLM(op, model, "", start, parsed.UsageMetadata, retErr)
 		return nil, nil, retErr
 	}
-	r.client.recordLLM("agent_turn", model, "", start, parsed.UsageMetadata, nil)
+	r.client.recordLLM(op, model, "", start, parsed.UsageMetadata, nil)
 	return parsed.Candidates[0].Content, contentObj.Parts, nil
 }

@@ -615,6 +615,34 @@ func (c *PRReviewClient) ListFailedWorkflowRuns(ctx context.Context, owner, repo
 	return failed, nil
 }
 
+// IsRepoPrivate reports whether the GitHub repository is private.
+// Callers should fail closed and treat errors as public.
+func (c *PRReviewClient) IsRepoPrivate(ctx context.Context, owner, repo string) (bool, error) {
+	if !c.Enabled() {
+		return false, ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" {
+		return false, fmt.Errorf("owner and repo are required")
+	}
+	repoURL := fmt.Sprintf("%s/repos/%s/%s", c.apiBase, owner, repo)
+	status, raw, err := c.do(ctx, http.MethodGet, repoURL, "application/vnd.github+json", nil, 128<<10)
+	if err != nil {
+		return false, err
+	}
+	if status < 200 || status >= 300 {
+		return false, fmt.Errorf("github get repo visibility %s/%s status %d: %s", owner, repo, status, strings.TrimSpace(string(raw)))
+	}
+	var repoResp struct {
+		Private bool `json:"private"`
+	}
+	if err := json.Unmarshal(raw, &repoResp); err != nil {
+		return false, fmt.Errorf("decode repo visibility %s/%s: %w", owner, repo, err)
+	}
+	return repoResp.Private, nil
+}
+
 // GetDefaultBranchHeadSHA returns the repository's default branch name and its current HEAD commit SHA.
 func (c *PRReviewClient) GetDefaultBranchHeadSHA(ctx context.Context, owner, repo string) (branch string, sha string, err error) {
 	if !c.Enabled() {

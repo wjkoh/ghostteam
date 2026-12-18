@@ -28,6 +28,7 @@ type AgentToolExecutor func(ctx context.Context, name string, args map[string]an
 
 // AgentLoopRequest configures one bounded multi-turn thinking and tool-calling session.
 type AgentLoopRequest struct {
+	Operation     string // Optional llm_usage_daily operation tag; defaults to "agent_turn".
 	Model         string
 	ThinkingLevel string // "LOW" | "HIGH"
 	SystemPrompt  string

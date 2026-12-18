@@ -16,7 +16,15 @@ import (
 
 type fakeRepoGitHubClient struct {
 	*fakeGitHubIssueClient
-	repoFiles map[string]builder.RepoContent
+	repoFiles   map[string]builder.RepoContent
+	privateRepo map[string]bool
+}
+
+func (f *fakeRepoGitHubClient) IsRepoPrivate(_ context.Context, owner, repo string) (bool, error) {
+	if f.privateRepo == nil {
+		return true, nil
+	}
+	return f.privateRepo[strings.ToLower(owner+"/"+repo)], nil
 }
 
 func (f *fakeRepoGitHubClient) GetRepoContent(_ context.Context, owner, repo, filePath string) (builder.RepoContent, error) {
@@ -336,5 +344,228 @@ func TestGitHubIssueHygieneSweepStaleAndSemantic(t *testing.T) {
 	closed2, flagged2, err := orch.RunGitHubIssueHygieneSweep(context.Background(), now.Add(2*time.Hour))
 	if err != nil || closed2 != 0 || flagged2 != 0 || loop.calls != 1 {
 		t.Fatalf("expected 24h cadence skip, got closed=%d flagged=%d loopCalls=%d err=%v", closed2, flagged2, loop.calls, err)
+	}
+}
+
+func TestIssueScopingIsolatedFromGlobalAgentTurnBudget(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/demo-v0"}
+	wl.GitHubIssuePollMinutes = 1
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 12, 18, 7, 30, 0, 0, time.UTC)
+
+	// Record heavy global agent_turn spend (well above $2.00) from interactive chats.
+	if err := st.RecordLLMUsage(context.Background(), now, "agent_turn", "gemini-4-neon", 5_000_000, 200_000, 0, true); err != nil {
+		t.Fatalf("RecordLLMUsage global: %v", err)
+	}
+
+	gh := &fakeRepoGitHubClient{
+		fakeGitHubIssueClient: newFakeGitHubIssueClient(),
+		repoFiles: map[string]builder.RepoContent{
+			"acme/demo-v0:README.md": {Path: "README.md", Kind: "file", Content: "# Demo v0"},
+		},
+	}
+	gh.issues[1] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "demo-v0",
+		Number:    1,
+		URL:       "https://github.com/acme/demo-v0/issues/1",
+		Title:     "Add ontology graph index",
+		Body:      "Design SQLite graph indexing for chapters.",
+		State:     "open",
+		Author:    "alice",
+		Labels:    []string{"enhancement"},
+		CreatedAt: now.Add(-5 * time.Minute),
+		UpdatedAt: now.Add(-5 * time.Minute),
+	}
+
+	var seenOp string
+	loop := &fakeResearchAgentLoop{
+		runFn: func(ctx context.Context, req AgentLoopRequest) (AgentLoopResult, error) {
+			seenOp = req.Operation
+			_, _ = req.Execute(ctx, "read_github_repo_file", map[string]any{"repo": "acme/demo-v0", "path": "README.md"})
+			return AgentLoopResult{
+				Text:      "### Codebase Findings\n- Checked `README.md` in `acme/demo-v0`.\n\n### Proposed Implementation Plan\n1. Add rebuildable SQLite graph tables.\n\n### Open Questions Before Coding\n- None — ready to implement as scoped.\n\n### Next Step\nApply the `ghostteam` label when ready.",
+				TurnsUsed: 2,
+				ToolCalls: []string{"read_github_repo_file"},
+			}, nil
+		},
+	}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    policy.New(wl, st),
+		PRGitHub:  gh,
+		AgentLoop: loop,
+	})
+
+	if _, _, err := orch.RunGitHubIssueIngestSweep(context.Background(), now); err != nil {
+		t.Fatalf("RunGitHubIssueIngestSweep: %v", err)
+	}
+	if seenOp != llmOpGitHubIssueScoping {
+		t.Fatalf("expected dedicated operation %q, got %q", llmOpGitHubIssueScoping, seenOp)
+	}
+	if len(gh.issueComments[1]) != 1 {
+		t.Fatalf("expected scoping comment despite high global agent_turn spend, got %d comments", len(gh.issueComments[1]))
+	}
+
+	// Now exhaust the $2.00 automatic scoping budget: issue #2 (no plan label) must skip,
+	// while issue #3 (explicit "plan" label) still runs under the $4.00 explicit ceiling.
+	if err := st.RecordLLMUsage(context.Background(), now, llmOpGitHubIssueScoping, "gemini-4-neon", 1_500_000, 100_000, 0, true); err != nil {
+		t.Fatalf("RecordLLMUsage scoping: %v", err)
+	}
+	gh.issues[2] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "demo-v0",
+		Number:    2,
+		URL:       "https://github.com/acme/demo-v0/issues/2",
+		Title:     "Auto-scoped issue above $2 cap",
+		Body:      "Should pause once auto budget is exhausted.",
+		State:     "open",
+		Author:    "alice",
+		Labels:    []string{"enhancement"},
+		CreatedAt: now.Add(-1 * time.Minute),
+		UpdatedAt: now.Add(4 * time.Minute),
+	}
+	gh.issues[3] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "demo-v0",
+		Number:    3,
+		URL:       "https://github.com/acme/demo-v0/issues/3",
+		Title:     "Human plan-labeled issue",
+		Body:      "Explicit plan label gets the higher budget ceiling.",
+		State:     "open",
+		Author:    "alice",
+		Labels:    []string{"enhancement", "plan"},
+		CreatedAt: now.Add(-1 * time.Minute),
+		UpdatedAt: now.Add(4 * time.Minute),
+	}
+
+	if _, _, err := orch.RunGitHubIssueIngestSweep(context.Background(), now.Add(5*time.Minute)); err != nil {
+		t.Fatalf("second RunGitHubIssueIngestSweep: %v", err)
+	}
+	if len(gh.issueComments[2]) != 0 {
+		t.Fatalf("expected auto-scoped issue #2 to skip above $2.00 scoping spend, got %d comments", len(gh.issueComments[2]))
+	}
+	if len(gh.issueComments[3]) != 1 {
+		t.Fatalf("expected explicit plan-labeled issue #3 to proceed under $4.00 ceiling, got %d comments", len(gh.issueComments[3]))
+	}
+}
+
+func TestIssueScopingPublicRepoIsolationAndLeakGuard(t *testing.T) {
+	t.Setenv("PUBLIC_REPO_DENY_PATTERNS", "SecretCorp,ProjectPhoenix")
+
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/public-book"}
+	wl.GitHubIssuePollMinutes = 1
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	now := time.Date(2026, 12, 18, 7, 35, 0, 0, time.UTC)
+	gh := &fakeRepoGitHubClient{
+		fakeGitHubIssueClient: newFakeGitHubIssueClient(),
+		privateRepo:           map[string]bool{"acme/public-book": false},
+		repoFiles: map[string]builder.RepoContent{
+			"acme/public-book:README.md": {Path: "README.md", Kind: "file", Content: "# Public Book"},
+		},
+	}
+	gh.issues[1] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "public-book",
+		Number:    1,
+		URL:       "https://github.com/acme/public-book/issues/1",
+		Title:     "Add ontology graph",
+		Body:      "Add native SQLite graph indexing.",
+		State:     "open",
+		Author:    "acme",
+		Labels:    []string{"plan"},
+		CreatedAt: now.Add(-2 * time.Minute),
+		UpdatedAt: now.Add(-2 * time.Minute),
+	}
+	gh.issues[2] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "public-book",
+		Number:    2,
+		URL:       "https://github.com/acme/public-book/issues/2",
+		Title:     "Leak test issue",
+		Body:      "Check outbound leak blocking.",
+		State:     "open",
+		Author:    "acme",
+		Labels:    []string{"plan"},
+		CreatedAt: now.Add(-2 * time.Minute),
+		UpdatedAt: now.Add(-2 * time.Minute),
+	}
+
+	loop := &fakeResearchAgentLoop{
+		runFn: func(ctx context.Context, req AgentLoopRequest) (AgentLoopResult, error) {
+			if !strings.Contains(req.SystemPrompt, "Decision Scorecard & Net-Value Analysis") || !strings.Contains(req.SystemPrompt, "Benefit vs. Added Complexity") {
+				t.Errorf("expected scoping prompt to enforce scorecard and net-value complexity analysis")
+			}
+			// Verify public repo only receives repo-safe tools and blocks private tools in Execute.
+			for _, tool := range req.Tools {
+				if !isPublicRepoSafeTool(tool.Name) {
+					t.Errorf("public repo scoping exposed private tool %q", tool.Name)
+				}
+			}
+			blocked, _ := req.Execute(ctx, "search_book", map[string]any{"query": "secret"})
+			if msg, _ := blocked["error"].(string); !strings.Contains(msg, "blocked during public repository scoping") {
+				t.Errorf("expected search_book blocked on public repo, got %+v", blocked)
+			}
+			_, _ = req.Execute(ctx, "read_github_repo_file", map[string]any{"repo": "acme/public-book", "path": "README.md"})
+
+			if strings.Contains(req.UserPrompt, "acme/public-book#2") {
+				return AgentLoopResult{
+					Text:      "### Codebase Findings\n- Reviewed `README.md` for SecretCorp internal rollout.\n\n### Proposed Implementation Plan\n1. Add graph tables.\n\n### Open Questions Before Coding\n- None.\n\n### Next Step\nApply `ghostteam`.",
+					TurnsUsed: 2,
+					ToolCalls: []string{"read_github_repo_file"},
+				}, nil
+			}
+			return AgentLoopResult{
+				Text:      "### Codebase Findings\n- Read `README.md` in `acme/public-book`.\n\n### Proposed Implementation Plan\n1. Add SQLite `graph_nodes` and `graph_edges` tables.\n\n### Open Questions Before Coding\n- None — ready to implement as scoped.\n\n### Next Step\nReply here and apply the `ghostteam` label when ready.",
+				TurnsUsed: 2,
+				ToolCalls: []string{"read_github_repo_file"},
+			}, nil
+		},
+	}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    policy.New(wl, st),
+		PRGitHub:  gh,
+		AgentLoop: loop,
+	})
+
+	if _, _, err := orch.RunGitHubIssueIngestSweep(context.Background(), now); err != nil {
+		t.Fatalf("RunGitHubIssueIngestSweep: %v", err)
+	}
+	if len(gh.issueComments[1]) != 1 {
+		t.Fatalf("expected clean public repo comment on #1, got %d comments", len(gh.issueComments[1]))
+	}
+	if len(gh.issueComments[2]) != 0 {
+		t.Fatalf("expected leak guard to block comment containing SecretCorp on #2, got %+v", gh.issueComments[2])
 	}
 }

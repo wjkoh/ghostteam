@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -25,6 +27,12 @@ const (
 	githubIssueHygieneInterval      = 24 * time.Hour
 	githubIssueScopingFreshWindow   = 24 * time.Hour
 	githubIssueDailyAgentTurnCapUSD = 2.00
+	githubIssueExplicitPlanCapUSD   = 4.00
+	githubIssueHygieneDailyCapUSD   = 1.00
+	codebaseAuditDailyCapUSD        = 1.50
+	llmOpGitHubIssueScoping         = "agent_turn:github_issue_scoping"
+	llmOpGitHubIssueHygiene         = "agent_turn:github_issue_hygiene"
+	llmOpCodebaseAudit              = "agent_turn:codebase_audit"
 	githubIssueNoCommentSentinel    = "NO_COMMENT_NEEDED"
 )
 
@@ -37,6 +45,145 @@ func (o *Orchestrator) repoContentGitHub() GitHubRepoContentReader {
 		return nil
 	}
 	return rc
+}
+
+func (o *Orchestrator) repoVisibilityGitHub() GitHubRepoVisibilityReader {
+	if o == nil || o.prGitHub == nil {
+		return nil
+	}
+	rv, ok := o.prGitHub.(GitHubRepoVisibilityReader)
+	if !ok {
+		return nil
+	}
+	return rv
+}
+
+// isGitHubRepoPrivate checks repository visibility and fails closed to public (false)
+// when visibility cannot be verified, preventing private workspace context from leaking
+// into public open-source repositories.
+func (o *Orchestrator) isGitHubRepoPrivate(ctx context.Context, owner, repoName string) bool {
+	rv := o.repoVisibilityGitHub()
+	if rv == nil {
+		return false
+	}
+	priv, err := rv.IsRepoPrivate(ctx, owner, repoName)
+	if err != nil {
+		o.log.Warn("github repo visibility check failed; defaulting to public isolation", "repo", owner+"/"+repoName, "err", err)
+		return false
+	}
+	return priv
+}
+
+func isPublicRepoSafeTool(name string) bool {
+	switch strings.TrimSpace(name) {
+	case "read_github_repo_file", "list_github_issues":
+		return true
+	default:
+		return false
+	}
+}
+
+func filterPublicRepoTools(tools []AgentToolSpec) []AgentToolSpec {
+	out := make([]AgentToolSpec, 0, 2)
+	for _, t := range tools {
+		if isPublicRepoSafeTool(t.Name) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func extractURLHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Hostname()))
+}
+
+// scanPublicGitHubComment enforces a fail-closed privacy gate before posting any comment
+// on a public repository. It blocks operator-configured PUBLIC_REPO_DENY_PATTERNS plus
+// runtime roster identifiers, internal group names, and private service hostnames.
+func scanPublicGitHubComment(text, repoOwner string, wl *config.Whitelist, denyPatternsRaw string) (string, bool) {
+	low := strings.ToLower(text)
+	ownerLow := strings.ToLower(strings.TrimSpace(repoOwner))
+
+	check := func(category, candidate string, minRunes int) (string, bool) {
+		c := strings.ToLower(strings.TrimSpace(candidate))
+		if c == "" || utf8.RuneCountInString(c) < minRunes {
+			return "", true
+		}
+		if ownerLow != "" && c == ownerLow {
+			return "", true
+		}
+		if strings.Contains(low, c) {
+			return category, false
+		}
+		return "", true
+	}
+
+	for _, raw := range strings.Split(denyPatternsRaw, ",") {
+		if cat, ok := check("deny_pattern", raw, 3); !ok {
+			return cat, false
+		}
+	}
+	for _, envHostKey := range []string{"PUBLIC_BASE_URL", "GHOSTBOOK_BASE_URL"} {
+		if host := extractURLHost(os.Getenv(envHostKey)); host != "" && host != "localhost" && host != "127.0.0.1" {
+			if cat, ok := check("private_host", host, 4); !ok {
+				return cat, false
+			}
+		}
+	}
+	if wl != nil {
+		if cat, ok := check("team_id", wl.TeamID, 4); !ok {
+			return cat, false
+		}
+		if cat, ok := check("bot_handle", strings.TrimPrefix(wl.BotHandle, "@"), 4); !ok {
+			return cat, false
+		}
+		if cat, ok := check("bot_email", wl.EmailAddress, 5); !ok {
+			return cat, false
+		}
+		if host := extractURLHost(wl.GhostbookURL); host != "" && host != "localhost" && host != "127.0.0.1" {
+			if cat, ok := check("ghostbook_host", host, 4); !ok {
+				return cat, false
+			}
+		}
+		for _, u := range wl.Users {
+			for _, em := range u.Emails {
+				if cat, ok := check("member_email", em, 5); !ok {
+					return cat, false
+				}
+			}
+			if !strings.EqualFold(strings.TrimSpace(u.DisplayName), "Admin") {
+				if cat, ok := check("member_name", u.DisplayName, 4); !ok {
+					return cat, false
+				}
+			}
+			handle := strings.TrimPrefix(strings.TrimSpace(u.Handle), "@")
+			if cat, ok := check("member_handle", handle, 4); !ok {
+				return cat, false
+			}
+		}
+		for _, g := range wl.SilentGroupChats {
+			if cat, ok := check("private_group", g.Name, 5); !ok {
+				return cat, false
+			}
+		}
+		for _, g := range wl.ApprovalGatedGroups {
+			if cat, ok := check("private_group", g.Name, 5); !ok {
+				return cat, false
+			}
+		}
+	}
+	return "", true
 }
 
 func isBotGitHubLogin(login string) bool {
@@ -102,11 +249,29 @@ func (o *Orchestrator) maybePostIssueScopingAnalysis(
 		return false
 	}
 
-	// Respect the daily agent_turn budget cap.
-	if spend, sErr := o.store.GetDailyLLMOpSpendUSD(ctx, now.UTC().Format("2006-01-02"), "agent_turn"); sErr == nil && spend >= githubIssueDailyAgentTurnCapUSD {
-		o.log.Info("skipping github issue scoping analysis: daily agent_turn spend cap reached", "repo", repoSlug, "issue", issue.Number, "spend_usd", spend)
+	// Respect the dedicated daily GitHub issue scoping budget cap so interactive
+	// agent_turn traffic never starves issue planning. Explicit human "plan" labels
+	// receive a higher ceiling than automatic background scoping.
+	scopingCapUSD := githubIssueDailyAgentTurnCapUSD
+	if explicitPlan {
+		scopingCapUSD = githubIssueExplicitPlanCapUSD
+	}
+	if spend, sErr := o.store.GetDailyLLMOpSpendUSD(ctx, now.UTC().Format("2006-01-02"), llmOpGitHubIssueScoping); sErr == nil && spend >= scopingCapUSD {
+		o.log.Warn("skipping github issue scoping analysis: daily scoping spend cap reached",
+			"repo", repoSlug,
+			"issue", issue.Number,
+			"explicit_plan", explicitPlan,
+			"spend_usd", spend,
+			"cap_usd", scopingCapUSD,
+		)
 		return false
 	}
+
+	owner, repoName, ok := splitRepoSlug(repoSlug)
+	if !ok {
+		return false
+	}
+	isPrivate := o.isGitHubRepoPrivate(ctx, owner, repoName)
 
 	caller := config.User{
 		TelegramID:  primaryAdminID,
@@ -118,38 +283,86 @@ func (o *Orchestrator) maybePostIssueScopingAnalysis(
 	}
 
 	issueContext, _ := formatIssueForMemory(repoSlug, issue)
-	systemPrompt := fmt.Sprintf(
-		"You are a senior staff engineer and product analyst for %s.\n"+
-			"A human opened a GitHub issue on `%s`. Before leaving ANY comment, you MUST do thorough primary-source research using your read-only tools:\n"+
-			"1) Search the Master Book (`search_book` and `read_chapter`) for requirements, business rules, guardrails, and related design decisions.\n"+
-			"2) Search Telegram group chats, working notes, and recent meetings (`search_chat_history`, `list_recent_meetings`, `list_private_notes`) for relevant teammate messages, preferences, and constraints.\n"+
-			"3) Study the target repository's actual structure and relevant source files (`read_github_repo_file`) so your plan cites REAL file paths, routes, and modules rather than guessing.\n"+
-			"4) Check existing open issues (`list_github_issues`) for overlap or dependencies.\n\n"+
-			"STRICT QUALITY BAR (anti-fluff rule):\n"+
-			"- NEVER leave generic, obvious, or cheerleading comments (such as 'Great idea', 'Design cleanly', or 'Add unit tests').\n"+
-			"- Every finding and plan step MUST cite concrete sources: exact Master Book chapter slugs, teammate message or meeting context, or actual file paths you read in `%s`.\n"+
-			"- If after researching you cannot add concrete context, code references, or genuine architectural decisions beyond what the issue already says, respond with ONLY `%s`.\n\n"+
-			"FORMAT WHEN COMMENTING (concise Strunk & White prose, zero filler):\n"+
-			"### Research Context\n"+
-			"- Concrete citations from Master Book, Telegram/meetings, and existing repo files.\n\n"+
-			"### Proposed Implementation Plan\n"+
-			"1. Concrete step referencing real files or modules in `%s`.\n\n"+
-			"### Open Questions Before Coding\n"+
-			"- At most 3 concrete product or architectural ambiguities that actually change the implementation (or write `None — ready to implement as scoped.`).\n\n"+
-			"### Next Step\n"+
-			"Reply here with any clarifications, then apply the `%s` label when ready for PR-first implementation.",
-		o.wl.TeamID, repoSlug, repoSlug, githubIssueNoCommentSentinel, repoSlug, triggerLabel,
+	var (
+		systemPrompt string
+		tools        []AgentToolSpec
+		execFn       AgentToolExecutor
 	)
+	if isPrivate {
+		systemPrompt = fmt.Sprintf(
+			"You are a senior staff engineer and product analyst for %s.\n"+
+				"A human opened a GitHub issue on `%s`. Before leaving ANY comment, you MUST do thorough primary-source research using your read-only tools:\n"+
+				"1) Search the Master Book (`search_book` and `read_chapter`) for requirements, business rules, guardrails, and related design decisions.\n"+
+				"2) Search Telegram group chats, working notes, and recent meetings (`search_chat_history`, `list_recent_meetings`, `list_private_notes`) for relevant teammate messages, preferences, and constraints.\n"+
+				"3) Study the target repository's actual structure and relevant source files (`read_github_repo_file`) so your plan cites REAL file paths, routes, and modules rather than guessing.\n"+
+				"4) Check existing open issues (`list_github_issues`) for overlap or dependencies.\n\n"+
+				"STRICT QUALITY BAR (anti-fluff rule):\n"+
+				"- NEVER leave generic, obvious, or cheerleading comments (such as 'Great idea', 'Design cleanly', or 'Add unit tests').\n"+
+				"- Every finding and plan step MUST cite concrete sources: exact Master Book chapter slugs, teammate message or meeting context, or actual file paths you read in `%s`.\n"+
+				"- If after researching you cannot add concrete context, code references, or genuine architectural decisions beyond what the issue already says, respond with ONLY `%s`.\n\n"+
+				"FORMAT WHEN COMMENTING (concise Strunk & White prose, zero filler):\n"+
+				"### Research Context\n"+
+				"- Concrete citations from Master Book, Telegram/meetings, and existing repo files.\n\n"+
+				"### Decision Scorecard & Net-Value Analysis\n"+
+				"Include a compact Markdown table scoring 1 to 5 across: User Value, Architectural Fit, Simplicity (5 = minimal added complexity), Reversibility & Risk, and ROI, each with a 1-line rationale grounded in the codebase.\n"+
+				"- **Verdict:** State clearly `Net Positive`, `Net Positive (Trim Scope)`, or `Net Negative`.\n"+
+				"- **Benefit vs. Added Complexity:** Explicitly weigh the concrete upside against schema, API, UI, memory, and ongoing maintenance complexity, and state what should be trimmed or deferred from v1.\n\n"+
+				"### Proposed Implementation Plan\n"+
+				"1. Concrete step referencing real files or modules in `%s`.\n\n"+
+				"### Open Questions Before Coding\n"+
+				"- At most 3 concrete product or architectural ambiguities that actually change the implementation (or write `None — ready to implement as scoped.`).\n\n"+
+				"### Next Step\n"+
+				"Reply here with any clarifications, then apply the `%s` label when ready for PR-first implementation.",
+			o.wl.TeamID, repoSlug, repoSlug, githubIssueNoCommentSentinel, repoSlug, triggerLabel,
+		)
+		tools = o.buildAgentTools(true)
+		execFn = func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
+			return o.executeAgentTool(tctx, true, caller, name, args)
+		}
+	} else {
+		systemPrompt = fmt.Sprintf(
+			"You are a senior staff engineer reviewing a newly opened issue on the PUBLIC open-source repository `%s`.\n"+
+				"Before leaving ANY comment, you MUST study the repository's real source files using `read_github_repo_file` and check existing issues with `list_github_issues`.\n\n"+
+				"PUBLIC REPOSITORY PRIVACY RULE:\n"+
+				"- This repository is PUBLIC. NEVER mention private organizations, internal team IDs, employee names, private chat history, private URLs, or internal project codenames.\n"+
+				"- Ground every finding exclusively in the issue text and actual files inside `%s`.\n\n"+
+				"STRICT QUALITY BAR (anti-fluff rule):\n"+
+				"- NEVER leave generic, obvious, or cheerleading comments.\n"+
+				"- Every finding and plan step MUST cite real file paths, symbols, schema versions, routes, or proto definitions you actually read in `%s`.\n"+
+				"- Be rigorously objective: if the added complexity outweighs the benefit, say `Net Negative` or recommend a leaner scoped v1.\n"+
+				"- If after reading the codebase you cannot add concrete file-level architecture analysis or genuine open design decisions beyond the issue body, respond with ONLY `%s`.\n\n"+
+				"FORMAT WHEN COMMENTING (concise Strunk & White prose, zero filler):\n"+
+				"### Codebase Findings\n"+
+				"- Concrete citations to real files, types, migrations, and routes read in `%s`.\n\n"+
+				"### Decision Scorecard & Net-Value Analysis\n"+
+				"Include a compact Markdown table scoring 1 to 5 across: User Value, Architectural Fit, Simplicity (5 = minimal added complexity), Reversibility & Risk, and ROI, each with a 1-line rationale grounded in the codebase.\n"+
+				"- **Verdict:** State clearly `Net Positive`, `Net Positive (Trim Scope)`, or `Net Negative`.\n"+
+				"- **Benefit vs. Added Complexity:** Explicitly weigh the concrete upside against schema, API, UI, memory, and ongoing maintenance complexity, and state what should be trimmed or deferred from v1.\n\n"+
+				"### Proposed Implementation Plan\n"+
+				"1. Phased concrete steps referencing exact files and test gates in `%s`.\n\n"+
+				"### Open Questions Before Coding\n"+
+				"- At most 3 concrete architectural or API ambiguities that materially affect implementation (or write `None — ready to implement as scoped.`).\n\n"+
+				"### Next Step\n"+
+				"Reply here with any clarifications, then apply the `%s` label when ready for PR-first implementation.",
+			repoSlug, repoSlug, repoSlug, githubIssueNoCommentSentinel, repoSlug, repoSlug, triggerLabel,
+		)
+		tools = filterPublicRepoTools(o.buildAgentTools(true))
+		execFn = func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
+			if !isPublicRepoSafeTool(name) {
+				return map[string]any{"error": fmt.Sprintf("tool %q is blocked during public repository scoping", name)}, nil
+			}
+			return o.executeAgentTool(tctx, true, caller, name, args)
+		}
+	}
 
 	res, err := o.agentLoop.RunAgentLoop(ctx, AgentLoopRequest{
+		Operation:     llmOpGitHubIssueScoping,
 		ThinkingLevel: "HIGH",
 		SystemPrompt:  systemPrompt,
 		UserPrompt:    fmt.Sprintf("Research and scope this GitHub issue before implementation:\n\n%s", issueContext),
 		MaxTurns:      8,
-		Tools:         o.buildAgentTools(true),
-		Execute: func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
-			return o.executeAgentTool(tctx, true, caller, name, args)
-		},
+		Tools:         tools,
+		Execute:       execFn,
 	})
 	if err != nil {
 		o.log.Warn("github issue scoping analysis failed", "repo", repoSlug, "issue", issue.Number, "err", err)
@@ -169,10 +382,18 @@ func (o *Orchestrator) maybePostIssueScopingAnalysis(
 		return false
 	}
 
-	owner, repoName, ok := splitRepoSlug(repoSlug)
-	if !ok {
-		return false
+	if !isPrivate {
+		if leakCategory, safe := scanPublicGitHubComment(reply, owner, o.wl, os.Getenv("PUBLIC_REPO_DENY_PATTERNS")); !safe {
+			o.log.Warn("blocked public github issue scoping comment due to privacy leak guard",
+				"repo", repoSlug,
+				"issue", issue.Number,
+				"category", leakCategory,
+			)
+			_ = o.store.SetRuntimeValue(ctx, analyzedKey, "blocked_public_leak:"+now.UTC().Format(time.RFC3339))
+			return false
+		}
 	}
+
 	commentBody := fmt.Sprintf("%s\n\n%s\n%s", reply, githubIssuePlanMarker, githubIssueBotStatusMarker)
 	if pErr := gh.PostIssueComment(ctx, owner, repoName, issue.Number, commentBody); pErr != nil {
 		o.log.Warn("failed to post github issue scoping comment", "repo", repoSlug, "issue", issue.Number, "err", pErr)
@@ -295,7 +516,7 @@ func (o *Orchestrator) RunGitHubIssueHygieneSweep(ctx context.Context, now time.
 	if signalFP != "" && o.agentLoop != nil {
 		prevFP, _, _ := o.store.GetRuntimeValue(ctx, githubIssueHygieneSignalFPKey)
 		if prevFP != signalFP {
-			if spend, sErr := o.store.GetDailyLLMOpSpendUSD(ctx, now.UTC().Format("2006-01-02"), "agent_turn"); sErr != nil || spend < githubIssueDailyAgentTurnCapUSD {
+			if spend, sErr := o.store.GetDailyLLMOpSpendUSD(ctx, now.UTC().Format("2006-01-02"), llmOpGitHubIssueHygiene); sErr != nil || spend < githubIssueHygieneDailyCapUSD {
 				runSemantic = true
 			}
 		}
@@ -468,6 +689,7 @@ func (o *Orchestrator) auditIssuesForObsolescence(
 	userPrompt := fmt.Sprintf("Recent signals:\n%s\n\nOpen issues on %s:\n%s", signalSummary, repoSlug, list.String())
 
 	res, err := o.agentLoop.RunAgentLoop(ctx, AgentLoopRequest{
+		Operation:     llmOpGitHubIssueHygiene,
 		ThinkingLevel: "HIGH",
 		SystemPrompt:  systemPrompt,
 		UserPrompt:    userPrompt,

@@ -1100,7 +1100,8 @@ func TestHybridCompilerPrivateMemorySupervisorAndRecallReconciler(t *testing.T) 
 	ctx := context.Background()
 
 	// 1. Recall fallback reconciler pulls missed bot, saves MP3, and runs hybrid compiler once.
-	now := time.Date(2026, 12, 17, 19, 0, 0, 0, time.UTC) // 11:00 AM PST daytime
+	todayUTC := time.Now().UTC()
+	now := time.Date(todayUTC.Year(), todayUTC.Month(), todayUTC.Day(), 19, 0, 0, 0, time.UTC) // 11:00 AM PST daytime; +12h window stays valid all day
 	if err := st.UpsertMeeting(ctx, store.Meeting{
 		UID:        "mtg-missed-webhook@example.com",
 		Summary:    "Discovery Call",
