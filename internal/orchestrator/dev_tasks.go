@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wjkoh/ghostteam/internal/builder"
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/policy"
@@ -67,6 +68,11 @@ func (o *Orchestrator) SubmitDevTask(ctx context.Context, ownerUserID int64, rep
 	if len(branchName) > 48 {
 		branchName = branchName[:48]
 	}
+	linkedIssues := builder.ExtractIssueNumbers(normRepo, objective)
+	issueCloseNote := ""
+	if closes := formatClosesLines(linkedIssues); closes != "" {
+		issueCloseNote = fmt.Sprintf("\n8) Include these exact closing lines in the Pull Request body so GitHub links and auto-closes the issue on merge:\n%s\n", closes)
+	}
 	taskPrompt := fmt.Sprintf(
 		"Human-triggered PR-FIRST engineering task for GitHub repository https://github.com/%s.git.\n"+
 			"Task ID: %s\n"+
@@ -78,8 +84,8 @@ func (o *Orchestrator) SubmitDevTask(ctx context.Context, ownerUserID int64, rep
 			"4) NEVER weaken internal/policy or secret-handling guardrails.\n"+
 			"5) Run full repository verification (gofmt, go vet, go test -race, static build or repo verify scripts) and verify green.\n"+
 			"6) Push branch %s and open a Ready-for-Review GitHub Pull Request (\"draft\": false via GitHub REST API POST https://api.github.com/repos/%s/pulls using Bearer ${GITHUB_TOKEN}).\n"+
-			"7) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.\n\n%s",
-		normRepo, task.ID, objective, normRepo, branchName, branchName, normRepo, normRepo, o.prAuthorshipAndBodyRules(),
+			"7) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.%s\n\n%s",
+		normRepo, task.ID, objective, normRepo, branchName, branchName, normRepo, normRepo, issueCloseNote, o.prAuthorshipAndBodyRules(),
 	)
 
 	payloadMap := map[string]any{
@@ -112,7 +118,8 @@ func (o *Orchestrator) SubmitDevTask(ctx context.Context, ownerUserID int64, rep
 		return updated, dErr
 	}
 
-	o.trackCloudRunPRJobWithDevTask(ctx, exec, normRepo, truncateRunes(objective, 100), branchName, task.ID, now)
+	o.trackCloudRunPRJobWithDevTask(ctx, exec, normRepo, truncateRunes(objective, 100), branchName, task.ID, now, linkedIssues...)
+	o.notifyIssuesDevStarted(ctx, normRepo, linkedIssues, task.ID, branchName)
 	updated, uErr := o.store.UpdateDevTask(ctx, store.DevTask{
 		ID:            task.ID,
 		Status:        "working",

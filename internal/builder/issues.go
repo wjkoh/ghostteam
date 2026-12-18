@@ -1,0 +1,344 @@
+package builder
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var (
+	githubIssueLinkRE  = regexp.MustCompile(`https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)`)
+	githubRepoIssueRE  = regexp.MustCompile(`\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)\b`)
+	githubClosingRefRE = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|issue)\s+#([1-9][0-9]*)\b`)
+	githubBareIssueRE  = regexp.MustCompile(`(?:^|[\s(\[,:])#([1-9][0-9]{0,5})\b`)
+)
+
+// IssueSnapshot captures a GitHub issue's metadata, body, labels, and discussion comments.
+type IssueSnapshot struct {
+	Owner     string      `json:"owner"`
+	Repo      string      `json:"repo"`
+	Number    int         `json:"number"`
+	URL       string      `json:"url"`
+	Title     string      `json:"title"`
+	Body      string      `json:"body"`
+	State     string      `json:"state"` // "open" | "closed"
+	Author    string      `json:"author"`
+	Labels    []string    `json:"labels,omitempty"`
+	Assignees []string    `json:"assignees,omitempty"`
+	CreatedAt time.Time   `json:"created_at"`
+	UpdatedAt time.Time   `json:"updated_at"`
+	Comments  []PRComment `json:"comments,omitempty"`
+}
+
+// ParseIssueURL extracts owner, repo, and issue number from a GitHub issue URL.
+func ParseIssueURL(rawURL string) (owner, repo string, number int, ok bool) {
+	m := githubIssueLinkRE.FindStringSubmatch(strings.TrimSpace(rawURL))
+	if len(m) != 4 {
+		return "", "", 0, false
+	}
+	num, err := strconv.Atoi(m[3])
+	if err != nil || num <= 0 {
+		return "", "", 0, false
+	}
+	return m[1], m[2], num, true
+}
+
+// ExtractIssueNumbers finds unique sorted GitHub issue numbers referenced in text for targetRepo (owner/name).
+// It matches full issue URLs, explicit owner/repo#N refs, keyword refs (Fixes/Closes/Resolves/Issue #N),
+// and bare #N refs when targetRepo is provided.
+func ExtractIssueNumbers(targetRepo, text string) []int {
+	targetNorm := strings.ToLower(strings.TrimSpace(targetRepo))
+	seen := make(map[int]struct{})
+	add := func(raw string) {
+		n, err := strconv.Atoi(raw)
+		if err == nil && n > 0 {
+			seen[n] = struct{}{}
+		}
+	}
+
+	for _, m := range githubIssueLinkRE.FindAllStringSubmatch(text, -1) {
+		if len(m) != 4 {
+			continue
+		}
+		refRepo := strings.ToLower(m[1] + "/" + m[2])
+		if targetNorm == "" || refRepo == targetNorm {
+			add(m[3])
+		}
+	}
+	for _, m := range githubRepoIssueRE.FindAllStringSubmatch(text, -1) {
+		if len(m) != 3 {
+			continue
+		}
+		if targetNorm == "" || strings.EqualFold(m[1], targetNorm) {
+			add(m[2])
+		}
+	}
+	for _, m := range githubClosingRefRE.FindAllStringSubmatch(text, -1) {
+		if len(m) == 2 {
+			add(m[1])
+		}
+	}
+	for _, m := range githubBareIssueRE.FindAllStringSubmatch(text, -1) {
+		if len(m) == 2 {
+			add(m[1])
+		}
+	}
+
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// ExtractClosingIssueNumbers extracts only explicit closing references (Closes/Fixes/Resolves #N)
+// or full GitHub issue URLs paired with closing keywords from a pull request body.
+func ExtractClosingIssueNumbers(targetRepo, text string) []int {
+	targetNorm := strings.ToLower(strings.TrimSpace(targetRepo))
+	seen := make(map[int]struct{})
+	add := func(raw string) {
+		n, err := strconv.Atoi(raw)
+		if err == nil && n > 0 {
+			seen[n] = struct{}{}
+		}
+	}
+
+	closingURLRE := regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)`)
+	for _, m := range closingURLRE.FindAllStringSubmatch(text, -1) {
+		if len(m) == 4 && (targetNorm == "" || strings.EqualFold(m[1]+"/"+m[2], targetNorm)) {
+			add(m[3])
+		}
+	}
+	closingRepoRE := regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)\b`)
+	for _, m := range closingRepoRE.FindAllStringSubmatch(text, -1) {
+		if len(m) == 3 && (targetNorm == "" || strings.EqualFold(m[1], targetNorm)) {
+			add(m[2])
+		}
+	}
+	closingLocalRE := regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#([1-9][0-9]*)\b`)
+	for _, m := range closingLocalRE.FindAllStringSubmatch(text, -1) {
+		if len(m) == 2 {
+			add(m[1])
+		}
+	}
+
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
+}
+
+type githubIssuePayload struct {
+	Number      int             `json:"number"`
+	HTMLURL     string          `json:"html_url"`
+	Title       string          `json:"title"`
+	Body        string          `json:"body"`
+	State       string          `json:"state"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
+	PullRequest json.RawMessage `json:"pull_request,omitempty"`
+	User        struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	Labels []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
+	Assignees []struct {
+		Login string `json:"login"`
+	} `json:"assignees"`
+}
+
+func decodeIssueSnapshot(owner, repo string, p githubIssuePayload) IssueSnapshot {
+	snap := IssueSnapshot{
+		Owner:     owner,
+		Repo:      repo,
+		Number:    p.Number,
+		URL:       strings.TrimSpace(p.HTMLURL),
+		Title:     strings.TrimSpace(p.Title),
+		Body:      strings.TrimSpace(p.Body),
+		State:     strings.ToLower(strings.TrimSpace(p.State)),
+		Author:    strings.TrimSpace(p.User.Login),
+		CreatedAt: p.CreatedAt,
+		UpdatedAt: p.UpdatedAt,
+	}
+	if snap.URL == "" && p.Number > 0 {
+		snap.URL = fmt.Sprintf("https://github.com/%s/%s/issues/%d", owner, repo, p.Number)
+	}
+	for _, lb := range p.Labels {
+		if name := strings.TrimSpace(lb.Name); name != "" {
+			snap.Labels = append(snap.Labels, name)
+		}
+	}
+	for _, as := range p.Assignees {
+		if login := strings.TrimSpace(as.Login); login != "" {
+			snap.Assignees = append(snap.Assignees, login)
+		}
+	}
+	return snap
+}
+
+// ListIssues lists standalone GitHub issues (filtering out pull requests) sorted by updated_at descending.
+func (c *PRReviewClient) ListIssues(ctx context.Context, owner, repo, state string, since time.Time, limit int) ([]IssueSnapshot, error) {
+	if !c.Enabled() {
+		return nil, ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" {
+		return nil, fmt.Errorf("owner and repo are required")
+	}
+	st := strings.ToLower(strings.TrimSpace(state))
+	switch st {
+	case "", "open", "closed", "all":
+		if st == "" {
+			st = "open"
+		}
+	default:
+		st = "open"
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+
+	params := url.Values{}
+	params.Set("state", st)
+	params.Set("sort", "updated")
+	params.Set("direction", "desc")
+	params.Set("per_page", strconv.Itoa(limit))
+	if !since.IsZero() {
+		params.Set("since", since.UTC().Format(time.RFC3339))
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues?%s", c.apiBase, owner, repo, params.Encode())
+	status, raw, err := c.do(ctx, http.MethodGet, endpoint, "application/vnd.github+json", nil, 512<<10)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("github list issues %s/%s status %d: %s", owner, repo, status, strings.TrimSpace(string(raw)))
+	}
+	var items []githubIssuePayload
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, fmt.Errorf("decode issues %s/%s: %w", owner, repo, err)
+	}
+	var out []IssueSnapshot
+	for _, it := range items {
+		// GitHub's /issues endpoint includes pull requests with a non-empty pull_request field.
+		if len(it.PullRequest) > 0 && strings.TrimSpace(string(it.PullRequest)) != "null" {
+			continue
+		}
+		out = append(out, decodeIssueSnapshot(owner, repo, it))
+	}
+	return out, nil
+}
+
+// GetIssue fetches a single standalone GitHub issue plus its conversation comments.
+func (c *PRReviewClient) GetIssue(ctx context.Context, owner, repo string, number int) (IssueSnapshot, error) {
+	var snap IssueSnapshot
+	if !c.Enabled() {
+		return snap, ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" || number <= 0 {
+		return snap, fmt.Errorf("invalid issue reference %s/%s#%d", owner, repo, number)
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d", c.apiBase, owner, repo, number)
+	status, raw, err := c.do(ctx, http.MethodGet, endpoint, "application/vnd.github+json", nil, 256<<10)
+	if err != nil {
+		return snap, err
+	}
+	if status < 200 || status >= 300 {
+		return snap, fmt.Errorf("github get issue %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
+	}
+	var payload githubIssuePayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return snap, fmt.Errorf("decode issue %s/%s#%d: %w", owner, repo, number, err)
+	}
+	if len(payload.PullRequest) > 0 && strings.TrimSpace(string(payload.PullRequest)) != "null" {
+		return snap, fmt.Errorf("%s/%s#%d is a pull request, not an issue", owner, repo, number)
+	}
+	snap = decodeIssueSnapshot(owner, repo, payload)
+	snap.Comments = c.fetchIssueComments(ctx, owner, repo, number)
+	return snap, nil
+}
+
+func (c *PRReviewClient) fetchIssueComments(ctx context.Context, owner, repo string, number int) []PRComment {
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=30", c.apiBase, owner, repo, number)
+	status, raw, err := c.do(ctx, http.MethodGet, endpoint, "application/vnd.github+json", nil, 256<<10)
+	if err != nil || status < 200 || status >= 300 {
+		return nil
+	}
+	var items []struct {
+		ID        int64     `json:"id"`
+		Body      string    `json:"body"`
+		CreatedAt time.Time `json:"created_at"`
+		User      struct {
+			Login string `json:"login"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil
+	}
+	var out []PRComment
+	for _, it := range items {
+		if strings.TrimSpace(it.Body) == "" {
+			continue
+		}
+		out = append(out, PRComment{
+			ID:        it.ID,
+			Author:    strings.TrimSpace(it.User.Login),
+			Body:      strings.TrimSpace(it.Body),
+			CreatedAt: it.CreatedAt,
+		})
+	}
+	return out
+}
+
+// CloseIssue transitions an open GitHub issue to closed with the given state_reason ("completed" or "not_planned").
+func (c *PRReviewClient) CloseIssue(ctx context.Context, owner, repo string, number int, reason string) error {
+	if !c.Enabled() {
+		return ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" || number <= 0 {
+		return fmt.Errorf("invalid issue reference %s/%s#%d", owner, repo, number)
+	}
+	stateReason := strings.ToLower(strings.TrimSpace(reason))
+	if stateReason != "not_planned" {
+		stateReason = "completed"
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d", c.apiBase, owner, repo, number)
+	status, raw, err := c.do(ctx, http.MethodPatch, endpoint, "application/vnd.github+json", map[string]any{
+		"state":        "closed",
+		"state_reason": stateReason,
+	}, 64<<10)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("github close issue %s/%s#%d status %d: %s", owner, repo, number, status, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}

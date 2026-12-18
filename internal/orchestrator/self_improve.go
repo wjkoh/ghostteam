@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wjkoh/ghostteam/internal/builder"
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/ghostbook"
 	"github.com/wjkoh/ghostteam/internal/policy"
@@ -281,7 +282,9 @@ func (o *Orchestrator) RunAutonomousSelfImprovement(ctx context.Context, now tim
 			o.log.Warn("autonomous self-improve cloudrun dispatch failed", "repo", repo, "title", title, "err", dErr)
 			continue
 		}
-		o.trackCloudRunPRJob(ctx, exec, repo, title, branchName, now)
+		linkedIssues := builder.ExtractIssueNumbers(repo, prop.Title+"\n"+prop.TriggerSource+"\n"+prop.ProblemEvidence+"\n"+prop.ProposedChange)
+		o.trackCloudRunPRJobWithDevTask(ctx, exec, repo, title, branchName, "", now, linkedIssues...)
+		o.notifyIssuesDevStarted(ctx, repo, linkedIssues, exec.TaskID, branchName)
 		prsToday++
 		_ = o.store.SetRuntimeValue(ctx, dayKey, strconv.Itoa(prsToday))
 		_ = o.store.SetRuntimeValue(ctx, propHash, "dispatched:"+exec.TaskID)
@@ -553,6 +556,7 @@ func (o *Orchestrator) prAuthorshipAndBodyRules() string {
 	b.WriteString("## 3. Impact and Trade-Offs\nTangible user or operator benefit plus an honest net-positive vs. net-negative check.\n")
 	b.WriteString("## 4. Complexity Audit\nExact files touched, `git diff --stat` LOC delta, any new state or dependencies, and why payoff justifies complexity.\n")
 	b.WriteString("## 5. Verification\nExact `go vet ./...`, `CGO_ENABLED=1 go test -race -count=1 ./...`, and static build pass output.\n")
+	b.WriteString("\nGITHUB ISSUE LINKING: If this pull request resolves one or more GitHub issues, include `Closes #<number>` lines in the PR body so GitHub links and closes them on merge.\n")
 	if name, email := parseNameEmail(commitAuthor); name != "" && email != "" {
 		fmt.Fprintf(&b, "\nGIT COMMIT AUTHOR (REQUIRED before committing): Run `git config user.name %q && git config user.email %q` so the primary git author is distinct from the co-author trailer and GitHub displays both authors.", name, email)
 	}
@@ -573,6 +577,11 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 		return fmt.Errorf("repository %q is not in self_improve_repos", repo)
 	}
 	branchName := fmt.Sprintf("agent/approved-%d", time.Now().UTC().Unix())
+	linkedIssues := builder.ExtractIssueNumbers(repo, apr.Body+"\n"+meta.Title+"\n"+meta.TriggerSource)
+	issueCloseNote := ""
+	if closes := formatClosesLines(linkedIssues); closes != "" {
+		issueCloseNote = fmt.Sprintf("\n7) Include these exact closing lines in the Pull Request body so GitHub links and auto-closes the issue on merge:\n%s\n", closes)
+	}
 	taskPrompt := fmt.Sprintf(
 		"Admin-approved self-improvement READY-FOR-REVIEW PR for repository https://github.com/%s.git.\n\n%s\n\n"+
 			"STRICT RULES:\n"+
@@ -581,8 +590,8 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 			"3) Implement the approved change cleanly with full unit tests and zero real PII, emails, tokens, or organization names.\n"+
 			"4) Run full repository verification and verify green.\n"+
 			"5) Push branch %s and open a Ready-for-Review GitHub Pull Request (\"draft\": false via GitHub REST API POST https://api.github.com/repos/%s/pulls using Authorization: Bearer ${GITHUB_TOKEN}) so GitHub Actions CI and Gemini Code Assist run immediately.\n"+
-			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.\n\n%s",
-		repo, strings.TrimSpace(apr.Body), repo, branchName, branchName, repo, repo, o.prAuthorshipAndBodyRules(),
+			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.%s\n\n%s",
+		repo, strings.TrimSpace(apr.Body), repo, branchName, branchName, repo, repo, issueCloseNote, o.prAuthorshipAndBodyRules(),
 	)
 	authorName, authorEmail := parseNameEmail(o.wl.PRCommitAuthor)
 	payloadMap := map[string]any{
@@ -610,7 +619,8 @@ func (o *Orchestrator) executeSelfImproveApproval(ctx context.Context, apr store
 	if o.telemetry != nil {
 		o.telemetry.RecordEvent("cloudrun_dispatch", true)
 	}
-	o.trackCloudRunPRJob(ctx, exec, repo, meta.Title, branchName, time.Now().UTC())
+	o.trackCloudRunPRJobWithDevTask(ctx, exec, repo, meta.Title, branchName, "", time.Now().UTC(), linkedIssues...)
+	o.notifyIssuesDevStarted(ctx, repo, linkedIssues, exec.TaskID, branchName)
 	dayKey := selfImproveDailyCountPrefix + time.Now().UTC().Format("2006-01-02")
 	prsToday := 0
 	if rawCount, ok, _ := o.store.GetRuntimeValue(ctx, dayKey); ok {
@@ -660,6 +670,11 @@ func (o *Orchestrator) hasActiveSelfImproveForRepo(ctx context.Context, repo str
 
 func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo string, prop ImprovementProposal, eval PersonaPanelEvaluation, scorecard string) (cloudrun.Execution, string, error) {
 	branchName := fmt.Sprintf("agent/pr-%d", time.Now().UTC().Unix())
+	linkedIssues := builder.ExtractIssueNumbers(repo, prop.Title+"\n"+prop.TriggerSource+"\n"+prop.ProblemEvidence+"\n"+prop.ProposedChange)
+	issueCloseNote := ""
+	if closes := formatClosesLines(linkedIssues); closes != "" {
+		issueCloseNote = fmt.Sprintf("\n7) Include these exact closing lines in the Pull Request body so GitHub links and auto-closes the issue on merge:\n%s\n", closes)
+	}
 	taskPrompt := fmt.Sprintf(
 		"Autonomous multi-persona self-improvement READY-FOR-REVIEW PR for repository https://github.com/%s.git.\n"+
 			"Title: %s\n"+
@@ -673,9 +688,9 @@ func (o *Orchestrator) dispatchAutonomousImprovePR(ctx context.Context, repo str
 			"3) Implement the change cleanly with full unit tests and zero real PII, emails, tokens, or organization names.\n"+
 			"4) Run full repository verification (go vet, go test -race, static build or repo verify scripts) and verify green.\n"+
 			"5) Push branch %s and open a Ready-for-Review GitHub Pull Request (\"draft\": false via GitHub REST API POST https://api.github.com/repos/%s/pulls using Bearer ${GITHUB_TOKEN}) so GitHub Actions CI and Gemini Code Assist run immediately.\n"+
-			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.\n\n%s",
+			"6) Include the exact created GitHub Pull Request URL (https://github.com/%s/pull/<number>) verbatim in your final answer.%s\n\n%s",
 		repo, prop.Title, prop.TriggerSource, prop.ProblemEvidence, prop.ProposedChange,
-		eval.MinScore, eval.AvgScore, scorecard, repo, branchName, branchName, repo, repo, o.prAuthorshipAndBodyRules(),
+		eval.MinScore, eval.AvgScore, scorecard, repo, branchName, branchName, repo, repo, issueCloseNote, o.prAuthorshipAndBodyRules(),
 	)
 	authorName, authorEmail := parseNameEmail(o.wl.PRCommitAuthor)
 	payloadMap := map[string]any{
@@ -707,6 +722,7 @@ type trackedWorkerJob struct {
 	Title        string    `json:"title"`
 	Branch       string    `json:"branch"`
 	ResultGCSURI string    `json:"result_gcs_uri"`
+	LinkedIssues []int     `json:"linked_issues,omitempty"`
 	DispatchedAt time.Time `json:"dispatched_at"`
 }
 
@@ -714,7 +730,7 @@ func (o *Orchestrator) trackCloudRunPRJob(ctx context.Context, exec cloudrun.Exe
 	o.trackCloudRunPRJobWithDevTask(ctx, exec, repo, title, branch, "", now)
 }
 
-func (o *Orchestrator) trackCloudRunPRJobWithDevTask(ctx context.Context, exec cloudrun.Execution, repo, title, branch, devTaskID string, now time.Time) {
+func (o *Orchestrator) trackCloudRunPRJobWithDevTask(ctx context.Context, exec cloudrun.Execution, repo, title, branch, devTaskID string, now time.Time, linkedIssues ...int) {
 	if strings.TrimSpace(exec.ResultGCSURI) == "" || strings.TrimSpace(exec.TaskID) == "" {
 		return
 	}
@@ -734,6 +750,7 @@ func (o *Orchestrator) trackCloudRunPRJobWithDevTask(ctx context.Context, exec c
 		Title:        strings.TrimSpace(title),
 		Branch:       strings.TrimSpace(branch),
 		ResultGCSURI: strings.TrimSpace(exec.ResultGCSURI),
+		LinkedIssues: mergeUniqueInts(linkedIssues),
 		DispatchedAt: now.UTC(),
 	})
 	if b, err := json.Marshal(jobs); err == nil {
@@ -849,7 +866,9 @@ func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Tim
 			fmt.Fprintf(&msg, "\n• %s", html.EscapeString(truncateRunes(summary, 280)))
 		}
 		if prURL != "" {
-			if o.prGitHub != nil && o.prReviewPanel() != nil && o.EnqueuePRForReview(ctx, job.Repo, job.Title, job.Branch, prURL, job.TaskID, summary, now) {
+			linkedIssues := mergeUniqueInts(job.LinkedIssues, builder.ExtractClosingIssueNumbers(job.Repo, summary))
+			o.notifyIssuesPROpened(ctx, job.Repo, linkedIssues, prURL)
+			if o.prGitHub != nil && o.prReviewPanel() != nil && o.EnqueuePRForReview(ctx, job.Repo, job.Title, job.Branch, prURL, job.TaskID, summary, now, linkedIssues...) {
 				fmt.Fprintf(&msg, "\n• Entered 1-round 3-persona PR review gate (waiting for CI + Gemini Code Assist)")
 				fmt.Fprintf(&msg, "\n\n<a href=\"%s\">View Pull Request on GitHub</a>", html.EscapeString(prURL))
 			} else {

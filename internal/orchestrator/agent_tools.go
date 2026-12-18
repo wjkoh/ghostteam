@@ -159,6 +159,34 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 			},
 		})
 	}
+	if o.issueGitHub() != nil && len(o.allowedGitHubIssueRepos()) > 0 {
+		tools = append(tools,
+			AgentToolSpec{
+				Name:        "list_github_issues",
+				Description: "List GitHub issues across allowlisted repositories (strictly read-only; filters out pull requests).",
+				Parameters: map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"repo":  map[string]any{"type": "STRING", "description": "Optional owner/repo slug from allowlisted repos; omit to list across all allowlisted repos"},
+						"state": map[string]any{"type": "STRING", "enum": []string{"open", "closed", "all"}, "description": "Issue state filter (default open)"},
+						"limit": map[string]any{"type": "INTEGER", "description": "Maximum issues per repo (1-20, default 10)"},
+					},
+				},
+			},
+			AgentToolSpec{
+				Name:        "get_github_issue",
+				Description: "Read the full body, labels, and discussion comments of a specific GitHub issue in an allowlisted repository.",
+				Parameters: map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"repo":   map[string]any{"type": "STRING", "description": "Allowlisted owner/repo slug"},
+						"number": map[string]any{"type": "INTEGER", "description": "GitHub issue number"},
+					},
+					"required": []string{"repo", "number"},
+				},
+			},
+		)
+	}
 
 	if !readOnly {
 		tools = append(tools,
@@ -543,6 +571,105 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			"task_id":        exec.TaskID,
 			"execution":      exec.Name,
 			"result_gcs_uri": exec.ResultGCSURI,
+		}, nil
+
+	case "list_github_issues":
+		gh := o.issueGitHub()
+		if gh == nil {
+			return map[string]any{"error": "github issue client not configured"}, nil
+		}
+		allowed := o.allowedGitHubIssueRepos()
+		if len(allowed) == 0 {
+			return map[string]any{"error": "no allowlisted github issue repositories configured"}, nil
+		}
+		reqRepo := normalizeRepoSlug(strArg("repo"))
+		targetRepos := allowed
+		if reqRepo != "" {
+			if !o.isAllowedGitHubIssueRepo(reqRepo) {
+				return map[string]any{"error": fmt.Sprintf("repository %q is not allowlisted", reqRepo)}, nil
+			}
+			targetRepos = []string{reqRepo}
+		}
+		state := strings.ToLower(strArg("state"))
+		if state == "" {
+			state = "open"
+		}
+		lim := intArg("limit", 10)
+		if lim > 20 {
+			lim = 20
+		}
+		var rows []map[string]any
+		for _, slug := range targetRepos {
+			owner, repoName, ok := splitRepoSlug(slug)
+			if !ok {
+				continue
+			}
+			issues, err := gh.ListIssues(ctx, owner, repoName, state, time.Time{}, lim)
+			if err != nil {
+				return nil, err
+			}
+			for _, iss := range issues {
+				rows = append(rows, map[string]any{
+					"repo":       slug,
+					"number":     iss.Number,
+					"title":      iss.Title,
+					"state":      iss.State,
+					"author":     iss.Author,
+					"labels":     iss.Labels,
+					"url":        iss.URL,
+					"updated_at": iss.UpdatedAt.UTC().Format(time.RFC3339),
+					"excerpt":    truncateRunes(iss.Body, 400),
+				})
+			}
+		}
+		return map[string]any{"issues": rows, "count": len(rows)}, nil
+
+	case "get_github_issue":
+		gh := o.issueGitHub()
+		if gh == nil {
+			return map[string]any{"error": "github issue client not configured"}, nil
+		}
+		reqRepo := normalizeRepoSlug(strArg("repo"))
+		if reqRepo == "" {
+			if allowed := o.allowedGitHubIssueRepos(); len(allowed) == 1 {
+				reqRepo = allowed[0]
+			}
+		}
+		if !o.isAllowedGitHubIssueRepo(reqRepo) {
+			return map[string]any{"error": fmt.Sprintf("repository %q is not allowlisted", reqRepo)}, nil
+		}
+		num := intArg("number", 0)
+		if num <= 0 {
+			return map[string]any{"error": "positive issue number is required"}, nil
+		}
+		owner, repoName, ok := splitRepoSlug(reqRepo)
+		if !ok {
+			return map[string]any{"error": "invalid repository slug"}, nil
+		}
+		iss, err := gh.GetIssue(ctx, owner, repoName, num)
+		if err != nil {
+			return nil, err
+		}
+		comments := make([]map[string]any, 0, len(iss.Comments))
+		for _, c := range iss.Comments {
+			comments = append(comments, map[string]any{
+				"author":     c.Author,
+				"created_at": c.CreatedAt.UTC().Format(time.RFC3339),
+				"body":       truncateRunes(c.Body, 1200),
+			})
+		}
+		return map[string]any{
+			"repo":       reqRepo,
+			"number":     iss.Number,
+			"title":      iss.Title,
+			"state":      iss.State,
+			"author":     iss.Author,
+			"labels":     iss.Labels,
+			"assignees":  iss.Assignees,
+			"url":        iss.URL,
+			"updated_at": iss.UpdatedAt.UTC().Format(time.RFC3339),
+			"body":       truncateRunes(iss.Body, 8000),
+			"comments":   comments,
 		}, nil
 	}
 

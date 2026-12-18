@@ -55,6 +55,8 @@ type Whitelist struct {
 	RawMediaRetentionDays        int                `json:"raw_media_retention_days,omitempty"`
 	EditorialPersonaGateMode     string             `json:"editorial_persona_gate_mode,omitempty"`
 	SelfImproveRepos             []string           `json:"self_improve_repos,omitempty"`
+	GitHubIssueRepos             []string           `json:"github_issue_repos,omitempty"`
+	GitHubIssuePollMinutes       int                `json:"github_issue_poll_minutes,omitempty"`
 	SelfImproveIntervalHours     int                `json:"self_improve_interval_hours,omitempty"`
 	SelfImproveMaxPRsPerDay      int                `json:"self_improve_max_prs_per_day,omitempty"`
 	SelfImproveMinScore          float64            `json:"self_improve_min_score,omitempty"`

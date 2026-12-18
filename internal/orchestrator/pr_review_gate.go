@@ -41,6 +41,7 @@ type trackedPRReview struct {
 	Branch              string    `json:"branch"`
 	TaskID              string    `json:"task_id"`
 	Summary             string    `json:"summary"`
+	LinkedIssues        []int     `json:"linked_issues,omitempty"`
 	EnqueuedAt          time.Time `json:"enqueued_at"`
 	Stage               string    `json:"stage,omitempty"` // "" (blind_review) | "awaiting_human"
 	ReadyForHumanAt     time.Time `json:"ready_for_human_at,omitempty"`
@@ -69,7 +70,7 @@ func (o *Orchestrator) prReviewPanel() PRReviewPanel {
 
 // EnqueuePRForReview registers a newly opened Ready-for-Review PR into the 1-round multi-persona GitHub PR review gate,
 // requests configured human reviewers (skipping self-author safely), and records the handoff trajectory.
-func (o *Orchestrator) EnqueuePRForReview(ctx context.Context, repo, title, branch, prURL, taskID, summary string, now time.Time) bool {
+func (o *Orchestrator) EnqueuePRForReview(ctx context.Context, repo, title, branch, prURL, taskID, summary string, now time.Time, linkedIssues ...int) bool {
 	owner, repoName, number, ok := builder.ParsePRURL(prURL)
 	if !ok {
 		return false
@@ -112,16 +113,17 @@ func (o *Orchestrator) EnqueuePRForReview(ctx context.Context, repo, title, bran
 	}
 
 	queue = append(queue, trackedPRReview{
-		Repo:       canonicalRepo,
-		Owner:      owner,
-		RepoName:   repoName,
-		PRNumber:   number,
-		PRURL:      strings.TrimSpace(prURL),
-		Title:      strings.TrimSpace(title),
-		Branch:     strings.TrimSpace(branch),
-		TaskID:     strings.TrimSpace(taskID),
-		Summary:    truncateRunes(strings.TrimSpace(summary), 900),
-		EnqueuedAt: now.UTC(),
+		Repo:         canonicalRepo,
+		Owner:        owner,
+		RepoName:     repoName,
+		PRNumber:     number,
+		PRURL:        strings.TrimSpace(prURL),
+		Title:        strings.TrimSpace(title),
+		Branch:       strings.TrimSpace(branch),
+		TaskID:       strings.TrimSpace(taskID),
+		Summary:      truncateRunes(strings.TrimSpace(summary), 900),
+		LinkedIssues: mergeUniqueInts(linkedIssues),
+		EnqueuedAt:   now.UTC(),
 	})
 	if b, err := json.Marshal(queue); err == nil {
 		_ = o.store.SetRuntimeValue(ctx, prReviewGateQueueKey, string(b))
@@ -197,6 +199,9 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 			continue
 		}
 		if snap.State != "open" || snap.Merged {
+			if snap.Merged {
+				o.closeLinkedIssuesOnPRMerge(ctx, item.Owner, item.RepoName, item.PRURL, item.LinkedIssues, snap.Body, primaryAdminID)
+			}
 			processed++
 			continue
 		}

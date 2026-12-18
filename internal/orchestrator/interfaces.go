@@ -580,6 +580,15 @@ type PRGitHubClient interface {
 	ClosePullRequest(ctx context.Context, owner, repo string, number int) error
 }
 
+// GitHubIssueClient abstracts GitHub REST issue listing, reading, commenting, and closing.
+// *builder.PRReviewClient satisfies both PRGitHubClient and GitHubIssueClient automatically.
+type GitHubIssueClient interface {
+	ListIssues(ctx context.Context, owner, repo, state string, since time.Time, limit int) ([]builder.IssueSnapshot, error)
+	GetIssue(ctx context.Context, owner, repo string, number int) (builder.IssueSnapshot, error)
+	PostIssueComment(ctx context.Context, owner, repo string, number int, body string) error
+	CloseIssue(ctx context.Context, owner, repo string, number int, reason string) error
+}
+
 // PRDiffReviewRequest provides a live pull request diff, 5-section body, CI checks, and Gemini Code Assist comments
 // to the 3-persona post-PR review panel.
 type PRDiffReviewRequest struct {

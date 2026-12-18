@@ -25,6 +25,7 @@ type SupervisorResult struct {
 	BookCommits       int
 	PromotedGoals     int
 	GroupDigests      int
+	GitHubIssues      int
 	AutonomousPRs     int
 	DecisionProposals int
 }
@@ -77,6 +78,18 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		res.CompiledPatches += recovered
 	}
 
+	// Step 0b3: Passive GitHub Issue Ingest Sweep polls allowlisted repositories for new or updated issues,
+	// stores them in private working memory, and compiles substantive open issues into the Master Book.
+	if ghIngested, ghCompiled, ghErr := o.RunGitHubIssueIngestSweep(ctx, now); ghErr == nil {
+		res.GitHubIssues = ghIngested
+		res.CompiledPatches += ghCompiled
+		if ghIngested > 0 && o.telemetry != nil {
+			o.telemetry.RecordEvent("github_issue_ingest", true)
+		}
+	} else if !errors.Is(ghErr, policy.ErrSystemPaused) {
+		o.log.Warn("github issue ingest sweep error", "err", ghErr)
+	}
+
 	// Step 0c: Reconcile finished Cloud Run PR worker results (non-blocking GCS check) and run the
 	// change-triggered Autonomous Multi-Persona Self-Improvement Loop (default 4h cadence, max 2 PRs/day).
 	prDone := o.ReconcileCloudRunPRJobs(ctx, now)
@@ -121,6 +134,7 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 			"book_commits", res.BookCommits,
 			"roster_rooms", rosterRooms,
 			"group_digests", res.GroupDigests,
+			"github_issues", res.GitHubIssues,
 			"pr_reconciled", prDone,
 			"goals_worked", res.GoalsWorked,
 			"compiled_patches", res.CompiledPatches,
@@ -192,7 +206,7 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 	// Select up to 2 goals eligible to run: fresh goals run every 30m, while stalled goals with zero
 	// compiled patches or queued approvals back off exponentially (2h after 1 idle cycle, 6h after 2+ idle cycles)
 	// unless a new Master Book commit or group digest arrived on this tick.
-	freshSignals := res.BookCommits > 0 || res.GroupDigests > 0
+	freshSignals := res.BookCommits > 0 || res.GroupDigests > 0 || res.GitHubIssues > 0
 	var batch []store.Goal
 	for _, g := range activeGoals {
 		if isSkippedNonTicketGoal(g) {
