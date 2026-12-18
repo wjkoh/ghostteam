@@ -187,6 +187,20 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 			},
 		)
 	}
+	if o.repoContentGitHub() != nil && len(o.allowedGitHubIssueRepos()) > 0 {
+		tools = append(tools, AgentToolSpec{
+			Name:        "read_github_repo_file",
+			Description: "List a directory or read a text file from an allowlisted GitHub repository default branch to study real code structure before commenting or planning.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"repo": map[string]any{"type": "STRING", "description": "Allowlisted owner/repo slug"},
+					"path": map[string]any{"type": "STRING", "description": "Directory or file path inside the repo; leave empty for repository root listing"},
+				},
+				"required": []string{"repo"},
+			},
+		})
+	}
 
 	if !readOnly {
 		tools = append(tools,
@@ -670,6 +684,38 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			"updated_at": iss.UpdatedAt.UTC().Format(time.RFC3339),
 			"body":       truncateRunes(iss.Body, 8000),
 			"comments":   comments,
+		}, nil
+
+	case "read_github_repo_file":
+		rc := o.repoContentGitHub()
+		if rc == nil {
+			return map[string]any{"error": "github repo content reader not configured"}, nil
+		}
+		reqRepo := normalizeRepoSlug(strArg("repo"))
+		if !o.isAllowedGitHubIssueRepo(reqRepo) {
+			return map[string]any{"error": fmt.Sprintf("repository %q is not allowlisted", reqRepo)}, nil
+		}
+		owner, repoName, ok := splitRepoSlug(reqRepo)
+		if !ok {
+			return map[string]any{"error": "invalid repository slug"}, nil
+		}
+		content, err := rc.GetRepoContent(ctx, owner, repoName, strArg("path"))
+		if err != nil {
+			return nil, err
+		}
+		if content.Kind == "dir" {
+			return map[string]any{
+				"repo":    reqRepo,
+				"path":    content.Path,
+				"kind":    "dir",
+				"entries": content.Entries,
+			}, nil
+		}
+		return map[string]any{
+			"repo":    reqRepo,
+			"path":    content.Path,
+			"kind":    "file",
+			"content": truncateRunes(content.Content, 12000),
 		}, nil
 	}
 

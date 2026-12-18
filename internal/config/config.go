@@ -59,7 +59,10 @@ type Whitelist struct {
 	GitHubIssuePollMinutes        int                `json:"github_issue_poll_minutes,omitempty"`
 	GitHubIssueTriggerLabel       string             `json:"github_issue_trigger_label,omitempty"`
 	GitHubIssueProposalLabel      string             `json:"github_issue_proposal_label,omitempty"`
+	GitHubIssuePlanLabel          string             `json:"github_issue_plan_label,omitempty"`
 	GitHubIssueMaxProposalsPerDay int                `json:"github_issue_max_proposals_per_day,omitempty"`
+	GitHubIssueProposalStaleDays  int                `json:"github_issue_proposal_stale_days,omitempty"`
+	GitHubIssueHumanStaleDays     int                `json:"github_issue_human_stale_days,omitempty"`
 	SelfImproveIntervalHours      int                `json:"self_improve_interval_hours,omitempty"`
 	SelfImproveMaxPRsPerDay       int                `json:"self_improve_max_prs_per_day,omitempty"`
 	SelfImproveMinScore           float64            `json:"self_improve_min_score,omitempty"`

@@ -2,6 +2,7 @@ package builder
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -435,4 +436,100 @@ func (c *PRReviewClient) RemoveIssueLabel(ctx context.Context, owner, repo strin
 		return nil
 	}
 	return fmt.Errorf("github remove label %q on %s/%s#%d status %d: %s", label, owner, repo, number, status, strings.TrimSpace(string(raw)))
+}
+
+// RepoContent represents either a directory listing or decoded text file fetched from a GitHub repository.
+type RepoContent struct {
+	Path    string   `json:"path"`
+	Kind    string   `json:"kind"` // "file" | "dir"
+	Entries []string `json:"entries,omitempty"`
+	Content string   `json:"content,omitempty"`
+}
+
+// GetRepoContent fetches a directory listing or UTF-8 text file (capped at 16 KiB) from a repository's default branch.
+func (c *PRReviewClient) GetRepoContent(ctx context.Context, owner, repo, filePath string) (RepoContent, error) {
+	var out RepoContent
+	if !c.Enabled() {
+		return out, ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	if owner == "" || repo == "" {
+		return out, fmt.Errorf("owner and repo are required")
+	}
+	cleanPath := strings.Trim(strings.TrimSpace(filePath), "/")
+	if strings.Contains(cleanPath, "..") {
+		return out, fmt.Errorf("invalid repository path %q", filePath)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/contents", c.apiBase, owner, repo)
+	if cleanPath != "" {
+		var escaped []string
+		for _, seg := range strings.Split(cleanPath, "/") {
+			if seg != "" {
+				escaped = append(escaped, url.PathEscape(seg))
+			}
+		}
+		endpoint += "/" + strings.Join(escaped, "/")
+	}
+	status, raw, err := c.do(ctx, http.MethodGet, endpoint, "application/vnd.github+json", nil, 256<<10)
+	if err != nil {
+		return out, err
+	}
+	if status < 200 || status >= 300 {
+		return out, fmt.Errorf("github get content %s/%s:%s status %d: %s", owner, repo, cleanPath, status, strings.TrimSpace(string(raw)))
+	}
+
+	trimmed := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(trimmed, "[") {
+		var items []struct {
+			Name string `json:"name"`
+			Path string `json:"path"`
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return out, fmt.Errorf("decode directory %s/%s:%s: %w", owner, repo, cleanPath, err)
+		}
+		entries := make([]string, 0, len(items))
+		for _, it := range items {
+			label := it.Path
+			if label == "" {
+				label = it.Name
+			}
+			if it.Type == "dir" {
+				label += "/"
+			}
+			entries = append(entries, label)
+		}
+		return RepoContent{
+			Path:    cleanPath,
+			Kind:    "dir",
+			Entries: entries,
+		}, nil
+	}
+
+	var fileResp struct {
+		Path     string `json:"path"`
+		Type     string `json:"type"`
+		Encoding string `json:"encoding"`
+		Content  string `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &fileResp); err != nil {
+		return out, fmt.Errorf("decode file %s/%s:%s: %w", owner, repo, cleanPath, err)
+	}
+	decoded := fileResp.Content
+	if strings.EqualFold(strings.TrimSpace(fileResp.Encoding), "base64") {
+		cleanB64 := strings.ReplaceAll(strings.ReplaceAll(fileResp.Content, "\n", ""), "\r", "")
+		if b, dErr := base64.StdEncoding.DecodeString(cleanB64); dErr == nil {
+			decoded = string(b)
+		}
+	}
+	const maxFileBytes = 16 << 10
+	if len(decoded) > maxFileBytes {
+		decoded = decoded[:maxFileBytes] + "\n... (truncated)"
+	}
+	return RepoContent{
+		Path:    fileResp.Path,
+		Kind:    "file",
+		Content: decoded,
+	}, nil
 }

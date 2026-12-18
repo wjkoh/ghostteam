@@ -90,6 +90,16 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		o.log.Warn("github issue ingest sweep error", "err", ghErr)
 	}
 
+	// Step 0b4: Daily GitHub Issue Hygiene Sweep auto-closes stale or superseded agent-proposals as not_planned
+	// and flags stale or potentially obsolete human issues without auto-closing them.
+	if closedIssues, flaggedIssues, hErr := o.RunGitHubIssueHygieneSweep(ctx, now); hErr == nil {
+		if (closedIssues > 0 || flaggedIssues > 0) && o.telemetry != nil {
+			o.telemetry.RecordEvent("github_issue_hygiene", true)
+		}
+	} else if !errors.Is(hErr, policy.ErrSystemPaused) {
+		o.log.Warn("github issue hygiene sweep error", "err", hErr)
+	}
+
 	// Step 0c: Reconcile finished Cloud Run PR worker results (non-blocking GCS check) and run the
 	// change-triggered Autonomous Multi-Persona Self-Improvement Loop (default 4h cadence, max 2 PRs/day).
 	prDone := o.ReconcileCloudRunPRJobs(ctx, now)

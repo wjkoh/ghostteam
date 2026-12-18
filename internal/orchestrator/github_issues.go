@@ -19,19 +19,24 @@ import (
 )
 
 const (
-	githubIssueLastPollKey         = "github_issue_last_poll_at"
-	githubIssueCursorPrefix        = "github_issue_cursor:"
-	githubIssueDigestPrefix        = "github_issue_digest:"
-	githubIssueCommentedPrefix     = "github_issue_commented:"
-	githubIssueDispatchedPrefix    = "github_issue_dispatched:"
-	githubIssueProposalsDayPrefix  = "github_issue_proposals_day:"
-	defaultGitHubIssuePollMins     = 3
-	defaultGitHubIssueTriggerLabel = "ghostteam"
-	defaultGitHubIssueProposalLbl  = "agent-proposal"
-	defaultGitHubIssueInProgLabel  = "in-progress"
-	defaultGitHubIssueMaxPropDay   = 2
-	githubIssueDispatchCooldown    = 10 * time.Minute
-	githubIssueBotStatusMarker     = "<!-- ghostteam-issue-sync -->"
+	githubIssueLastPollKey          = "github_issue_last_poll_at"
+	githubIssueCursorPrefix         = "github_issue_cursor:"
+	githubIssueDigestPrefix         = "github_issue_digest:"
+	githubIssueCommentedPrefix      = "github_issue_commented:"
+	githubIssueDispatchedPrefix     = "github_issue_dispatched:"
+	githubIssueProposalsDayPrefix   = "github_issue_proposals_day:"
+	defaultGitHubIssuePollMins      = 3
+	defaultGitHubIssueTriggerLabel  = "ghostteam"
+	defaultGitHubIssueProposalLbl   = "agent-proposal"
+	defaultGitHubIssuePlanLabel     = "plan"
+	defaultGitHubIssueInProgLabel   = "in-progress"
+	defaultGitHubIssueStaleLabel    = "stale"
+	defaultGitHubIssueMaxPropDay    = 2
+	defaultGitHubIssuePropStaleDays = 14
+	defaultGitHubIssueHumStaleDays  = 30
+	githubIssueDispatchCooldown     = 10 * time.Minute
+	githubIssueBotStatusMarker      = "<!-- ghostteam-issue-sync -->"
+	githubIssuePlanMarker           = "<!-- ghostteam-issue-plan -->"
 )
 
 func (o *Orchestrator) issueGitHub() GitHubIssueClient {
@@ -57,6 +62,27 @@ func (o *Orchestrator) githubIssueProposalLabel() string {
 		return strings.TrimSpace(o.wl.GitHubIssueProposalLabel)
 	}
 	return defaultGitHubIssueProposalLbl
+}
+
+func (o *Orchestrator) githubIssuePlanLabel() string {
+	if o != nil && o.wl != nil && strings.TrimSpace(o.wl.GitHubIssuePlanLabel) != "" {
+		return strings.TrimSpace(o.wl.GitHubIssuePlanLabel)
+	}
+	return defaultGitHubIssuePlanLabel
+}
+
+func (o *Orchestrator) githubIssueProposalStaleDays() int {
+	if o != nil && o.wl != nil && o.wl.GitHubIssueProposalStaleDays > 0 {
+		return o.wl.GitHubIssueProposalStaleDays
+	}
+	return defaultGitHubIssuePropStaleDays
+}
+
+func (o *Orchestrator) githubIssueHumanStaleDays() int {
+	if o != nil && o.wl != nil && o.wl.GitHubIssueHumanStaleDays > 0 {
+		return o.wl.GitHubIssueHumanStaleDays
+	}
+	return defaultGitHubIssueHumStaleDays
 }
 
 func (o *Orchestrator) githubIssueMaxProposalsPerDay() int {
@@ -309,11 +335,19 @@ func (o *Orchestrator) RunGitHubIssueIngestSweep(ctx context.Context, now time.T
 
 			// Always check explicit human trigger label (default "ghostteam") on open allowlisted dev repos
 			// even if the issue body was already ingested earlier.
+			dispatchedNow := false
 			if full.State == "open" && hasIssueLabel(full.Labels, triggerLabel) {
-				o.maybeDispatchTriggeredIssue(ctx, repoSlug, full, primaryAdminID, now)
+				dispatchedNow = o.maybeDispatchTriggeredIssue(ctx, repoSlug, full, primaryAdminID, now)
 			}
 
-			digest := computeIssueHumanDigest(full, triggerLabel, defaultGitHubIssueInProgLabel)
+			// For newly opened human issues (or issues explicitly labeled "plan"), post one upfront
+			// Implementation Plan and Open Questions comment grounded in Master Book and Telegram history.
+			if full.State == "open" && !dispatchedNow {
+				isBootstrapped := !since.IsZero()
+				o.maybePostIssueScopingAnalysis(ctx, repoSlug, full, primaryAdminID, now, isBootstrapped)
+			}
+
+			digest := computeIssueHumanDigest(full, triggerLabel, defaultGitHubIssueInProgLabel, defaultGitHubIssueStaleLabel, o.githubIssuePlanLabel())
 			digestKey := fmt.Sprintf("%s%s#%d", githubIssueDigestPrefix, strings.ToLower(repoSlug), full.Number)
 			if prevDigest, seen, _ := o.store.GetRuntimeValue(ctx, digestKey); seen && prevDigest == digest {
 				continue

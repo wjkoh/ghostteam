@@ -185,6 +185,54 @@ func TestPRReviewClientCreateAndLabelIssues(t *testing.T) {
 	}
 }
 
+func TestPRReviewClientGetRepoContent(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo-v0/contents":
+			_, _ = w.Write([]byte(`[
+				{"name": "README.md", "path": "README.md", "type": "file"},
+				{"name": "src", "path": "src", "type": "dir"}
+			]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/demo-v0/contents/README.md":
+			// base64("Hello Onboarding") = "SGVsbG8gT25ib2FyZGluZw=="
+			_, _ = w.Write([]byte(`{
+				"path": "README.md",
+				"type": "file",
+				"encoding": "base64",
+				"content": "SGVsbG8gT25ib2FyZGluZw==\n"
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewPRReviewClient("test-token", srv.URL)
+	client.SetHTTPClient(srv.Client())
+
+	dir, err := client.GetRepoContent(context.Background(), "acme", "demo-v0", "")
+	if err != nil {
+		t.Fatalf("GetRepoContent root: %v", err)
+	}
+	if dir.Kind != "dir" || len(dir.Entries) != 2 || dir.Entries[1] != "src/" {
+		t.Fatalf("unexpected directory listing: %+v", dir)
+	}
+
+	file, err := client.GetRepoContent(context.Background(), "acme", "demo-v0", "README.md")
+	if err != nil {
+		t.Fatalf("GetRepoContent file: %v", err)
+	}
+	if file.Kind != "file" || file.Content != "Hello Onboarding" {
+		t.Fatalf("unexpected file content: %+v", file)
+	}
+
+	if _, err := client.GetRepoContent(context.Background(), "acme", "demo-v0", "../etc/passwd"); err == nil {
+		t.Fatalf("expected path traversal rejection")
+	}
+}
+
 func TestIssueRefExtractionHelpers(t *testing.T) {
 	t.Parallel()
 

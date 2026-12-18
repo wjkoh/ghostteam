@@ -592,6 +592,11 @@ type GitHubIssueClient interface {
 	CloseIssue(ctx context.Context, owner, repo string, number int, reason string) error
 }
 
+// GitHubRepoContentReader optionally reads directory listings and text files from allowlisted GitHub repositories.
+type GitHubRepoContentReader interface {
+	GetRepoContent(ctx context.Context, owner, repo, filePath string) (builder.RepoContent, error)
+}
+
 // PRDiffReviewRequest provides a live pull request diff, 5-section body, CI checks, and Gemini Code Assist comments
 // to the 3-persona post-PR review panel.
 type PRDiffReviewRequest struct {
