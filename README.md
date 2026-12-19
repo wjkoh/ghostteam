@@ -2,7 +2,7 @@
 
 Created: Wednesday, December 16, 2026 at 2:30 PM PST
 
-GhostTeam is a single-binary, pure-Go autonomous AI agent team paired with GhostBook. Teammates interact through one Telegram bot, one dedicated email address, and an optional web approval inbox, while isolated blind personas guard documentation quality, architectural invariants, and pull request reviews.
+GhostTeam is a single-binary, pure-Go autonomous AI agent team paired with [GhostBook](https://github.com/wjkoh/ghostbook). Teammates interact through one Telegram bot, one dedicated email address, and an optional web approval inbox, while isolated blind personas guard documentation quality, architectural invariants, and pull request reviews.
 
 ## Core Design Principles
 
@@ -18,16 +18,18 @@ GhostTeam is a single-binary, pure-Go autonomous AI agent team paired with Ghost
 
 ```bash
 cp deploy/env.example .env
-# Add GEMINI_API_KEY (no GCP account required) and TELEGRAM_BOT_TOKEN to .env
-direnv exec . task test
-direnv exec . task validate WHITELIST=examples/whitelist.example.json
-direnv exec . task build
+# Add GEMINI_API_KEY and TELEGRAM_BOT_TOKEN to .env
+go test -race ./...
+go build -o bin/ghostteam ./cmd/ghostteam
+./bin/ghostteam validate-config --whitelist examples/whitelist.example.json
 set -a && source .env && set +a
 ./bin/ghostteam serve \
   --whitelist examples/whitelist.example.json \
   --db ./ghostteam.db \
   --listen 127.0.0.1:8090
 ```
+
+Nix users can build the package directly with `nix build` or enter the dev shell via `nix develop` and run [Taskfile.yml](Taskfile.yml) targets.
 
 ### Option 2: Docker Compose
 

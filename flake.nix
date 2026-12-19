@@ -35,7 +35,7 @@
         pname = "ghostteam";
         inherit version;
         src = ./.;
-        vendorHash = null;
+        vendorHash = "sha256-QOxvQlgF8MSLksQ5eZ9GU+zGhEJH5zIst7ksOB7JxD0=";
 
         env = {
           CGO_ENABLED = "0";
