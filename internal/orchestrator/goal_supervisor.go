@@ -361,7 +361,11 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 
 	// 1. Multi-turn Research & Execution Agent (gemini-4-neon HIGH + native/MCP tools), falling back to fixed Scout pass offline.
 	directActionExecuted := false
+	loopTurns := 0
+	loopCalls := 0
 	if findings, turns, calls, usedLoop := o.runGoalWithAgentLoop(ctx, goal, now, maxTurns); usedLoop {
+		loopTurns = turns
+		loopCalls = len(calls)
 		if findings != "" {
 			scoutText.WriteString(findings)
 			scoutText.WriteByte('\n')
@@ -394,18 +398,37 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 			compiledPatches += cRes.AutoPatched + cRes.QueuedPatches
 		}
 	}
-	if inboxTask && (directActionExecuted || scoutText.Len() > 0) {
-		o.notifyAdminsInfo(ctx, fmt.Sprintf("[Inbox Task Completed] %s\n%s\n%s",
-			truncateRunes(goal.Title, 120),
-			notes,
-			truncateRunes(strings.TrimSpace(scoutText.String()), 500),
-		))
-	}
 
 	// 3. Coordinator sub-agent (approval-gated per pilot_admin preference):
 	// Non-ticket promoted goals auto-complete after one bounded pass so they never spin indefinitely.
 	// Ticket-linked goals stay active until resolved or awaiting a human reply.
+	// Inbox tasks that hit the agent turn cap without executing their requested write retry once automatically.
 	nextStatus := "completed"
+	hitTurnCapWithoutWrite := inboxTask && !directActionExecuted && loopTurns >= 12 && !strings.Contains(goal.Notes, "retry=1")
+	if hitTurnCapWithoutWrite {
+		nextStatus = "active"
+		notes = strings.TrimSpace(notes + " retry=1")
+	}
+	if inboxTask && (directActionExecuted || scoutText.Len() > 0) {
+		heading := "Inbox Task Completed"
+		if nextStatus == "active" {
+			heading = "Inbox Task Continuing Next Tick"
+		}
+		cleanTitle := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(goal.Title), "[inbox]"))
+		if cleanTitle == "" {
+			cleanTitle = strings.TrimSpace(goal.Title)
+		}
+		cleanBody := cleanTelegramSnippet(scoutText.String(), 320)
+		var msg strings.Builder
+		fmt.Fprintf(&msg, "<b>%s</b>\n• <b>%s</b>", heading, html.EscapeString(truncateRunes(cleanTitle, 120)))
+		if loopTurns > 0 {
+			fmt.Fprintf(&msg, "\n• Turns: <code>%d</code> | Tools: <code>%d</code>", loopTurns, loopCalls)
+		}
+		if cleanBody != "" {
+			fmt.Fprintf(&msg, "\n• %s", html.EscapeString(cleanBody))
+		}
+		o.notifyAdminsHTML(ctx, msg.String())
+	}
 	if goal.TicketID != "" {
 		nextStatus = "active"
 		t, err := o.store.GetTicket(ctx, goal.TicketID)
