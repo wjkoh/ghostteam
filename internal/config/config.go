@@ -58,6 +58,9 @@ type Whitelist struct {
 	GitHubIssueRepos              []string             `json:"github_issue_repos,omitempty"`
 	GitHubIssuePollMinutes        int                  `json:"github_issue_poll_minutes,omitempty"`
 	GitHubIssueTriggerLabel       string               `json:"github_issue_trigger_label,omitempty"`
+	GitHubIssueAutoDispatchAll    bool                 `json:"github_issue_auto_dispatch_all,omitempty"`
+	GitHubIssueTrustedAuthors     []string             `json:"github_issue_trusted_authors,omitempty"`
+	GitHubIssueExternalMaxPerDay  int                  `json:"github_issue_external_max_per_day,omitempty"`
 	GitHubIssueProposalLabel      string               `json:"github_issue_proposal_label,omitempty"`
 	GitHubIssuePlanLabel          string               `json:"github_issue_plan_label,omitempty"`
 	GitHubIssueMaxProposalsPerDay int                  `json:"github_issue_max_proposals_per_day,omitempty"`

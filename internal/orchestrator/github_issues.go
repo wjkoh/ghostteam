@@ -26,8 +26,10 @@ const (
 	githubIssueDispatchedPrefix     = "github_issue_dispatched:"
 	githubIssueBlockedQueuePrefix   = "github_issue_blocked_queue:"
 	githubIssueProposalsDayPrefix   = "github_issue_proposals_day:"
+	githubIssueExternalDayPrefix    = "github_issue_external_day:"
 	defaultGitHubIssuePollMins      = 3
 	defaultGitHubIssueTriggerLabel  = "ghostteam"
+	defaultGitHubIssueExternalMax   = 2
 	defaultGitHubIssueProposalLbl   = "agent-proposal"
 	defaultGitHubIssuePlanLabel     = "plan"
 	defaultGitHubIssueInProgLabel   = "in-progress"
@@ -56,6 +58,75 @@ func (o *Orchestrator) githubIssueTriggerLabel() string {
 		return strings.TrimSpace(o.wl.GitHubIssueTriggerLabel)
 	}
 	return defaultGitHubIssueTriggerLabel
+}
+
+func (o *Orchestrator) githubIssueAutoDispatchAll() bool {
+	return o != nil && o.wl != nil && o.wl.GitHubIssueAutoDispatchAll
+}
+
+func (o *Orchestrator) githubIssueExternalMaxPerDay() int {
+	if o != nil && o.wl != nil && o.wl.GitHubIssueExternalMaxPerDay > 0 {
+		return o.wl.GitHubIssueExternalMaxPerDay
+	}
+	return defaultGitHubIssueExternalMax
+}
+
+func (o *Orchestrator) isTrustedGitHubIssueAuthor(author string) bool {
+	a := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(author, "@")))
+	if a == "" || strings.HasSuffix(a, "[bot]") {
+		return false
+	}
+	if o == nil || o.wl == nil {
+		return false
+	}
+	trusted := o.wl.GitHubIssueTrustedAuthors
+	if len(trusted) == 0 {
+		trusted = o.wl.PRReviewers
+	}
+	for _, t := range trusted {
+		if strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(t, "@")), a) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) hasAutoDispatchOptOutLabel(labels []string) bool {
+	for _, optOut := range []string{
+		o.githubIssueProposalLabel(),
+		o.githubIssuePlanLabel(),
+		defaultGitHubIssueInProgLabel,
+		defaultGitHubIssueStaleLabel,
+		"wontfix",
+		"invalid",
+		"duplicate",
+		"question",
+	} {
+		if strings.TrimSpace(optOut) != "" && hasIssueLabel(labels, optOut) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *Orchestrator) isIssueDispatchCandidate(issue builder.IssueSnapshot) bool {
+	if !strings.EqualFold(strings.TrimSpace(issue.State), "open") {
+		return false
+	}
+	if hasIssueLabel(issue.Labels, defaultGitHubIssueInProgLabel) {
+		return false
+	}
+	if hasIssueLabel(issue.Labels, o.githubIssueTriggerLabel()) {
+		return true
+	}
+	if !o.githubIssueAutoDispatchAll() {
+		return false
+	}
+	author := strings.ToLower(strings.TrimSpace(issue.Author))
+	if author == "" || strings.HasSuffix(author, "[bot]") {
+		return false
+	}
+	return !o.hasAutoDispatchOptOutLabel(issue.Labels)
 }
 
 func (o *Orchestrator) githubIssueProposalLabel() string {
@@ -336,10 +407,10 @@ func (o *Orchestrator) RunGitHubIssueIngestSweep(ctx context.Context, now time.T
 				full = brief
 			}
 
-			// Always check explicit human trigger label (default "ghostteam") on open allowlisted dev repos
-			// even if the issue body was already ingested earlier.
+			// Always check explicit trigger label (default "ghostteam") or eligible unlabeled open issues
+			// (when github_issue_auto_dispatch_all is enabled) even if the issue body was already ingested earlier.
 			dispatchedNow := false
-			if full.State == "open" && hasIssueLabel(full.Labels, triggerLabel) {
+			if o.isIssueDispatchCandidate(full) {
 				dispatchedNow = o.maybeDispatchTriggeredIssue(ctx, repoSlug, full, primaryAdminID, now)
 			}
 
@@ -457,7 +528,8 @@ func (o *Orchestrator) maybeDispatchTriggeredIssue(ctx context.Context, repoSlug
 		return false
 	}
 	triggerLabel := o.githubIssueTriggerLabel()
-	if !hasIssueLabel(issue.Labels, triggerLabel) || hasIssueLabel(issue.Labels, defaultGitHubIssueInProgLabel) {
+	hasExplicitTrigger := hasIssueLabel(issue.Labels, triggerLabel)
+	if !o.isIssueDispatchCandidate(issue) {
 		return false
 	}
 	if o.hasActiveDevWorkForIssue(ctx, repoSlug, issue.Number) {
@@ -473,6 +545,21 @@ func (o *Orchestrator) maybeDispatchTriggeredIssue(ctx context.Context, repoSlug
 	if openBlockers := o.findOpenDependencyBlockers(ctx, repoSlug, issue); len(openBlockers) > 0 {
 		o.holdBlockedIssueDispatch(ctx, repoSlug, issue, openBlockers, triggerLabel, primaryAdminID, now)
 		return false
+	}
+
+	// Enforce daily cap on unlabeled external-author issues (explicit trigger label or trusted authors bypass cap).
+	externalAuto := !hasExplicitTrigger && !o.isTrustedGitHubIssueAuthor(issue.Author)
+	externalDayKey := githubIssueExternalDayPrefix + now.UTC().Format("2006-01-02")
+	externalCountToday := 0
+	if externalAuto {
+		if raw, exists, _ := o.store.GetRuntimeValue(ctx, externalDayKey); exists {
+			externalCountToday, _ = strconv.Atoi(strings.TrimSpace(raw))
+		}
+		maxExternal := o.githubIssueExternalMaxPerDay()
+		if externalCountToday >= maxExternal {
+			o.holdCappedExternalIssue(ctx, repoSlug, issue, maxExternal, triggerLabel, primaryAdminID, now)
+			return false
+		}
 	}
 
 	var obj strings.Builder
@@ -506,31 +593,44 @@ func (o *Orchestrator) maybeDispatchTriggeredIssue(ctx context.Context, repoSlug
 
 	o.removeBlockedIssueFromQueue(ctx, repoSlug, issue.Number)
 	_ = o.store.SetRuntimeValue(ctx, cooldownKey, now.UTC().Format(time.RFC3339))
+	if externalAuto {
+		_ = o.store.SetRuntimeValue(ctx, externalDayKey, strconv.Itoa(externalCountToday+1))
+	}
 	if gh := o.issueGitHub(); gh != nil {
 		if owner, repoName, ok := splitRepoSlug(repoSlug); ok {
 			if lErr := gh.AddIssueLabels(ctx, owner, repoName, issue.Number, []string{defaultGitHubIssueInProgLabel}); lErr != nil {
 				o.log.Warn("failed adding in-progress label", "repo", repoSlug, "issue", issue.Number, "err", lErr)
 			}
-			if rErr := gh.RemoveIssueLabel(ctx, owner, repoName, issue.Number, triggerLabel); rErr != nil {
-				o.log.Warn("failed removing trigger label", "repo", repoSlug, "issue", issue.Number, "label", triggerLabel, "err", rErr)
+			if hasExplicitTrigger {
+				if rErr := gh.RemoveIssueLabel(ctx, owner, repoName, issue.Number, triggerLabel); rErr != nil {
+					o.log.Warn("failed removing trigger label", "repo", repoSlug, "issue", issue.Number, "label", triggerLabel, "err", rErr)
+				}
 			}
 		}
 	}
 
+	triggerReason := fmt.Sprintf("label %s", triggerLabel)
+	if !hasExplicitTrigger {
+		if externalAuto {
+			triggerReason = fmt.Sprintf("auto-dispatch external (@%s, %d/%d today)", strings.TrimSpace(issue.Author), externalCountToday+1, o.githubIssueExternalMaxPerDay())
+		} else {
+			triggerReason = fmt.Sprintf("auto-dispatch trusted (@%s)", strings.TrimSpace(issue.Author))
+		}
+	}
 	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 		ActorID:    primaryAdminID,
 		TicketID:   task.ID,
 		EventType:  "github_issue_label_dispatched",
 		BeforeText: fmt.Sprintf("%s#%d: %s", repoSlug, issue.Number, truncateRunes(issue.Title, 90)),
-		AfterText:  fmt.Sprintf("Trigger label %q dispatched dev task %s (%s)", triggerLabel, task.ID, task.Status),
+		AfterText:  fmt.Sprintf("Trigger %s dispatched dev task %s (%s)", triggerReason, task.ID, task.Status),
 		Decision:   "dispatched",
 	})
 	o.notifyAdminsHTML(ctx, fmt.Sprintf(
-		"<b>GitHub Issue Picked Up</b>\n<code>%s#%d</code>\n• <b>%s</b>\n• Trigger: label <code>%s</code>\n• Dev task: <code>%s</code> (%s)\n\n<a href=\"%s\">Open Issue on GitHub</a>",
+		"<b>GitHub Issue Picked Up</b>\n<code>%s#%d</code>\n• <b>%s</b>\n• Trigger: <code>%s</code>\n• Dev task: <code>%s</code> (%s)\n\n<a href=\"%s\">Open Issue on GitHub</a>",
 		html.EscapeString(repoSlug),
 		issue.Number,
 		html.EscapeString(truncateRunes(issue.Title, 120)),
-		html.EscapeString(triggerLabel),
+		html.EscapeString(triggerReason),
 		html.EscapeString(task.ID),
 		html.EscapeString(task.Status),
 		html.EscapeString(issue.URL),
@@ -847,6 +947,37 @@ func (o *Orchestrator) holdBlockedIssueDispatch(ctx context.Context, repoSlug st
 	})
 }
 
+func (o *Orchestrator) holdCappedExternalIssue(ctx context.Context, repoSlug string, issue builder.IssueSnapshot, maxPerDay int, triggerLabel string, primaryAdminID int64, now time.Time) {
+	o.addBlockedIssueToQueue(ctx, repoSlug, issue.Number)
+	day := now.UTC().Format("2006-01-02")
+	dedupKey := fmt.Sprintf("%sexternal_cap:%s#%d:%s", githubIssueCommentedPrefix, strings.ToLower(repoSlug), issue.Number, day)
+	if seen, exists, _ := o.store.GetRuntimeValue(ctx, dedupKey); exists && strings.TrimSpace(seen) != "" {
+		return
+	}
+
+	if gh := o.issueGitHub(); gh != nil {
+		if owner, repoName, ok := splitRepoSlug(repoSlug); ok {
+			body := fmt.Sprintf(
+				"Thanks for opening this issue. GhostTeam has received it and reached today's automated external-issue daily limit (%d/day UTC). "+
+					"Your issue is queued and will be picked up automatically once the daily UTC window resets, or immediately if a maintainer applies the `%s` label.\n\n%s",
+				maxPerDay, triggerLabel, githubIssueBotStatusMarker,
+			)
+			if err := gh.PostIssueComment(ctx, owner, repoName, issue.Number, body); err != nil {
+				o.log.Warn("failed posting external daily cap comment on github issue", "repo", repoSlug, "issue", issue.Number, "err", err)
+				return
+			}
+		}
+	}
+	_ = o.store.SetRuntimeValue(ctx, dedupKey, now.UTC().Format(time.RFC3339))
+	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+		ActorID:    primaryAdminID,
+		EventType:  "github_issue_external_daily_cap",
+		BeforeText: fmt.Sprintf("%s#%d (@%s): %s", repoSlug, issue.Number, strings.TrimSpace(issue.Author), truncateRunes(issue.Title, 90)),
+		AfterText:  fmt.Sprintf("Queued for next UTC day after hitting %d/day external auto-dispatch cap", maxPerDay),
+		Decision:   "queued_external_cap:" + day,
+	})
+}
+
 func (o *Orchestrator) recheckBlockedIssuesForRepo(ctx context.Context, repoSlug string, alreadyChecked map[int]bool, primaryAdminID int64, now time.Time) int {
 	queued := o.loadBlockedIssueQueue(ctx, repoSlug)
 	if len(queued) == 0 {
@@ -857,7 +988,6 @@ func (o *Orchestrator) recheckBlockedIssuesForRepo(ctx context.Context, repoSlug
 	if gh == nil || !ok {
 		return 0
 	}
-	triggerLabel := o.githubIssueTriggerLabel()
 	dispatched := 0
 	for _, num := range queued {
 		if alreadyChecked[num] {
@@ -868,7 +998,7 @@ func (o *Orchestrator) recheckBlockedIssuesForRepo(ctx context.Context, repoSlug
 			o.log.Warn("failed re-checking blocked github issue", "repo", repoSlug, "issue", num, "err", err)
 			continue
 		}
-		if !strings.EqualFold(strings.TrimSpace(full.State), "open") || !hasIssueLabel(full.Labels, triggerLabel) || hasIssueLabel(full.Labels, defaultGitHubIssueInProgLabel) {
+		if !o.isIssueDispatchCandidate(full) {
 			o.removeBlockedIssueFromQueue(ctx, repoSlug, num)
 			continue
 		}
