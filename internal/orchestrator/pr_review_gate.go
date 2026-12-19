@@ -497,6 +497,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 				if snap.Merged {
 					closeReason = "auto-closed: PR merged on GitHub"
 					closed := o.closeLinkedIssuesOnPRMerge(ctx, item.Owner, item.RepoName, item.PRURL, item.LinkedIssues, snap.Body, primaryAdminID)
+					o.recordGoldenPRMergeEval(ctx, item.Repo, item.PRNumber, snap.Title, snap.Body, item.Summary, item.EnqueuedAt, now)
 					mergedUnblocks = append(mergedUnblocks, mergedPRUnblock{
 						owner:        item.Owner,
 						repoName:     item.RepoName,

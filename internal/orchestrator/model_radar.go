@@ -183,15 +183,18 @@ func (o *Orchestrator) RunModelRadarSweep(ctx context.Context, now time.Time) (i
 			reposLine = strings.Join(repos, ", ")
 		}
 
+		goldenCount, _ := o.store.CountGoldenEvalTasks(ctx)
+
 		var desc strings.Builder
 		fmt.Fprintf(&desc, "Tier-1 Vertex AI Model Garden verified a newly available GA model: %s (launch stage: %s).\n", m.ID, m.LaunchStage)
 		fmt.Fprintf(&desc, "Live 1-token smoke test passed on this project: latency=%dms, thinkingConfig(HIGH)=%v, current active model=%s.\n", probe.LatencyMS, probe.ThinkingOK, activeModel)
+		fmt.Fprintf(&desc, "Available golden eval tasks: %d (exportable via `ghostteam export-evals --out evals.jsonl`).\n", goldenCount)
 		if releaseNote != "" {
 			fmt.Fprintf(&desc, "\nOfficial Vertex AI release notes excerpt:\n%s\n", releaseNote)
 		}
 		fmt.Fprintf(&desc, "\nRequired evaluation steps across %s:\n", reposLine)
 		fmt.Fprintf(&desc, "1) Use read_github_repo_file to locate hardcoded model constants, model-family conditionals (for example thinkingConfig guards), and worker defaults in each managed repository.\n")
-		fmt.Fprintf(&desc, "2) Evaluate accuracy, latency, token pricing, and breaking-change risk against %s using a net-positive vs net-negative trade-off table.\n", activeModel)
+		fmt.Fprintf(&desc, "2) Benchmark %s against %s on the %d stored golden eval tasks (export with `ghostteam export-evals --out evals.jsonl --limit 50`) to compare accuracy, latency, token pricing, and breaking-change risk using a net-positive vs net-negative trade-off table.\n", m.ID, activeModel, goldenCount)
 		fmt.Fprintf(&desc, "3) For each repository where upgrading is clearly net-positive, open a well-scoped GitHub Issue with the verified smoke-test evidence and upgrade plan (never mutate production runtime secrets or whitelist.json silently).\n")
 
 		_, created, sErr := o.ScheduleInboxTask(ctx, InboxTaskRequest{

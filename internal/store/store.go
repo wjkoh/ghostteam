@@ -435,6 +435,22 @@ CREATE TABLE IF NOT EXISTS processed_emails (
 	processed_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS golden_eval_tasks (
+	task_id TEXT PRIMARY KEY,
+	category TEXT NOT NULL,
+	instruction TEXT NOT NULL,
+	expected_tools_json TEXT NOT NULL DEFAULT '[]',
+	reference_outcome TEXT NOT NULL,
+	baseline_model TEXT NOT NULL DEFAULT '',
+	baseline_latency_ms INTEGER NOT NULL DEFAULT 0,
+	prompt_tokens INTEGER NOT NULL DEFAULT 0,
+	output_tokens INTEGER NOT NULL DEFAULT 0,
+	pass_outcome INTEGER NOT NULL DEFAULT 1,
+	source_ref TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_golden_evals_created ON golden_eval_tasks(created_at DESC);
+
 CREATE TABLE IF NOT EXISTS audio_ingests (
 	sha256 TEXT PRIMARY KEY,
 	meeting_uid TEXT NOT NULL DEFAULT '',

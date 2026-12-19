@@ -428,6 +428,9 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 			fmt.Fprintf(&msg, "\n• %s", html.EscapeString(cleanBody))
 		}
 		o.notifyAdminsHTML(ctx, msg.String())
+		if nextStatus == "completed" {
+			o.recordGoldenInboxEval(ctx, goal, nil, cleanBody, 0, now)
+		}
 	}
 	if goal.TicketID != "" {
 		nextStatus = "active"
