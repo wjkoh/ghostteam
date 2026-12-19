@@ -177,7 +177,7 @@ func TestCompileAndApply_SyncsOntologyWithDeduplication(t *testing.T) {
 
 func TestBuildDeduplicatedOntologyUpdate_EdgeCases(t *testing.T) {
 	t.Run("same-batch alias collision preserves fields and remaps relations", func(t *testing.T) {
-		req := buildDeduplicatedOntologyUpdate(
+		req, skipped := buildDeduplicatedOntologyUpdate(
 			ghostbook.GraphQueryResponse{},
 			&OntologyUpdateProposal{
 				Entities: []ghostbook.OntologyEntity{
@@ -191,6 +191,9 @@ func TestBuildDeduplicatedOntologyUpdate_EdgeCases(t *testing.T) {
 			[]string{"01-team"},
 			CompileMeta{Title: "Batch Alias Sync"},
 		)
+		if len(skipped) != 0 {
+			t.Fatalf("expected no skipped orphans, got %v", skipped)
+		}
 		if len(req.Entities) != 1 {
 			t.Fatalf("expected 1 merged entity, got %+v", req.Entities)
 		}
@@ -212,7 +215,7 @@ func TestBuildDeduplicatedOntologyUpdate_EdgeCases(t *testing.T) {
 				{ID: "entity:acme", Kind: "entity", Type: "organization", Name: "Acme Corp", Aliases: []string{"Acme"}, Summary: "Core partner"},
 			},
 		}
-		req := buildDeduplicatedOntologyUpdate(
+		req, skipped := buildDeduplicatedOntologyUpdate(
 			existing,
 			&OntologyUpdateProposal{
 				Entities: []ghostbook.OntologyEntity{
@@ -223,6 +226,9 @@ func TestBuildDeduplicatedOntologyUpdate_EdgeCases(t *testing.T) {
 			[]string{"01-team"},
 			CompileMeta{Title: "Repeated Match"},
 		)
+		if len(skipped) != 0 {
+			t.Fatalf("expected no skipped orphans for existing entity updates, got %v", skipped)
+		}
 		if len(req.Entities) != 1 {
 			t.Fatalf("expected 1 merged entity update, got %+v", req.Entities)
 		}
@@ -242,17 +248,23 @@ func TestBuildDeduplicatedOntologyUpdate_EdgeCases(t *testing.T) {
 				{ID: "chapter:02-ops", Name: "Operations"},
 			},
 		}
-		req := buildDeduplicatedOntologyUpdate(
+		req, skipped := buildDeduplicatedOntologyUpdate(
 			existing,
 			&OntologyUpdateProposal{
 				Entities: []ghostbook.OntologyEntity{
 					{ID: "platform", Type: "system", Name: "Platform", Summary: "Core service"},
 					{ID: "operations", Type: "team", Name: "Operations"},
 				},
+				Relations: []ghostbook.OntologyRelation{
+					{From: "operations", Type: "owns", To: "platform"},
+				},
 			},
 			[]string{"01-platform"},
 			CompileMeta{Title: "Chapter Collision"},
 		)
+		if len(skipped) != 0 {
+			t.Fatalf("expected no skipped orphans, got %v", skipped)
+		}
 		if len(req.Entities) != 2 {
 			t.Fatalf("expected 2 new entities unaffected by chapter nodes, got %+v", req.Entities)
 		}
@@ -331,6 +343,9 @@ func TestCompileAndApply_OntologyDegradesSafelyOnErrors(t *testing.T) {
 				},
 				OntologyUpdates: &OntologyUpdateProposal{
 					Entities: []ghostbook.OntologyEntity{{ID: "bob-jones", Type: "person", Name: "Bob Jones"}},
+					Relations: []ghostbook.OntologyRelation{
+						{From: "bob-jones", Type: "works_at", To: "acme"},
+					},
 				},
 			},
 		}
@@ -341,6 +356,91 @@ func TestCompileAndApply_OntologyDegradesSafelyOnErrors(t *testing.T) {
 		}
 		if sum.AutoPatched != 1 || sum.OntologyUpdated || book.updateCalls != 1 {
 			t.Fatalf("expected safe degradation after failed update_ontology, got sum=%+v updateCalls=%d", sum, book.updateCalls)
+		}
+	})
+}
+
+func TestBuildDeduplicatedOntologyUpdate_NoOrphanEntityRule(t *testing.T) {
+	t.Run("filters orphan new entities while preserving connected new entities, existing updates, and valid relations", func(t *testing.T) {
+		existing := ghostbook.GraphQueryResponse{
+			Nodes: []ghostbook.GraphNode{
+				{ID: "entity:acme", Kind: "entity", Type: "organization", Name: "Acme Corp", Aliases: []string{"Acme"}},
+			},
+			Edges: []ghostbook.GraphEdge{
+				{From: "entity:legacy-service", Type: "depends_on", To: "entity:acme"},
+			},
+		}
+		req, skipped := buildDeduplicatedOntologyUpdate(
+			existing,
+			&OntologyUpdateProposal{
+				Entities: []ghostbook.OntologyEntity{
+					// Existing entity update (no new relation needed).
+					{ID: "acme", Type: "organization", Name: "Acme Corp", Aliases: []string{"Acme Global"}},
+					// Connected new entity via batch relation.
+					{ID: "alice-smith", Type: "person", Name: "Alice Smith · Engineering", Aliases: []string{"Alice — Lead"}},
+					// New entity already referenced in existing ontology edges.
+					{ID: "legacy-service", Type: "system", Name: "Legacy — Service"},
+					// Orphan new entity with zero semantic relations -> must be filtered out.
+					{ID: "floating-widget", Type: "system", Name: "Floating Widget"},
+					// Orphan new entity with only a chapter link -> must be filtered out.
+					{ID: "chapter-only-node", Type: "concept", Name: "Chapter Only Node"},
+				},
+				Relations: []ghostbook.OntologyRelation{
+					{From: "alice-smith", Type: "leads", To: "acme"},
+					{From: "chapter-only-node", Type: "decided_in", To: "chapter:01-team"},
+				},
+			},
+			[]string{"01-team"},
+			CompileMeta{Title: "No Orphan Sync"},
+		)
+
+		wantSkipped := []string{"floating-widget", "chapter-only-node"}
+		if !reflect.DeepEqual(skipped, wantSkipped) {
+			t.Fatalf("expected skipped orphans %v, got %v", wantSkipped, skipped)
+		}
+		if len(req.Entities) != 3 {
+			t.Fatalf("expected 3 committed entities (acme, alice-smith, legacy-service), got %+v", req.Entities)
+		}
+		if req.Entities[0].ID != "acme" || !reflect.DeepEqual(req.Entities[0].Aliases, []string{"Acme", "Acme Global"}) {
+			t.Fatalf("expected existing entity acme updated cleanly, got %+v", req.Entities[0])
+		}
+		if req.Entities[1].ID != "alice-smith" || req.Entities[1].Name != "Alice Smith Engineering" || !reflect.DeepEqual(req.Entities[1].Aliases, []string{"Alice Lead"}) {
+			t.Fatalf("expected normalized label and alias for alice-smith, got %+v", req.Entities[1])
+		}
+		if req.Entities[2].ID != "legacy-service" || req.Entities[2].Name != "Legacy Service" {
+			t.Fatalf("expected existing-edge connected entity legacy-service with normalized label, got %+v", req.Entities[2])
+		}
+		if len(req.Relations) != 2 {
+			t.Fatalf("expected 2 valid relations preserved, got %+v", req.Relations)
+		}
+	})
+
+	t.Run("orphan-only proposal skips update_ontology call", func(t *testing.T) {
+		book := &ontologyTestBook{
+			chapters: map[string]string{
+				"ONTOLOGY": `{"slug":"ONTOLOGY","revision_sha":"ont_rev_99","content_markdown":"{}"}`,
+			},
+			graph: ghostbook.GraphQueryResponse{},
+		}
+		comp := staticOntologyCompiler{
+			res: CompilationResult{
+				BookPatches: []ChapterPatchProposal{
+					{Chapter: "01-team", Risk: "low", NewText: "### Update\n\nMentioned a standalone concept.", Summary: "Note"},
+				},
+				OntologyUpdates: &OntologyUpdateProposal{
+					Entities: []ghostbook.OntologyEntity{
+						{ID: "orphan-concept", Type: "concept", Name: "Orphan · Concept — Test"},
+					},
+				},
+			},
+		}
+		o := newOntologyTestOrchestrator(t, book, comp)
+		sum, err := o.CompileAndApply(context.Background(), "meeting_transcript", "m-orphan", 1, "Orphan Sync", "Mentioned a standalone concept.")
+		if err != nil {
+			t.Fatalf("CompileAndApply failed: %v", err)
+		}
+		if sum.AutoPatched != 1 || sum.OntologyUpdated || book.updateCalls != 0 {
+			t.Fatalf("expected orphan-only proposal to skip update_ontology, got sum=%+v updateCalls=%d", sum, book.updateCalls)
 		}
 	})
 }

@@ -46,7 +46,10 @@ func (o *Orchestrator) syncCompilerOntology(
 		return false
 	}
 
-	req := buildDeduplicatedOntologyUpdate(graph, proposal, updatedChapters, meta)
+	req, skippedOrphans := buildDeduplicatedOntologyUpdate(graph, proposal, updatedChapters, meta)
+	if len(skippedOrphans) > 0 {
+		o.log.Info("compiler ontology skipped orphan entities without semantic relations", "count", len(skippedOrphans), "entity_ids", skippedOrphans)
+	}
 	if len(req.EntityTypes) == 0 && len(req.RelationTypes) == 0 &&
 		len(req.Entities) == 0 && len(req.Relations) == 0 {
 		return false
@@ -71,18 +74,28 @@ func normalizeOntologyID(raw string) string {
 	return strings.TrimSpace(s)
 }
 
+func normalizeOntologyLabel(raw string) string {
+	s := strings.NewReplacer("·", " ", "—", " ").Replace(raw)
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func isChapterEndpoint(endpoint string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "chapter:")
+}
+
 func buildDeduplicatedOntologyUpdate(
 	existing ghostbook.GraphQueryResponse,
 	proposal *OntologyUpdateProposal,
 	updatedChapters []string,
 	meta CompileMeta,
-) ghostbook.OntologyUpdateRequest {
+) (ghostbook.OntologyUpdateRequest, []string) {
 	defaultSlug := ""
 	if len(updatedChapters) > 0 {
 		defaultSlug = strings.TrimSpace(updatedChapters[0])
 	}
 
 	existingByID := make(map[string]ghostbook.GraphNode, len(existing.Nodes))
+	preExistingIDs := make(map[string]struct{}, len(existing.Nodes))
 	existingAliasToID := make(map[string]string, len(existing.Nodes)*2)
 	existingEntityTypes := make(map[string]struct{}, len(existing.Nodes))
 	for _, n := range existing.Nodes {
@@ -94,6 +107,7 @@ func buildDeduplicatedOntologyUpdate(
 			continue
 		}
 		existingByID[cid] = n
+		preExistingIDs[cid] = struct{}{}
 		if t := strings.ToLower(strings.TrimSpace(n.Type)); t != "" {
 			existingEntityTypes[t] = struct{}{}
 		}
@@ -109,6 +123,7 @@ func buildDeduplicatedOntologyUpdate(
 
 	existingEdges := make(map[string]struct{}, len(existing.Edges))
 	existingRelationTypes := make(map[string]struct{}, len(existing.Edges))
+	existingConnectedIDs := make(map[string]struct{}, len(existing.Edges)*2)
 	for _, e := range existing.Edges {
 		if t := strings.ToLower(strings.TrimSpace(e.Type)); t != "" {
 			existingRelationTypes[t] = struct{}{}
@@ -116,6 +131,12 @@ func buildDeduplicatedOntologyUpdate(
 		key := ontologyEdgeKey(e.From, e.Type, e.To)
 		if key != "" {
 			existingEdges[key] = struct{}{}
+		}
+		from := remapOntologyEndpoint(e.From, nil)
+		to := remapOntologyEndpoint(e.To, nil)
+		if from != "" && to != "" && from != to && !isChapterEndpoint(from) && !isChapterEndpoint(to) {
+			existingConnectedIDs[from] = struct{}{}
+			existingConnectedIDs[to] = struct{}{}
 		}
 	}
 
@@ -128,13 +149,19 @@ func buildDeduplicatedOntologyUpdate(
 
 	for _, ent := range proposal.Entities {
 		cid := normalizeOntologyID(ent.ID)
-		name := strings.TrimSpace(ent.Name)
+		name := normalizeOntologyLabel(ent.Name)
 		entType := strings.ToLower(strings.TrimSpace(ent.Type))
 		if cid == "" && name != "" {
 			cid = normalizeChapterSlug(name)
 		}
 		if cid == "" || name == "" || entType == "" {
 			continue
+		}
+		normalizedAliases := make([]string, 0, len(ent.Aliases))
+		for _, a := range ent.Aliases {
+			if cleanAlias := normalizeOntologyLabel(a); cleanAlias != "" {
+				normalizedAliases = append(normalizedAliases, cleanAlias)
+			}
 		}
 
 		// Resolve against existing graph nodes and earlier batch entities by ID, name, or alias.
@@ -144,8 +171,8 @@ func buildDeduplicatedOntologyUpdate(
 		} else if existingID, ok := existingAliasToID[strings.ToLower(name)]; ok {
 			matchedID = existingID
 		} else {
-			for _, a := range ent.Aliases {
-				if existingID, ok := existingAliasToID[strings.ToLower(strings.TrimSpace(a))]; ok {
+			for _, a := range normalizedAliases {
+				if existingID, ok := existingAliasToID[strings.ToLower(a)]; ok {
 					matchedID = existingID
 					break
 				}
@@ -155,7 +182,7 @@ func buildDeduplicatedOntologyUpdate(
 		if matchedID != "" {
 			idRemap[cid] = matchedID
 			ex := existingByID[matchedID]
-			mergedAliases, addedAlias := mergeOntologyAliases(ex.Name, ex.Aliases, name, ent.Aliases)
+			mergedAliases, addedAlias := mergeOntologyAliases(ex.Name, ex.Aliases, name, normalizedAliases)
 			summary := strings.TrimSpace(ent.Summary)
 			if summary == "" {
 				summary = strings.TrimSpace(ex.Summary)
@@ -199,7 +226,7 @@ func buildDeduplicatedOntologyUpdate(
 			continue
 		}
 
-		cleanAliases, _ := mergeOntologyAliases(name, nil, "", ent.Aliases)
+		cleanAliases, _ := mergeOntologyAliases(name, nil, "", normalizedAliases)
 		primarySlug := strings.TrimSpace(ent.PrimaryChapterSlug)
 		if primarySlug == "" {
 			primarySlug = defaultSlug
@@ -230,6 +257,7 @@ func buildDeduplicatedOntologyUpdate(
 	}
 
 	seenNewEdges := make(map[string]struct{}, len(proposal.Relations))
+	batchConnectedIDs := make(map[string]struct{}, len(proposal.Relations)*2)
 	var relations []ghostbook.OntologyRelation
 	for _, rel := range proposal.Relations {
 		from := remapOntologyEndpoint(rel.From, idRemap)
@@ -246,6 +274,10 @@ func buildDeduplicatedOntologyUpdate(
 			continue
 		}
 		seenNewEdges[key] = struct{}{}
+		if !isChapterEndpoint(from) && !isChapterEndpoint(to) {
+			batchConnectedIDs[from] = struct{}{}
+			batchConnectedIDs[to] = struct{}{}
+		}
 		sourceSlug := strings.TrimSpace(rel.SourceSlug)
 		if sourceSlug == "" {
 			sourceSlug = defaultSlug
@@ -259,6 +291,27 @@ func buildDeduplicatedOntologyUpdate(
 		})
 	}
 
+	// Enforce no-orphan entity rule: skip newly proposed entities that have zero semantic
+	// entity-to-entity relations in this batch or the existing ontology snapshot, while
+	// preserving updates to existing entities.
+	filteredEntities := make([]ghostbook.OntologyEntity, 0, len(entities))
+	var skippedOrphans []string
+	for _, ent := range entities {
+		if _, isExisting := preExistingIDs[ent.ID]; isExisting {
+			filteredEntities = append(filteredEntities, ent)
+			continue
+		}
+		if _, ok := batchConnectedIDs[ent.ID]; ok {
+			filteredEntities = append(filteredEntities, ent)
+			continue
+		}
+		if _, ok := existingConnectedIDs[ent.ID]; ok {
+			filteredEntities = append(filteredEntities, ent)
+			continue
+		}
+		skippedOrphans = append(skippedOrphans, ent.ID)
+	}
+
 	commitTarget := strings.TrimSpace(meta.Title)
 	if commitTarget == "" {
 		commitTarget = defaultSlug
@@ -270,10 +323,10 @@ func buildDeduplicatedOntologyUpdate(
 	return ghostbook.OntologyUpdateRequest{
 		EntityTypes:   entityTypes,
 		RelationTypes: relationTypes,
-		Entities:      entities,
+		Entities:      filteredEntities,
 		Relations:     relations,
 		CommitMessage: fmt.Sprintf("ghostteam(compiler): sync ontology for %s", truncateRunes(commitTarget, 64)),
-	}
+	}, skippedOrphans
 }
 
 func remapOntologyEndpoint(raw string, remap map[string]string) string {
