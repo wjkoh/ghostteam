@@ -818,7 +818,7 @@ func (o *Orchestrator) escalateReviewedPRToHuman(ctx context.Context, item track
 	}
 	dissentLine := ""
 	if review.DissentSummary != "" {
-		dissentLine = fmt.Sprintf("\n• Dissent: %s", html.EscapeString(truncateRunes(review.DissentSummary, 180)))
+		dissentLine = fmt.Sprintf("\n• Dissent: %s", html.EscapeString(cleanTelegramSnippet(review.DissentSummary, 180)))
 	}
 	o.notifyAdminsHTML(ctx, fmt.Sprintf(
 		"<b>PR Ready for Human Merge</b>\n<code>%s #%d</code>\n• <b>%s</b>\n• Quorum: <code>%s</code>\n• CI: <code>%s</code> | min %.2f, avg %.2f\n• Gemini Code Assist: %s%s\n• %s\n\n<a href=\"%s\">Review and Merge on GitHub</a>",
@@ -831,7 +831,7 @@ func (o *Orchestrator) escalateReviewedPRToHuman(ctx context.Context, item track
 		review.AvgScore,
 		html.EscapeString(geminiLabel),
 		dissentLine,
-		html.EscapeString(truncateRunes(review.Summary, 220)),
+		html.EscapeString(cleanTelegramSnippet(review.Summary, 220)),
 		html.EscapeString(snap.URL),
 	))
 	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
@@ -941,7 +941,7 @@ func (o *Orchestrator) rejectAndClosePR(ctx context.Context, item trackedPRRevie
 		html.EscapeString(item.Title),
 		html.EscapeString(snap.CIStatus),
 		review.MinScore,
-		html.EscapeString(truncateRunes(review.Summary, 220)),
+		html.EscapeString(cleanTelegramSnippet(review.Summary, 220)),
 		html.EscapeString(snap.URL),
 	))
 }

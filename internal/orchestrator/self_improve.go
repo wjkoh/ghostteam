@@ -894,13 +894,15 @@ func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Tim
 			fmt.Fprintf(&msg, "\n• Branch: <code>%s</code>", html.EscapeString(job.Branch))
 		}
 		if summary != "" {
-			fmt.Fprintf(&msg, "\n• %s", html.EscapeString(truncateRunes(summary, 280)))
+			if cleanSummary := cleanTelegramSnippet(summary, 280); cleanSummary != "" {
+				fmt.Fprintf(&msg, "\n• %s", html.EscapeString(cleanSummary))
+			}
 		}
 		if prURL != "" {
 			linkedIssues := mergeUniqueInts(job.LinkedIssues, builder.ExtractClosingIssueNumbers(job.Repo, summary))
 			o.notifyIssuesPROpened(ctx, job.Repo, linkedIssues, prURL)
 			if o.prGitHub != nil && o.prReviewPanel() != nil && o.EnqueuePRForReview(ctx, job.Repo, job.Title, job.Branch, prURL, job.TaskID, summary, now, linkedIssues...) {
-				fmt.Fprintf(&msg, "\n• Entered 1-round 3-persona PR review gate (waiting for CI + Gemini Code Assist)")
+				fmt.Fprintf(&msg, "\n• Entered Draft PR review gate; waiting for CI and 3-persona blind review before promoting to Ready for Merge")
 				fmt.Fprintf(&msg, "\n\n<a href=\"%s\">View Pull Request on GitHub</a>", html.EscapeString(prURL))
 			} else {
 				fmt.Fprintf(&msg, "\n\n<a href=\"%s\">Open Pull Request on GitHub</a>", html.EscapeString(prURL))

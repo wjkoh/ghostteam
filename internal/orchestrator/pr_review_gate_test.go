@@ -1078,3 +1078,26 @@ func TestPRReviewGateDraftUntilGOAndWorkflowLabels(t *testing.T) {
 		t.Fatalf("expected all PR workflow labels cleared on merge, got %+v", gh.activeLabels)
 	}
 }
+
+func TestCleanTelegramSnippetStripsRawMarkdown(t *testing.T) {
+	t.Parallel()
+
+	raw := "Resolved issue `acme/ghostteam#9` by enforcing the no-orphan rule.\n\n### Summary of Changes\n- **`internal/vertex/compiler.go`**: Updated `CompileKnowledge` prompt.\n- See [docs](https://example.com/docs)."
+	got := cleanTelegramSnippet(raw, 280)
+	if strings.Contains(got, "`") || strings.Contains(got, "###") || strings.Contains(got, "**") {
+		t.Fatalf("raw Markdown leaked into Telegram snippet: %q", got)
+	}
+	want := "Resolved issue acme/ghostteam#9 by enforcing the no-orphan rule."
+	if got != want {
+		t.Fatalf("unexpected cleaned snippet:\ngot:  %q\nwant: %q", got, want)
+	}
+
+	rawNoLead := "### Summary\n- **`a.go`**: Fixed [bug](https://example.com) in `run()`."
+	got2 := cleanTelegramSnippet(rawNoLead, 280)
+	if strings.Contains(got2, "`") || strings.Contains(got2, "###") || strings.Contains(got2, "**") || strings.Contains(got2, "https://example.com") {
+		t.Fatalf("raw Markdown leaked in heading-first snippet: %q", got2)
+	}
+	if !strings.Contains(got2, "Fixed bug in run().") {
+		t.Fatalf("expected clean prose preserved, got %q", got2)
+	}
+}

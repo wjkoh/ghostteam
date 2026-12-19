@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -440,6 +441,43 @@ func (o *Orchestrator) notifyAdminsInfo(ctx context.Context, text string) {
 			Text:   text,
 		}, nil)
 	}
+}
+
+var (
+	tgMarkdownLinkRE   = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+	tgMarkdownFenceRE  = regexp.MustCompile("(?s)```[a-zA-Z0-9_-]*\\s*|```")
+	tgMarkdownHeadingR = regexp.MustCompile(`(?m)^\s*#{1,6}\s+`)
+	tgMarkdownBulletRE = regexp.MustCompile(`(?m)^\s*[-*+]\s+`)
+)
+
+// cleanTelegramSnippet strips raw Markdown syntax (headings, backticks, bold/italic markers, links, fences)
+// from LLM-generated summaries before HTML-escaping them into Telegram HTML alerts. When a multi-section
+// Markdown report starts with a clear lead paragraph before a "### ..." heading, only the crisp lead
+// summary is kept so alerts stay concise and readable on mobile.
+func cleanTelegramSnippet(raw string, maxRunes int) string {
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
+	if s == "" {
+		return ""
+	}
+	// If the summary has a lead paragraph followed by a Markdown section heading, prefer the crisp lead paragraph.
+	if idx := strings.Index(s, "\n#"); idx > 40 {
+		lead := strings.TrimSpace(s[:idx])
+		if lead != "" {
+			s = lead
+		}
+	}
+	s = tgMarkdownFenceRE.ReplaceAllString(s, " ")
+	s = tgMarkdownLinkRE.ReplaceAllString(s, "$1")
+	s = tgMarkdownHeadingR.ReplaceAllString(s, "")
+	s = tgMarkdownBulletRE.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "**", "")
+	s = strings.ReplaceAll(s, "__", "")
+	s = strings.ReplaceAll(s, "`", "")
+	s = strings.Join(strings.Fields(s), " ")
+	if maxRunes > 0 {
+		s = truncateRunes(s, maxRunes)
+	}
+	return s
 }
 
 func (o *Orchestrator) notifyAdminsHTML(ctx context.Context, text string) {
