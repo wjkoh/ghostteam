@@ -13,22 +13,33 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+          cache: true
       - name: Secret & PII firewall check
         run: |
           if git grep -En '((^|[^A-Za-z0-9_])(whsec_[A-Za-z0-9+/]{16,}|github_pat_[A-Za-z0-9_]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|re_[A-Za-z0-9_]{20,})|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY)' -- ':!.github/workflows/ci.yml'; then
             echo "ERROR: Potential secret or credential detected in repository" >&2
             exit 1
           fi
+      - name: Worker Python unit tests
+        run: PYTHONPATH=deploy/worker python3 -m unittest -v deploy/worker/test_agent_runner.py
       - name: Lint
         run: |
-          test -z "$(gofmt -l .)"
+          test -z "$(gofmt -s -l .)"
           go vet ./...
+          go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - name: Race tests
         run: go test -race -count=1 ./...
+      - name: Fuzz smoke tests
+        run: |
+          go test -fuzz=FuzzRenderTelegramPreviewHTML -fuzztime=2s ./internal/web
+          go test -fuzz=FuzzSanitizeTelegramStyle -fuzztime=2s ./internal/vertex
+          go test -fuzz=FuzzTruncateTelegramHTML -fuzztime=2s ./internal/vertex
+          go test -fuzz=FuzzExtractOOXMLText -fuzztime=2s ./internal/orchestrator
+          go test -fuzz=FuzzParseICS -fuzztime=2s ./internal/calendar
       - name: Validate example whitelist
         run: go run ./cmd/ghostteam validate-config --whitelist examples/whitelist.example.json
       - name: Build static Linux amd64 binary

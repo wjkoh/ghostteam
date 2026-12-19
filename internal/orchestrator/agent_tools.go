@@ -693,7 +693,16 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			snap.RecentToolCalls = snap.RecentToolCalls[:15]
 		}
 		snap.RecentLogs = nil
-		return map[string]any{"telemetry": snap}, nil
+		out := map[string]any{"telemetry": snap}
+		if o.store != nil {
+			if usage, uErr := o.store.LLMUsageSummary(ctx, time.Now().UTC(), 7); uErr == nil {
+				out["llm_usage_summary"] = usage
+			}
+			if evalCount, eErr := o.store.CountGoldenEvalTasks(ctx); eErr == nil {
+				out["golden_eval_tasks_count"] = evalCount
+			}
+		}
+		return out, nil
 
 	case "lookup_public_registry":
 		if o.scout == nil {

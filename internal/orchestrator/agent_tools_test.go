@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
@@ -320,5 +321,50 @@ func TestScheduleInboxTaskAdminOnlyInReadOnlyMode(t *testing.T) {
 	})
 	if err != nil || ontRes["error"] == nil {
 		t.Fatalf("expected update_ontology blocked in read-only mode for admin, got %+v err=%v", ontRes, err)
+	}
+}
+
+func TestGetSystemTelemetryIncludesPersistentSpendAndGoldenEvalCount(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "telemetry_tool.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if err := st.RecordLLMUsage(ctx, time.Now().UTC(), "agent_turn", "gemini-4-neon", 100000, 10000, 5000, true); err != nil {
+		t.Fatalf("RecordLLMUsage: %v", err)
+	}
+	if err := st.UpsertGoldenEvalTask(ctx, store.GoldenEvalTask{
+		TaskID:           "pr_merge:acme/app#42",
+		Category:         "pr_merge",
+		Instruction:      "Fix bug",
+		ReferenceOutcome: "Merged",
+		BaselineModel:    "gemini-4-neon",
+		Outcome:          "pass",
+	}); err != nil {
+		t.Fatalf("UpsertGoldenEvalTask: %v", err)
+	}
+
+	orch := &Orchestrator{
+		log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		store:     st,
+		telemetry: telemetry.NewCollector(),
+	}
+	admin := config.User{Tier: config.TierPilotAdmin}
+
+	res, err := orch.executeAgentTool(ctx, true, admin, "get_system_telemetry", nil)
+	if err != nil {
+		t.Fatalf("get_system_telemetry: %v", err)
+	}
+	usage, ok := res["llm_usage_summary"].(store.LLMUsageSummary)
+	if !ok {
+		t.Fatalf("expected llm_usage_summary in telemetry output, got %T (%+v)", res["llm_usage_summary"], res)
+	}
+	if usage.TodayUSD <= 0 || usage.TodayCalls != 1 {
+		t.Fatalf("unexpected llm_usage_summary: %+v", usage)
+	}
+	if gotCount, ok := res["golden_eval_tasks_count"].(int); !ok || gotCount != 1 {
+		t.Fatalf("golden_eval_tasks_count = %v (%T), want 1", res["golden_eval_tasks_count"], res["golden_eval_tasks_count"])
 	}
 }

@@ -35,11 +35,10 @@ func (f *fakeEditorialReviewer) AuditBookDraft(_ context.Context, req BookAuditR
 }
 
 type fakeEditorialCompiler struct {
-	plan              CompilationResult
-	drafts            []string
-	draftReqs         []EditorialDraftRequest
-	draftCallCount    int
-	surgicalResponses []SurgicalPatchResult
+	plan           CompilationResult
+	drafts         []string
+	draftReqs      []EditorialDraftRequest
+	draftCallCount int
 }
 
 func (f *fakeEditorialCompiler) CompileKnowledge(_ context.Context, _ CompileKnowledgeRequest) (CompilationResult, error) {

@@ -213,6 +213,47 @@ class TestPrePushLeakGuard(unittest.TestCase):
         res = agent_runner.run_playwright_inspect("http://127.0.0.1:8090/graph", "shot.png", "", [], viewport="tablet")
         self.assertIn("viewport must be", res["error"])
 
+    def test_compact_history_tool_outputs_preserves_recent_and_part_counts(self):
+        big_file = "A" * 1200 + "\nMIDDLE_SECTION\n" + "Z" * 1200
+        big_stdout = "OUT_HEAD " * 150 + "OUT_TAIL " * 150
+        contents = [
+            {"role": "user", "parts": [{"text": "Objective: fix bug"}]},
+            {
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {"name": "read_file", "response": {"path": "a.go", "content": big_file}}},
+                    {"functionResponse": {"name": "run_shell", "response": {"exit_code": 0, "stdout": big_stdout, "stderr": "short err"}}},
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {"name": "read_file", "response": {"path": "b.go", "content": big_file}}},
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {"functionResponse": {"name": "run_shell", "response": {"exit_code": 0, "stdout": big_stdout, "stderr": ""}}},
+                ],
+            },
+        ]
+        compacted = agent_runner.compact_history_tool_outputs(contents, keep_recent_turns=2, max_field_chars=600)
+        self.assertEqual(compacted, 2)
+        # Oldest tool turn compacted, preserving exact 2-part functionResponse count and small stderr.
+        old_parts = contents[1]["parts"]
+        self.assertEqual(len(old_parts), 2)
+        old_content = old_parts[0]["functionResponse"]["response"]["content"]
+        self.assertIn("compacted", old_content)
+        self.assertLess(len(old_content), len(big_file))
+        self.assertIn("compacted", old_parts[1]["functionResponse"]["response"]["stdout"])
+        self.assertEqual(old_parts[1]["functionResponse"]["response"]["stderr"], "short err")
+        # Recent 2 tool turns untouched.
+        self.assertEqual(contents[2]["parts"][0]["functionResponse"]["response"]["content"], big_file)
+        self.assertEqual(contents[3]["parts"][0]["functionResponse"]["response"]["stdout"], big_stdout)
+        # Second pass is idempotent.
+        self.assertEqual(agent_runner.compact_history_tool_outputs(contents, keep_recent_turns=2, max_field_chars=600), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

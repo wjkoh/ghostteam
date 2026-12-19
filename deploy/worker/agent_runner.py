@@ -801,6 +801,44 @@ def init_github_app_token() -> bool:
     return False
 
 
+def compact_history_tool_outputs(contents: list, keep_recent_turns: int = 4, max_field_chars: int = 800) -> int:
+    """Compact oversized read_file/run_shell fields in older tool-response turns to cap multi-turn prompt bloat.
+
+    Preserves exact functionResponse part counts and leaves the most recent `keep_recent_turns`
+    tool-response turns intact. Returns the number of fields compacted.
+    """
+    tool_turn_indices = [
+        idx
+        for idx, msg in enumerate(contents)
+        if isinstance(msg, dict)
+        and msg.get("role") == "user"
+        and isinstance(msg.get("parts"), list)
+        and any(isinstance(p, dict) and "functionResponse" in p for p in msg["parts"])
+    ]
+    if len(tool_turn_indices) <= keep_recent_turns:
+        return 0
+    compact_indices = tool_turn_indices[:-keep_recent_turns] if keep_recent_turns > 0 else tool_turn_indices
+    compacted = 0
+    half = max(80, (max_field_chars - 100) // 2)
+    for idx in compact_indices:
+        for part in contents[idx].get("parts") or []:
+            fr = part.get("functionResponse") if isinstance(part, dict) else None
+            resp = fr.get("response") if isinstance(fr, dict) else None
+            if not isinstance(resp, dict):
+                continue
+            for field in ("content", "stdout", "stderr"):
+                val = resp.get(field)
+                if isinstance(val, str) and len(val) > max_field_chars and "chars from earlier turn; original" not in val:
+                    omitted = len(val) - (half * 2)
+                    if omitted > 40:
+                        resp[field] = (
+                            f"{val[:half]}\n... [compacted {omitted} chars from earlier turn; "
+                            f"original {len(val)} chars] ...\n{val[-half:]}"
+                        )
+                        compacted += 1
+    return compacted
+
+
 def attach_turn_budget_notice(fn_responses: list, remaining: int, max_turns: int) -> None:
     """Attach a wrap-up notice inside the last functionResponse payload without altering part count.
 
@@ -877,6 +915,7 @@ def main() -> int:
     try:
         for turn in range(1, max_turns + 1):
             turns_used = turn
+            compact_history_tool_outputs(contents)
             resp = call_vertex(project, location, model, system_prompt, contents)
             candidates = resp.get("candidates") or []
             if not candidates:

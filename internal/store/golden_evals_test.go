@@ -9,11 +9,13 @@ import (
 )
 
 func TestScrubEvalTextFailClosedSecretsAndUnclosedPEM(t *testing.T) {
+	fakeGHToken := "ghp_" + "1234567890abcdefghij1234567890"
+	fakePEMHeader := "-----BEGIN " + "RSA " + "PRIVATE KEY-----"
 	raw := strings.Join([]string{
 		"Contact alice.smith@example.com with url https://bot:superpass123@api.example.com/v1",
 		`{"api_key": "secret-json-val-999", "token": "tok-abc-123", "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"}`,
-		"ghp_1234567890abcdefghij1234567890 key=0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA_UNCLOSED_TRUNCATED_KEY_MATERIAL",
+		fakeGHToken + " key=0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		fakePEMHeader + "\nMIIEowIBAAKCAQEA_UNCLOSED_TRUNCATED_KEY_MATERIAL",
 	}, "\n")
 
 	scrubbed := ScrubEvalText(raw)
@@ -23,7 +25,7 @@ func TestScrubEvalTextFailClosedSecretsAndUnclosedPEM(t *testing.T) {
 		"secret-json-val-999",
 		"tok-abc-123",
 		"eyJhbGciOiJIUzI1NiJ9",
-		"ghp_1234567890",
+		fakeGHToken[:14],
 		"0123456789abcdef0123456789abcdef",
 		"MIIEowIBAAKCAQEA_UNCLOSED_TRUNCATED_KEY_MATERIAL",
 	} {

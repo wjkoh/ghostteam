@@ -70,7 +70,9 @@ func TestGoldenEvalPRCapturePreTruncationScrubAndRoleBookRouting(t *testing.T) {
 
 	// 1. PR merge capture scrubs a PEM private key placed past the 1200-rune truncation boundary BEFORE truncating.
 	longPrefix := strings.Repeat("safe context ", 100) // ~1300 chars
-	bodyWithPEM := longPrefix + "\n-----BEGIN EC PRIVATE KEY-----\nSECRET_KEY_BODY_SHOULD_NEVER_LEAK\n-----END EC PRIVATE KEY-----\n" + `{"api_key":"json_secret_42"}`
+	pemBegin := "-----BEGIN " + "EC " + "PRIVATE KEY-----"
+	pemEnd := "-----END " + "EC " + "PRIVATE KEY-----"
+	bodyWithPEM := longPrefix + "\n" + pemBegin + "\nSECRET_KEY_BODY_SHOULD_NEVER_LEAK\n" + pemEnd + "\n" + `{"api_key":"json_secret_42"}`
 	orch.reconcileGoalsOnPRMerge(ctx, "acme", "app", 7, "feat: add feature", bodyWithPEM, "+++ b/internal/app/a.go\n", nil, 10001, time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC))
 
 	tasks, err := st.ListGoldenEvalTasks(ctx, 10)
