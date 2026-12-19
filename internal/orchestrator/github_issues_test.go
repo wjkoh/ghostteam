@@ -503,6 +503,7 @@ func TestClosedUnmergedPRDoesNotCloseIssue(t *testing.T) {
 		Number: 21,
 		Title:  "Keep open when PR closed without merge",
 		State:  "open",
+		Labels: []string{"in-progress"},
 	}
 	gh.snap = builder.PRSnapshot{
 		Owner:  "acme",
@@ -530,6 +531,80 @@ func TestClosedUnmergedPRDoesNotCloseIssue(t *testing.T) {
 	}
 	if len(gh.closedIssues) != 0 {
 		t.Fatalf("unmerged closed PR must NOT close linked issues, got %+v", gh.closedIssues)
+	}
+	if hasIssueLabel(gh.issues[21].Labels, "in-progress") {
+		t.Fatalf("unmerged closed PR must remove stale in-progress label, got %v", gh.issues[21].Labels)
+	}
+	if len(gh.issueComments[21]) != 0 {
+		t.Fatalf("human-closed unmerged PR should not spam comments on issue #21, got %+v", gh.issueComments[21])
+	}
+}
+
+func TestAgentRejectedPRReleasesInProgressLabelAndCommentsIssue(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	gh := newFakeGitHubIssueClient()
+	gh.issues[12] = builder.IssueSnapshot{
+		Owner:  "acme",
+		Repo:   "ghostteam",
+		Number: 12,
+		Title:  "Add golden trajectory exporter",
+		State:  "open",
+		Labels: []string{"enhancement", "in-progress"},
+	}
+	snap := builder.PRSnapshot{
+		Owner:    "acme",
+		Repo:     "ghostteam",
+		Number:   15,
+		URL:      "https://github.com/acme/ghostteam/pull/15",
+		Body:     "Closes #12",
+		State:    "open",
+		CIStatus: "success",
+		HeadSHA:  "abc123",
+	}
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    policy.New(wl, st),
+		PRGitHub:  gh,
+	})
+	item := trackedPRReview{
+		Repo:         "acme/ghostteam",
+		Owner:        "acme",
+		RepoName:     "ghostteam",
+		PRNumber:     15,
+		PRURL:        snap.URL,
+		Title:        "Add golden trajectory exporter",
+		LinkedIssues: []int{12},
+	}
+	now := time.Date(2026, 12, 19, 6, 35, 0, 0, time.UTC)
+	orch.rejectAndClosePR(context.Background(), item, snap, PRDiffReviewResult{
+		Decision: "reject",
+		MinScore: 0.40,
+		Summary:  "Hard veto triggered: architect_security flagged secret sanitization gap.",
+	}, wl.AdminUsers()[0].TelegramID, now)
+
+	if len(gh.closedIssues) != 0 {
+		t.Fatalf("rejected PR must NOT close issue #12, got %+v", gh.closedIssues)
+	}
+	if hasIssueLabel(gh.issues[12].Labels, "in-progress") {
+		t.Fatalf("rejected PR must remove in-progress label from issue #12, got %v", gh.issues[12].Labels)
+	}
+	if len(gh.issueComments[12]) != 1 || !strings.Contains(gh.issueComments[12][0], "Closed pull request https://github.com/acme/ghostteam/pull/15") || !strings.Contains(gh.issueComments[12][0], "Removed `in-progress`") {
+		t.Fatalf("expected clear rejection & retry comment on issue #12, got %+v", gh.issueComments[12])
 	}
 }
 

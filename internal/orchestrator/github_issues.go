@@ -1106,3 +1106,47 @@ func (o *Orchestrator) closeLinkedIssuesOnPRMerge(ctx context.Context, owner, re
 	}
 	return closed
 }
+
+// releaseLinkedIssuesOnPRClosedWithoutMerge removes stale in-progress labels from linked open issues
+// when an associated PR is closed without merging (either agent-rejected or closed manually).
+// When postComment is true, it posts one deduplicated explanation comment telling the human how to retry.
+func (o *Orchestrator) releaseLinkedIssuesOnPRClosedWithoutMerge(ctx context.Context, owner, repoName, prURL string, trackedIssues []int, prBody, reason string, postComment bool) {
+	gh := o.issueGitHub()
+	if gh == nil {
+		return
+	}
+	repoSlug := owner + "/" + repoName
+	allIssues := mergeUniqueInts(trackedIssues, builder.ExtractClosingIssueNumbers(repoSlug, prBody))
+	if len(allIssues) == 0 {
+		return
+	}
+	triggerLabel := o.githubIssueTriggerLabel()
+	cleanReason := strings.TrimSpace(reason)
+	if cleanReason == "" {
+		cleanReason = "pull request was closed by automated review"
+	}
+	for _, num := range allIssues {
+		if err := gh.RemoveIssueLabel(ctx, owner, repoName, num, defaultGitHubIssueInProgLabel); err != nil {
+			o.log.Warn("failed removing in-progress label after unmerged PR close", "repo", repoSlug, "issue", num, "err", err)
+		}
+		// Clear short dispatch cooldown so re-applying the trigger label works immediately.
+		cooldownKey := fmt.Sprintf("%s%s#%d", githubIssueDispatchedPrefix, strings.ToLower(repoSlug), num)
+		_ = o.store.SetRuntimeValue(ctx, cooldownKey, "")
+		if !postComment {
+			continue
+		}
+		dedupKey := fmt.Sprintf("%srejected:%s#%d:%s", githubIssueCommentedPrefix, strings.ToLower(repoSlug), num, strings.TrimSpace(prURL))
+		if seen, exists, _ := o.store.GetRuntimeValue(ctx, dedupKey); exists && seen != "" {
+			continue
+		}
+		body := fmt.Sprintf(
+			"Closed pull request %s during automated review: %s\n\nRemoved `%s` so this issue is not stuck. Add any guidance and re-apply `%s` when ready to retry.\n\n%s",
+			strings.TrimSpace(prURL), truncateRunes(cleanReason, 280), defaultGitHubIssueInProgLabel, triggerLabel, githubIssueBotStatusMarker,
+		)
+		if err := gh.PostIssueComment(ctx, owner, repoName, num, body); err != nil {
+			o.log.Warn("failed posting rejected-PR comment on github issue", "repo", repoSlug, "issue", num, "err", err)
+			continue
+		}
+		_ = o.store.SetRuntimeValue(ctx, dedupKey, time.Now().UTC().Format(time.RFC3339))
+	}
+}
