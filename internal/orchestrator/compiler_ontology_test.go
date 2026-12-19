@@ -410,8 +410,83 @@ func TestBuildDeduplicatedOntologyUpdate_NoOrphanEntityRule(t *testing.T) {
 		if req.Entities[2].ID != "legacy-service" || req.Entities[2].Name != "Legacy Service" {
 			t.Fatalf("expected existing-edge connected entity legacy-service with normalized label, got %+v", req.Entities[2])
 		}
-		if len(req.Relations) != 2 {
-			t.Fatalf("expected 2 valid relations preserved, got %+v", req.Relations)
+		if len(req.Relations) != 1 || req.Relations[0].From != "alice-smith" || req.Relations[0].To != "acme" {
+			t.Fatalf("expected only 1 valid relation (alice-smith -> acme), got %+v", req.Relations)
+		}
+	})
+
+	t.Run("chapter-only orphan proposal skips update_ontology call", func(t *testing.T) {
+		book := &ontologyTestBook{
+			chapters: map[string]string{
+				"ONTOLOGY": `{"slug":"ONTOLOGY","revision_sha":"ont_rev_99","content_markdown":"{}"}`,
+			},
+			graph: ghostbook.GraphQueryResponse{},
+		}
+		comp := staticOntologyCompiler{
+			res: CompilationResult{
+				BookPatches: []ChapterPatchProposal{
+					{Chapter: "01-team", Risk: "low", NewText: "### Update\n\nMentioned a chapter-only concept.", Summary: "Note"},
+				},
+				OntologyUpdates: &OntologyUpdateProposal{
+					Entities: []ghostbook.OntologyEntity{
+						{ID: "chapter-only-node", Type: "concept", Name: "Chapter Only Node"},
+					},
+					Relations: []ghostbook.OntologyRelation{
+						{From: "chapter-only-node", Type: "decided_in", To: "chapter:01-team"},
+					},
+				},
+			},
+		}
+		o := newOntologyTestOrchestrator(t, book, comp)
+		sum, err := o.CompileAndApply(context.Background(), "meeting_transcript", "m-chapter-orphan", 1, "Chapter Orphan Sync", "Mentioned a chapter-only concept.")
+		if err != nil {
+			t.Fatalf("CompileAndApply failed: %v", err)
+		}
+		if sum.AutoPatched != 1 || sum.OntologyUpdated || book.updateCalls != 0 {
+			t.Fatalf("expected chapter-only orphan proposal to skip update_ontology, got sum=%+v updateCalls=%d", sum, book.updateCalls)
+		}
+	})
+
+	t.Run("deduplicates against pre-existing node names and aliases containing middots or em dashes", func(t *testing.T) {
+		existing := ghostbook.GraphQueryResponse{
+			Nodes: []ghostbook.GraphNode{
+				{
+					ID:      "entity:alice-smith",
+					Kind:    "entity",
+					Type:    "person",
+					Name:    "Alice Smith · Engineering",
+					Aliases: []string{"Alice — Lead"},
+				},
+				{
+					ID:   "entity:acme",
+					Kind: "entity",
+					Type: "organization",
+					Name: "Acme Corp",
+				},
+			},
+		}
+		req, skipped := buildDeduplicatedOntologyUpdate(
+			existing,
+			&OntologyUpdateProposal{
+				Entities: []ghostbook.OntologyEntity{
+					{ID: "alice-dup-name", Type: "person", Name: "Alice Smith · Engineering", Summary: "Leads platform"},
+					{ID: "alice-dup-alias", Type: "person", Name: "Alice S", Aliases: []string{"Alice — Lead"}},
+				},
+				Relations: []ghostbook.OntologyRelation{
+					{From: "alice-dup-name", Type: "works_at", To: "acme"},
+				},
+			},
+			[]string{"01-team"},
+			CompileMeta{Title: "Dedup Punctuation Sync"},
+		)
+		if len(skipped) != 0 {
+			t.Fatalf("expected zero skipped orphans, got %v", skipped)
+		}
+		if len(req.Entities) != 1 || req.Entities[0].ID != "alice-smith" {
+			t.Fatalf("expected both proposals to deduplicate into existing alice-smith, got %+v", req.Entities)
+		}
+		if len(req.Relations) != 1 || req.Relations[0].From != "alice-smith" || req.Relations[0].To != "acme" {
+			t.Fatalf("expected remapped relation alice-smith -> acme, got %+v", req.Relations)
 		}
 	})
 
