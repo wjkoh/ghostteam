@@ -439,21 +439,23 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 
 	switch name {
 	case "search_book":
-		if o.book == nil {
+		book := o.bookForScout()
+		if book == nil {
 			return map[string]any{"error": "ghostbook client not configured"}, nil
 		}
 		q := strArg("query")
 		if q == "" {
 			return map[string]any{"error": "query is required"}, nil
 		}
-		res, err := o.book.Search(ctx, q)
+		res, err := book.Search(ctx, q)
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"matches": truncateRunes(strings.TrimSpace(res), 6000)}, nil
 
 	case "read_chapter":
-		if o.book == nil {
+		book := o.bookForScout()
+		if book == nil {
 			return map[string]any{"error": "ghostbook client not configured"}, nil
 		}
 		rawSlug := strArg("slug")
@@ -465,7 +467,7 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		if slug == "" {
 			return map[string]any{"error": "valid chapter slug is required"}, nil
 		}
-		raw, err := o.book.ReadChapter(ctx, slug)
+		raw, err := book.ReadChapter(ctx, slug)
 		if err != nil {
 			return nil, err
 		}
@@ -476,20 +478,22 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		}, nil
 
 	case "get_table_of_contents":
-		if o.book == nil {
+		book := o.bookForScout()
+		if book == nil {
 			return map[string]any{"error": "ghostbook client not configured"}, nil
 		}
-		toc, err := o.book.TableOfContents(ctx)
+		toc, err := book.TableOfContents(ctx)
 		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"table_of_contents": truncateRunes(strings.TrimSpace(toc), 10000)}, nil
 
 	case "query_graph":
-		if o.book == nil {
+		book := o.bookForScout()
+		if book == nil {
 			return map[string]any{"error": "ghostbook client not configured"}, nil
 		}
-		oc, ok := o.book.(ghostbook.OntologyClient)
+		oc, ok := book.(ghostbook.OntologyClient)
 		if !ok {
 			return map[string]any{"error": "ghostbook client does not support knowledge graph queries"}, nil
 		}
@@ -516,10 +520,11 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		if readOnly {
 			return map[string]any{"error": "not allowed in read-only mode"}, nil
 		}
-		if o.book == nil {
+		book := o.bookForCompiler()
+		if book == nil {
 			return map[string]any{"error": "ghostbook client not configured"}, nil
 		}
-		oc, ok := o.book.(ghostbook.OntologyClient)
+		oc, ok := book.(ghostbook.OntologyClient)
 		if !ok {
 			return map[string]any{"error": "ghostbook client does not support update_ontology"}, nil
 		}
@@ -565,8 +570,9 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		}, nil
 
 	case "list_recent_book_changes":
-		watcher, ok := o.book.(ghostbook.BookWatcher)
-		if !ok || o.book == nil {
+		book := o.bookForScout()
+		watcher, ok := book.(ghostbook.BookWatcher)
+		if !ok || book == nil {
 			return map[string]any{"commits": []any{}}, nil
 		}
 		lim := intArg("limit", 8)

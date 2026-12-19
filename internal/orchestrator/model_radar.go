@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
 )
@@ -183,15 +184,17 @@ func (o *Orchestrator) RunModelRadarSweep(ctx context.Context, now time.Time) (i
 			reposLine = strings.Join(repos, ", ")
 		}
 
+		evalCount, _ := o.store.CountGoldenEvalTasks(ctx)
 		var desc strings.Builder
 		fmt.Fprintf(&desc, "Tier-1 Vertex AI Model Garden verified a newly available GA model: %s (launch stage: %s).\n", m.ID, m.LaunchStage)
 		fmt.Fprintf(&desc, "Live 1-token smoke test passed on this project: latency=%dms, thinkingConfig(HIGH)=%v, current active model=%s.\n", probe.LatencyMS, probe.ThinkingOK, activeModel)
+		fmt.Fprintf(&desc, "Verified Harbor golden eval dataset currently contains %d scrubbed benchmark tasks (export via `ghostteam export-evals --out ./evals.jsonl`).\n", evalCount)
 		if releaseNote != "" {
 			fmt.Fprintf(&desc, "\nOfficial Vertex AI release notes excerpt:\n%s\n", releaseNote)
 		}
 		fmt.Fprintf(&desc, "\nRequired evaluation steps across %s:\n", reposLine)
 		fmt.Fprintf(&desc, "1) Use read_github_repo_file to locate hardcoded model constants, model-family conditionals (for example thinkingConfig guards), and worker defaults in each managed repository.\n")
-		fmt.Fprintf(&desc, "2) Evaluate accuracy, latency, token pricing, and breaking-change risk against %s using a net-positive vs net-negative trade-off table.\n", activeModel)
+		fmt.Fprintf(&desc, "2) Benchmark %s against %s on the %d verified Harbor golden eval tasks (exported via `ghostteam export-evals`) and compare accuracy, latency, token pricing, and breaking-change risk in a net-positive vs net-negative trade-off table.\n", m.ID, activeModel, evalCount)
 		fmt.Fprintf(&desc, "3) For each repository where upgrading is clearly net-positive, open a well-scoped GitHub Issue with the verified smoke-test evidence and upgrade plan (never mutate production runtime secrets or whitelist.json silently).\n")
 
 		_, created, sErr := o.ScheduleInboxTask(ctx, InboxTaskRequest{
@@ -221,6 +224,7 @@ func (o *Orchestrator) RunModelRadarSweep(ctx context.Context, now time.Time) (i
 			))
 			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 				ActorID:    primaryAdminID,
+				AgentRole:  string(config.RoleScout),
 				EventType:  "model_radar_verified",
 				BeforeText: fmt.Sprintf("active=%s", activeModel),
 				AfterText:  fmt.Sprintf("Verified %s (%s) via Tier-1 API (latency=%dms, thinking=%v) and queued evaluation across %s", m.ID, m.LaunchStage, probe.LatencyMS, probe.ThinkingOK, reposLine),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -110,9 +111,9 @@ func (s *Store) RecordTrajectory(ctx context.Context, tr Trajectory) (string, er
 		tr.CreatedAt = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO trajectories(id, ticket_id, actor_id, event_type, before_text, after_text, decision, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-	`, tr.ID, tr.TicketID, tr.ActorID, tr.EventType, tr.BeforeText, tr.AfterText, tr.Decision, tr.CreatedAt.UTC().Format(time.RFC3339))
+		INSERT INTO trajectories(id, ticket_id, actor_id, agent_role, event_type, before_text, after_text, decision, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, tr.ID, tr.TicketID, tr.ActorID, strings.TrimSpace(tr.AgentRole), tr.EventType, tr.BeforeText, tr.AfterText, tr.Decision, tr.CreatedAt.UTC().Format(time.RFC3339))
 	return tr.ID, err
 }
 
@@ -121,7 +122,7 @@ func (s *Store) ListRecentTrajectories(ctx context.Context, limit int) ([]Trajec
 		limit = 20
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, ticket_id, actor_id, event_type, before_text, after_text, decision, created_at
+		SELECT id, ticket_id, actor_id, agent_role, event_type, before_text, after_text, decision, created_at
 		FROM trajectories
 		ORDER BY created_at DESC, rowid DESC
 		LIMIT ?
@@ -134,7 +135,7 @@ func (s *Store) ListRecentTrajectories(ctx context.Context, limit int) ([]Trajec
 	for rows.Next() {
 		var tr Trajectory
 		var createdRaw string
-		if err := rows.Scan(&tr.ID, &tr.TicketID, &tr.ActorID, &tr.EventType, &tr.BeforeText, &tr.AfterText, &tr.Decision, &createdRaw); err != nil {
+		if err := rows.Scan(&tr.ID, &tr.TicketID, &tr.ActorID, &tr.AgentRole, &tr.EventType, &tr.BeforeText, &tr.AfterText, &tr.Decision, &createdRaw); err != nil {
 			return nil, err
 		}
 		tr.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)

@@ -37,6 +37,8 @@ type Orchestrator struct {
 	voice                  telegram.FileDownloader
 	mail                   email.Sender
 	book                   ghostbook.BookClient
+	scoutBook              ghostbook.BookClient
+	compilerBook           ghostbook.BookClient
 	scout                  *scout.Scout
 	urlFetcher             URLFetcher
 	builder                builder.StagingWorker
@@ -77,6 +79,8 @@ type Dependencies struct {
 	VoiceDownloader   telegram.FileDownloader
 	Email             email.Sender
 	GhostBook         ghostbook.BookClient
+	ScoutGhostBook    ghostbook.BookClient
+	CompilerGhostBook ghostbook.BookClient
 	Scout             *scout.Scout
 	URLFetcher        URLFetcher
 	Builder           builder.StagingWorker
@@ -143,6 +147,8 @@ func New(deps Dependencies) *Orchestrator {
 		voice:             voice,
 		mail:              deps.Email,
 		book:              deps.GhostBook,
+		scoutBook:         deps.ScoutGhostBook,
+		compilerBook:      deps.CompilerGhostBook,
 		scout:             deps.Scout,
 		urlFetcher:        urlFetcher,
 		builder:           deps.Builder,
@@ -165,6 +171,26 @@ func New(deps Dependencies) *Orchestrator {
 		otpGen:            otpGen,
 		log:               lg,
 	}
+}
+
+func (o *Orchestrator) bookForScout() ghostbook.BookClient {
+	if o != nil && o.scoutBook != nil {
+		return o.scoutBook
+	}
+	if o == nil {
+		return nil
+	}
+	return o.book
+}
+
+func (o *Orchestrator) bookForCompiler() ghostbook.BookClient {
+	if o != nil && o.compilerBook != nil {
+		return o.compilerBook
+	}
+	if o == nil {
+		return nil
+	}
+	return o.book
 }
 
 func (o *Orchestrator) SeedInitialGaps(ctx context.Context) (int, error) {

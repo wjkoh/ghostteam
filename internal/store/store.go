@@ -58,6 +58,7 @@ type Trajectory struct {
 	ID         string
 	TicketID   string
 	ActorID    int64
+	AgentRole  string
 	EventType  string
 	BeforeText string
 	AfterText  string
@@ -298,6 +299,7 @@ CREATE TABLE IF NOT EXISTS trajectories (
 	id TEXT PRIMARY KEY,
 	ticket_id TEXT NOT NULL DEFAULT '',
 	actor_id INTEGER NOT NULL DEFAULT 0,
+	agent_role TEXT NOT NULL DEFAULT '',
 	event_type TEXT NOT NULL,
 	before_text TEXT NOT NULL DEFAULT '',
 	after_text TEXT NOT NULL DEFAULT '',
@@ -479,6 +481,20 @@ CREATE TABLE IF NOT EXISTS dev_tasks (
 	updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_dev_tasks_owner ON dev_tasks(owner_user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS golden_eval_tasks (
+	task_id TEXT PRIMARY KEY,
+	category TEXT NOT NULL,
+	instruction TEXT NOT NULL,
+	expected_tools_json TEXT NOT NULL DEFAULT '[]',
+	reference_outcome TEXT NOT NULL DEFAULT '',
+	baseline_model TEXT NOT NULL DEFAULT '',
+	baseline_latency_ms INTEGER NOT NULL DEFAULT 0,
+	baseline_tokens INTEGER NOT NULL DEFAULT 0,
+	outcome TEXT NOT NULL DEFAULT 'pass',
+	created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_golden_eval_created ON golden_eval_tasks(created_at DESC);
 `
 
 func Open(path string) (*Store, error) {
@@ -530,6 +546,7 @@ func runMigrations(db *sql.DB) error {
 		{17, "goals", "run_after", `ALTER TABLE goals ADD COLUMN run_after TEXT NOT NULL DEFAULT ''`},
 		{18, "goals", "wait_condition", `ALTER TABLE goals ADD COLUMN wait_condition TEXT NOT NULL DEFAULT ''`},
 		{19, "goals", "source_ref", `ALTER TABLE goals ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''`},
+		{20, "trajectories", "agent_role", `ALTER TABLE trajectories ADD COLUMN agent_role TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, m := range migrations {
 		if version >= m.version {

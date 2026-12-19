@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/ghostbook"
 	"github.com/wjkoh/ghostteam/internal/store"
 )
@@ -140,6 +141,7 @@ func (o *Orchestrator) ScheduleInboxTask(ctx context.Context, req InboxTaskReque
 	goal.ID = id
 	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 		ActorID:    ownerID,
+		AgentRole:  string(config.RoleCoordinator),
 		EventType:  "inbox_task_scheduled",
 		BeforeText: truncateRunes(title, 120),
 		AfterText:  fmt.Sprintf("id=%s run_after=%s wait_condition=%s source_ref=%s", id, formatOptionalTime(goal.RunAfter), goal.WaitCondition, sourceRef),
@@ -432,6 +434,7 @@ func (o *Orchestrator) reconcileGoalsOnPRMerge(ctx context.Context, owner, repoN
 	// 3. Debounced post-merge README, demo mode, and screenshot refresh check (max 1 per repo per UTC day,
 	// delayed 2h so bursts of UI PRs batch into one clean follow-up PR with zero noise on internal refactors).
 	diffPaths := extractDiffFilePaths(prDiff)
+	o.recordGoldenPRMergeEval(ctx, repoSlug, prNum, prTitle, prBody, diffPaths, now)
 	if userFacing, matchedPaths := hasUserFacingSurfaceChanges(prTitle, prBody, diffPaths); userFacing {
 		sourceRef := fmt.Sprintf("docs_demo_refresh:%s:%s", repoSlug, now.UTC().Format("2006-01-02"))
 		pathNote := "user-facing feature changes"

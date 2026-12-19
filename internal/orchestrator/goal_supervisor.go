@@ -370,12 +370,15 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 	}
 
 	// 1. Multi-turn Research & Execution Agent (gemini-4-neon HIGH + native/MCP tools), falling back to fixed Scout pass offline.
+	cycleStart := time.Now()
 	directActionExecuted := false
 	loopTurns := 0
 	loopCalls := 0
+	var loopTools []string
 	if findings, turns, calls, usedLoop := o.runGoalWithAgentLoop(ctx, goal, now, maxTurns); usedLoop {
 		loopTurns = turns
 		loopCalls = len(calls)
+		loopTools = calls
 		if findings != "" {
 			scoutText.WriteString(findings)
 			scoutText.WriteByte('\n')
@@ -438,6 +441,9 @@ func (o *Orchestrator) workSingleGoal(ctx context.Context, goal store.Goal, now 
 			fmt.Fprintf(&msg, "\n• %s", html.EscapeString(cleanBody))
 		}
 		o.notifyAdminsHTML(ctx, msg.String())
+		if strings.TrimSpace(goal.TicketID) == "" && nextStatus == "completed" {
+			o.recordGoldenInboxEval(ctx, goal, scoutText.String(), loopTools, time.Since(cycleStart).Milliseconds(), now)
+		}
 	}
 	if goal.TicketID != "" {
 		nextStatus = "active"

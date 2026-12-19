@@ -18,14 +18,15 @@ func (o *Orchestrator) syncCompilerOntology(
 	updatedChapters []string,
 	proposal *OntologyUpdateProposal,
 ) bool {
-	if proposal == nil || o.book == nil || len(updatedChapters) == 0 {
+	book := o.bookForCompiler()
+	if proposal == nil || book == nil || len(updatedChapters) == 0 {
 		return false
 	}
 	if len(proposal.EntityTypes) == 0 && len(proposal.RelationTypes) == 0 &&
 		len(proposal.Entities) == 0 && len(proposal.Relations) == 0 {
 		return false
 	}
-	oc, ok := o.book.(OntologyBookClient)
+	oc, ok := book.(OntologyBookClient)
 	if !ok {
 		return false
 	}
@@ -36,7 +37,7 @@ func (o *Orchestrator) syncCompilerOntology(
 	// Read ONTOLOGY revision SHA before querying the graph so optimistic concurrency
 	// catches any concurrent ontology mutation between read and write.
 	var expectedRev string
-	if rawOnt, rErr := o.book.ReadChapter(syncCtx, "ONTOLOGY"); rErr == nil {
+	if rawOnt, rErr := book.ReadChapter(syncCtx, "ONTOLOGY"); rErr == nil {
 		expectedRev = extractRevisionSHA(rawOnt)
 	}
 

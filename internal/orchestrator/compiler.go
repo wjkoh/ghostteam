@@ -735,15 +735,15 @@ func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterP
 	if strings.TrimSpace(patch.Summary) != "" {
 		commitMsg = fmt.Sprintf("ghostteam(compiler): %s", truncateRunes(strings.TrimSpace(patch.Summary), 72))
 	}
-	if o.book != nil {
+	if book := o.bookForCompiler(); book != nil {
 		var rawChap string
 		var readErr error
-		if rc, err := o.book.ReadChapter(ctx, chapter); err == nil {
+		if rc, err := book.ReadChapter(ctx, chapter); err == nil {
 			rawChap = rc
 			if moved := extractMovedToSlug(rawChap); moved != "" && moved != chapter {
-				o.log.Info("following moved ghostbook chapter slug", "from", chapter, "to", moved)
+				o.log.Info("following moved ghostbook chapter slug", "role", string(config.RoleCompiler), "from", chapter, "to", moved)
 				chapter = moved
-				if rc2, err2 := o.book.ReadChapter(ctx, chapter); err2 == nil {
+				if rc2, err2 := book.ReadChapter(ctx, chapter); err2 == nil {
 					rawChap = rc2
 				} else {
 					readErr = err2
@@ -769,11 +769,11 @@ func (o *Orchestrator) applyPatchToGhostbook(ctx context.Context, patch ChapterP
 				return fmt.Errorf("surgical patch aborted for %s: old_text not found in current chapter", chapter)
 			}
 			sha := extractRevisionSHA(rawChap)
-			if err := o.book.PatchChapterSurgical(ctx, chapter, commitMsg, sha, oldText, citedNew); err != nil {
+			if err := book.PatchChapterSurgical(ctx, chapter, commitMsg, sha, oldText, citedNew); err != nil {
 				return fmt.Errorf("surgical patch failed for %s: %w", chapter, err)
 			}
 		} else {
-			if err := o.book.PatchChapter(ctx, chapter, commitMsg, citedNew); err != nil {
+			if err := book.PatchChapter(ctx, chapter, commitMsg, citedNew); err != nil {
 				return err
 			}
 		}

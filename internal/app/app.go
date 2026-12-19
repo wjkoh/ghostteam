@@ -211,7 +211,21 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	if bookAuthor != "" {
 		bookClient.SetAuthorName(bookAuthor)
 	}
-	scoutWorker := scout.New(bookClient, st, scout.Config{
+	scoutBookClient := bookClient
+	if scoutTok := config.ResolveGhostBookToken(config.RoleScout); scoutTok != "" && scoutTok != bookToken {
+		sc := ghostbook.NewClient(wl.GhostbookURL, scoutTok)
+		sc.SetAuthorName(config.DefaultRoleRegistry()[config.RoleScout].DisplayName)
+		scoutBookClient = sc
+		logger.Info("per-role scout ghostbook token configured", "role", string(config.RoleScout))
+	}
+	compilerBookClient := bookClient
+	if compTok := config.ResolveGhostBookToken(config.RoleCompiler); compTok != "" && compTok != bookToken {
+		cc := ghostbook.NewClient(wl.GhostbookURL, compTok)
+		cc.SetAuthorName(config.DefaultRoleRegistry()[config.RoleCompiler].DisplayName)
+		compilerBookClient = cc
+		logger.Info("per-role compiler ghostbook token configured", "role", string(config.RoleCompiler))
+	}
+	scoutWorker := scout.New(scoutBookClient, st, scout.Config{
 		DailyBudgetUSD:   wl.DailyEnrichmentBudget,
 		BrightDataAPIKey: config.SecretEnv("BRIGHTDATA_API_KEY"),
 		BrightDataZone:   os.Getenv("BRIGHTDATA_ZONE"),
@@ -397,31 +411,33 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	}
 
 	orch := orchestrator.New(orchestrator.Dependencies{
-		Whitelist:       wl,
-		Store:           st,
-		Policy:          pol,
-		Telegram:        tgClient,
-		VoiceDownloader: tgClient,
-		Email:           mailClient,
-		GhostBook:       bookClient,
-		Scout:           scoutWorker,
-		Builder:         builderWorker,
-		CloudRun:        crRunner,
-		Recall:          recallPort,
-		MediaDir:        mediaDir,
-		PublicBaseURL:   strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")),
-		Gate:            gate,
-		Synthesizer:     synth,
-		Compiler:        compiler,
-		SelfImprove:     selfImprove,
-		PRReviewer:      prReviewer,
-		PRGitHub:        prGitHub,
-		AgentLoop:       agentLoop,
-		MCPRegistry:     mcpRegistry,
-		Telemetry:       col,
-		Observer:        serviceObserver,
-		ModelCatalog:    modelCatalog,
-		Logger:          logger,
+		Whitelist:         wl,
+		Store:             st,
+		Policy:            pol,
+		Telegram:          tgClient,
+		VoiceDownloader:   tgClient,
+		Email:             mailClient,
+		GhostBook:         bookClient,
+		ScoutGhostBook:    scoutBookClient,
+		CompilerGhostBook: compilerBookClient,
+		Scout:             scoutWorker,
+		Builder:           builderWorker,
+		CloudRun:          crRunner,
+		Recall:            recallPort,
+		MediaDir:          mediaDir,
+		PublicBaseURL:     strings.TrimSpace(os.Getenv("PUBLIC_BASE_URL")),
+		Gate:              gate,
+		Synthesizer:       synth,
+		Compiler:          compiler,
+		SelfImprove:       selfImprove,
+		PRReviewer:        prReviewer,
+		PRGitHub:          prGitHub,
+		AgentLoop:         agentLoop,
+		MCPRegistry:       mcpRegistry,
+		Telemetry:         col,
+		Observer:          serviceObserver,
+		ModelCatalog:      modelCatalog,
+		Logger:            logger,
 	})
 	if n, err := orch.SeedInitialGaps(context.Background()); err == nil {
 		logger.Info("seeded initial gaps", "count", n, "team_id", wl.TeamID)
