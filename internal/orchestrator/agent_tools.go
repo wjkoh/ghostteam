@@ -51,6 +51,10 @@ type AgentLoopRunner interface {
 }
 
 func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
+	return o.buildAgentToolsForCaller(readOnly, config.User{})
+}
+
+func (o *Orchestrator) buildAgentToolsForCaller(readOnly bool, caller config.User) []AgentToolSpec {
 	tools := []AgentToolSpec{
 		{
 			Name:        "search_book",
@@ -297,22 +301,6 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 				},
 			},
 			AgentToolSpec{
-				Name:        "schedule_inbox_task",
-				Description: "Schedule a future time-dependent or condition-gated natural-language task in GhostTeam's persistent goals inbox so GhostTeam wakes and runs it automatically at the right timing.",
-				Parameters: map[string]any{
-					"type": "OBJECT",
-					"properties": map[string]any{
-						"title":             map[string]any{"type": "STRING", "description": "Short task title"},
-						"instructions":      map[string]any{"type": "STRING", "description": "Detailed natural-language instructions for what to do once ready"},
-						"run_after_rfc3339": map[string]any{"type": "STRING", "description": "Optional earliest UTC RFC3339 timestamp when this task may run (e.g. 2026-12-21T17:00:00Z)"},
-						"wait_condition":    map[string]any{"type": "STRING", "description": "Optional comma-separated readiness predicates: http_200:https://..., mcp_tool:<name>, issue_closed:owner/repo#N, pr_merged:owner/repo#N"},
-						"source_ref":        map[string]any{"type": "STRING", "description": "Optional deduplication key"},
-						"priority":          map[string]any{"type": "INTEGER", "description": "Optional priority (lower runs earlier; default 25)"},
-					},
-					"required": []string{"title", "instructions"},
-				},
-			},
-			AgentToolSpec{
 				Name:        "queue_teammate_outreach",
 				Description: "Queue an approval-gated 1:1 Telegram DM draft in the Admin Approval Inbox for a proactive_pilot teammate. Never sends directly.",
 				Parameters: map[string]any{
@@ -341,6 +329,24 @@ func (o *Orchestrator) buildAgentTools(readOnly bool) []AgentToolSpec {
 				},
 			})
 		}
+	}
+	if !readOnly || caller.Tier == config.TierPilotAdmin {
+		tools = append(tools, AgentToolSpec{
+			Name:        "schedule_inbox_task",
+			Description: "Schedule a future time-dependent or condition-gated natural-language task in GhostTeam's persistent goals inbox so GhostTeam wakes and runs it automatically at the right timing.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"title":             map[string]any{"type": "STRING", "description": "Short task title"},
+					"instructions":      map[string]any{"type": "STRING", "description": "Detailed natural-language instructions for what to do once ready"},
+					"run_after_rfc3339": map[string]any{"type": "STRING", "description": "Optional earliest UTC RFC3339 timestamp when this task may run (e.g. 2026-12-21T17:00:00Z)"},
+					"wait_condition":    map[string]any{"type": "STRING", "description": "Optional comma-separated readiness predicates: http_200:https://..., mcp_tool:<name>, issue_closed:owner/repo#N, pr_merged:owner/repo#N"},
+					"source_ref":        map[string]any{"type": "STRING", "description": "Optional deduplication key"},
+					"priority":          map[string]any{"type": "INTEGER", "description": "Optional priority (lower runs earlier; default 25)"},
+				},
+				"required": []string{"title", "instructions"},
+			},
+		})
 	}
 
 	if o.modelCatalog != nil {
@@ -508,8 +514,8 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		return map[string]any{"result": truncateRunes(strings.TrimSpace(raw), 4000)}, nil
 
 	case "schedule_inbox_task":
-		if readOnly {
-			return map[string]any{"error": "not allowed in read-only mode"}, nil
+		if readOnly && caller.Tier != config.TierPilotAdmin {
+			return map[string]any{"error": "schedule_inbox_task requires pilot_admin privileges in read-only mode"}, nil
 		}
 		var runAfter time.Time
 		if rawTS := strArg("run_after_rfc3339"); rawTS != "" {
@@ -1035,7 +1041,7 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 		SystemPrompt:  sysPrompt,
 		UserPrompt:    prompt.String(),
 		MaxTurns:      6,
-		Tools:         o.buildAgentTools(true),
+		Tools:         o.buildAgentToolsForCaller(true, user),
 		Execute: func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
 			return o.executeAgentTool(tctx, true, user, name, args)
 		},
