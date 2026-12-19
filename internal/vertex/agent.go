@@ -79,6 +79,7 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 	var out orchestrator.AgentLoopResult
 	for turn := 1; turn <= maxTurns; turn++ {
 		out.TurnsUsed = turn
+		compactAgentContents(contents, req.SystemPrompt, turn)
 		genCfg := map[string]any{
 			"temperature": 0.2,
 		}
@@ -162,6 +163,7 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 	// and disable function calling (mode=NONE) so Vertex always accepts the turn structure and
 	// synthesizes a grounded final text response instead of emitting ignored functionCall parts.
 	if out.Text == "" {
+		compactAgentContents(contents, req.SystemPrompt, maxTurns+1)
 		finalContents := append([]any(nil), contents...)
 		finalContents = append(finalContents,
 			map[string]any{
@@ -216,6 +218,147 @@ type rawModelPart struct {
 		Name string         `json:"name"`
 		Args map[string]any `json:"args"`
 	} `json:"functionCall,omitempty"`
+}
+
+const (
+	compactionTurnThreshold       = 6
+	compactionTokenThreshold      = 60000
+	compactionKeepRecentToolTurns = 2
+	compactionMaxSummaryChars     = 600
+)
+
+// estimatePromptTokens returns a deterministic ~4 chars/token estimate for systemInstruction + contents.
+func estimatePromptTokens(systemPrompt string, contents []any) int {
+	totalBytes := len(systemPrompt)
+	if b, err := json.Marshal(contents); err == nil {
+		totalBytes += len(b)
+	}
+	return (totalBytes + 3) / 4
+}
+
+// compactAgentContents deterministically compacts older functionResponse payloads in contents
+// once the loop exceeds compactionTurnThreshold turns or compactionTokenThreshold estimated tokens.
+// It always preserves contents[0] (initial user prompt), model turns (including thoughtSignature),
+// and the most recent compactionKeepRecentToolTurns tool-response turns verbatim.
+func compactAgentContents(contents []any, systemPrompt string, turn int) {
+	if len(contents) <= 1 {
+		return
+	}
+	var toolTurnIndices []int
+	for i := 1; i < len(contents); i++ {
+		if isToolResponseTurn(contents[i]) {
+			toolTurnIndices = append(toolTurnIndices, i)
+		}
+	}
+	if len(toolTurnIndices) <= compactionKeepRecentToolTurns {
+		return
+	}
+	if turn <= compactionTurnThreshold && estimatePromptTokens(systemPrompt, contents) <= compactionTokenThreshold {
+		return
+	}
+	cutoff := len(toolTurnIndices) - compactionKeepRecentToolTurns
+	for _, idx := range toolTurnIndices[:cutoff] {
+		m, ok := contents[idx].(map[string]any)
+		if !ok {
+			continue
+		}
+		parts, ok := m["parts"].([]map[string]any)
+		if !ok {
+			continue
+		}
+		for _, p := range parts {
+			fr, ok := p["functionResponse"].(map[string]any)
+			if !ok {
+				continue
+			}
+			toolName, _ := fr["name"].(string)
+			resp, _ := fr["response"].(map[string]any)
+			fr["response"] = compactFunctionResponse(toolName, resp)
+		}
+	}
+}
+
+func isToolResponseTurn(entry any) bool {
+	m, ok := entry.(map[string]any)
+	if !ok {
+		return false
+	}
+	parts, ok := m["parts"].([]map[string]any)
+	if !ok {
+		return false
+	}
+	for _, p := range parts {
+		if _, hasFR := p["functionResponse"]; hasFR {
+			return true
+		}
+	}
+	return false
+}
+
+func compactFunctionResponse(toolName string, resp map[string]any) map[string]any {
+	if resp == nil {
+		return map[string]any{
+			"compacted": true,
+			"tool":      toolName,
+			"status":    "ok",
+		}
+	}
+	if compacted, _ := resp["compacted"].(bool); compacted {
+		return resp
+	}
+	status := "ok"
+	if errVal, ok := resp["error"]; ok && errVal != nil && strings.TrimSpace(fmt.Sprint(errVal)) != "" {
+		status = "error"
+	}
+	out := map[string]any{
+		"compacted": true,
+		"tool":      toolName,
+		"status":    status,
+	}
+	keyFields := []string{
+		"slug", "path", "repo", "number", "id", "goal_id", "task_id",
+		"title", "url", "revision_sha", "provider", "query", "error",
+	}
+	var summaryParts []string
+	for _, k := range keyFields {
+		v, ok := resp[k]
+		if !ok || v == nil {
+			continue
+		}
+		s := strings.TrimSpace(fmt.Sprint(v))
+		if s == "" {
+			continue
+		}
+		s = truncateCompactedRunes(s, 120)
+		out[k] = s
+		summaryParts = append(summaryParts, fmt.Sprintf("%s=%s", k, s))
+	}
+	rawBytes, _ := json.Marshal(resp)
+	snippet := strings.TrimSpace(string(rawBytes))
+	prefix := ""
+	if len(summaryParts) > 0 {
+		prefix = strings.Join(summaryParts, ", ") + " | "
+	}
+	remaining := compactionMaxSummaryChars - len([]rune(prefix))
+	if remaining < 80 {
+		remaining = 80
+	}
+	out["summary"] = truncateCompactedRunes(prefix+truncateCompactedRunes(snippet, remaining), compactionMaxSummaryChars)
+	return out
+}
+
+func truncateCompactedRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 3 {
+		return string(runes[:maxRunes])
+	}
+	return string(runes[:maxRunes-3]) + "..."
 }
 
 func (r *AgentRunner) callGenerateRaw(ctx context.Context, op string, cfg Config, model string, payload map[string]any) (json.RawMessage, []rawModelPart, error) {

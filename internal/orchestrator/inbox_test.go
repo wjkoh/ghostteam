@@ -181,11 +181,11 @@ func TestInboxGoal_TimeAndConditionGatingAndPostMergeBackfill(t *testing.T) {
 
 	// 2. Also schedule a future time-gated task via the schedule_inbox_task agent tool (before the 2h docs debounce).
 	futureTS := t0.Add(1 * time.Hour)
-	if res, err := orch.executeAgentTool(ctx, true, config.User{Tier: config.TierPilotAdmin}, "schedule_inbox_task", map[string]any{
-		"title":        "Blocked in read-only",
+	if res, err := orch.executeAgentTool(ctx, true, config.User{Tier: config.TierProactivePilot}, "schedule_inbox_task", map[string]any{
+		"title":        "Blocked for non-admin in read-only",
 		"instructions": "Must fail",
 	}); err != nil || res["error"] == nil {
-		t.Fatalf("expected schedule_inbox_task blocked in read-only mode, got %+v err=%v", res, err)
+		t.Fatalf("expected schedule_inbox_task blocked for non-admin in read-only mode, got %+v err=%v", res, err)
 	}
 	schedRes, err := orch.executeAgentTool(ctx, false, config.User{Tier: config.TierPilotAdmin, TelegramID: 10001}, "schedule_inbox_task", map[string]any{
 		"title":             "Follow up on Dec 21 checklist",

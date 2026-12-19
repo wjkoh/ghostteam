@@ -239,3 +239,86 @@ func TestLookupPublicRegistryToolExposedAndFailClosed(t *testing.T) {
 		t.Fatalf("expected fail-closed error for non-registry provider, got %+v", badRes)
 	}
 }
+
+func TestScheduleInboxTaskAdminOnlyInReadOnlyMode(t *testing.T) {
+	ctx := context.Background()
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "schedule_readonly.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	admin := config.User{TelegramID: 10001, DisplayName: "Alice", Tier: config.TierPilotAdmin}
+	nonAdmin := config.User{TelegramID: 10002, DisplayName: "Bob", Tier: config.TierProactivePilot}
+
+	hasTool := func(specs []AgentToolSpec, name string) bool {
+		for _, s := range specs {
+			if s.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Read-only tool definitions expose schedule_inbox_task ONLY to pilot_admin.
+	adminSpecs := orch.buildAgentToolsForCaller(true, admin)
+	if !hasTool(adminSpecs, "schedule_inbox_task") {
+		t.Fatalf("expected schedule_inbox_task exposed to pilot_admin in read-only mode")
+	}
+	for _, blocked := range []string{"update_ontology", "save_private_note", "queue_teammate_outreach", "dispatch_sandbox_agent"} {
+		if hasTool(adminSpecs, blocked) {
+			t.Fatalf("expected write tool %q disabled in read-only mode even for admin", blocked)
+		}
+	}
+	if hasTool(orch.buildAgentToolsForCaller(true, nonAdmin), "schedule_inbox_task") {
+		t.Fatalf("expected schedule_inbox_task hidden from non-admin in read-only mode")
+	}
+	if hasTool(orch.buildAgentTools(true), "schedule_inbox_task") {
+		t.Fatalf("expected schedule_inbox_task hidden from default buildAgentTools(true)")
+	}
+
+	// 2. Non-admin and unauthenticated callers are denied fail-closed at execution time.
+	for _, u := range []config.User{nonAdmin, {}} {
+		res, err := orch.executeAgentTool(ctx, true, u, "schedule_inbox_task", map[string]any{
+			"title":        "Unauthorized task",
+			"instructions": "Must be denied",
+		})
+		if err != nil {
+			t.Fatalf("unexpected transport error: %v", err)
+		}
+		if res["error"] == nil {
+			t.Fatalf("expected fail-closed error for tier=%q, got %+v", u.Tier, res)
+		}
+	}
+
+	// 3. Authenticated pilot_admin can schedule an inbox task in read-only A2A/DM mode.
+	adminRes, err := orch.executeAgentTool(ctx, true, admin, "schedule_inbox_task", map[string]any{
+		"title":        "Admin A2A delegated task",
+		"instructions": "Verify deployment readiness after release.",
+		"source_ref":   "a2a:admin-test-1",
+	})
+	if err != nil {
+		t.Fatalf("admin schedule_inbox_task error: %v", err)
+	}
+	if adminRes["created"] != true || adminRes["goal_id"] == "" {
+		t.Fatalf("expected created inbox goal for admin, got %+v", adminRes)
+	}
+
+	// 4. Destructive/write tools remain blocked in read-only mode even for pilot_admin.
+	ontRes, err := orch.executeAgentTool(ctx, true, admin, "update_ontology", map[string]any{
+		"commit_message": "must fail",
+	})
+	if err != nil || ontRes["error"] == nil {
+		t.Fatalf("expected update_ontology blocked in read-only mode for admin, got %+v err=%v", ontRes, err)
+	}
+}

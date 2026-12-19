@@ -95,3 +95,120 @@ func TestAgentRunnerMultiTurnToolCallingPreservesThoughtSignature(t *testing.T) 
 		t.Fatalf("unexpected final text: %q", res.Text)
 	}
 }
+
+func makeToolTurn(toolName string, resp map[string]any) map[string]any {
+	return map[string]any{
+		"role": "user",
+		"parts": []map[string]any{
+			{
+				"functionResponse": map[string]any{
+					"name":     toolName,
+					"response": resp,
+				},
+			},
+		},
+	}
+}
+
+func extractFnResp(t *testing.T, entry any) map[string]any {
+	t.Helper()
+	m := entry.(map[string]any)
+	parts := m["parts"].([]map[string]any)
+	fr := parts[0]["functionResponse"].(map[string]any)
+	return fr["response"].(map[string]any)
+}
+
+func TestCompactAgentContentsTurnThreshold(t *testing.T) {
+	t.Parallel()
+	bigBody := strings.Repeat("chapter markdown content ", 120)
+	contents := []any{
+		map[string]any{
+			"role":  "user",
+			"parts": []map[string]any{{"text": "Initial user prompt must stay verbatim."}},
+		},
+	}
+	for i := 1; i <= 5; i++ {
+		contents = append(contents,
+			json.RawMessage(`{"role":"model","parts":[{"thoughtSignature":"sig_keep","functionCall":{"name":"read_chapter","args":{"slug":"ch"}}}]}`),
+			makeToolTurn("read_chapter", map[string]any{
+				"slug":    "0" + string(rune('0'+i)) + "-chapter",
+				"content": bigBody,
+			}),
+		)
+	}
+
+	// At turn 6 (not exceeding threshold) with small token count: nothing compacted.
+	compactAgentContents(contents, "sys", 6)
+	if r1 := extractFnResp(t, contents[2]); r1["compacted"] != nil {
+		t.Fatalf("expected no compaction at turn 6, got %+v", r1)
+	}
+
+	// At turn 7 (> 6): older 3 tool turns compact; most recent 2 tool turns stay verbatim.
+	compactAgentContents(contents, "sys", 7)
+
+	// Initial user prompt preserved verbatim.
+	initParts := contents[0].(map[string]any)["parts"].([]map[string]any)
+	if initParts[0]["text"] != "Initial user prompt must stay verbatim." {
+		t.Fatalf("initial user prompt modified: %+v", initParts[0]["text"])
+	}
+	// Model turns (with thoughtSignature) preserved verbatim.
+	if !strings.Contains(string(contents[1].(json.RawMessage)), `"sig_keep"`) {
+		t.Fatalf("model turn thoughtSignature not preserved")
+	}
+	// Older 3 tool turns (indices 2, 4, 6) compacted with key identifiers and bounded summary.
+	for _, idx := range []int{2, 4, 6} {
+		r := extractFnResp(t, contents[idx])
+		if r["compacted"] != true || r["tool"] != "read_chapter" || r["status"] != "ok" {
+			t.Fatalf("expected compacted metadata at idx %d, got %+v", idx, r)
+		}
+		if slug, _ := r["slug"].(string); !strings.HasSuffix(slug, "-chapter") {
+			t.Fatalf("expected slug identifier preserved at idx %d, got %+v", idx, r)
+		}
+		summary, _ := r["summary"].(string)
+		if summary == "" || len([]rune(summary)) > compactionMaxSummaryChars {
+			t.Fatalf("expected bounded summary (<=%d runes) at idx %d, got len=%d", compactionMaxSummaryChars, idx, len([]rune(summary)))
+		}
+		if _, hasContent := r["content"]; hasContent {
+			t.Fatalf("expected raw large content removed after compaction at idx %d", idx)
+		}
+	}
+	// Most recent 2 tool turns (indices 8, 10) kept verbatim.
+	for _, idx := range []int{8, 10} {
+		r := extractFnResp(t, contents[idx])
+		if r["compacted"] != nil || r["content"] != bigBody {
+			t.Fatalf("expected recent tool turn at idx %d kept verbatim, got compacted=%v", idx, r["compacted"])
+		}
+	}
+}
+
+func TestCompactAgentContentsTokenThreshold(t *testing.T) {
+	t.Parallel()
+	// 3 tool turns with ~100KB each (~75,000+ estimated tokens > 60,000 threshold).
+	hugeBody := strings.Repeat("x", 100000)
+	contents := []any{
+		map[string]any{
+			"role":  "user",
+			"parts": []map[string]any{{"text": "Inspect repo files."}},
+		},
+		json.RawMessage(`{"role":"model","parts":[{"functionCall":{"name":"read_github_repo_file","args":{"path":"a.go"}}}]}`),
+		makeToolTurn("read_github_repo_file", map[string]any{"repo": "acme/repo", "path": "a.go", "content": hugeBody}),
+		json.RawMessage(`{"role":"model","parts":[{"functionCall":{"name":"read_github_repo_file","args":{"path":"b.go"}}}]}`),
+		makeToolTurn("read_github_repo_file", map[string]any{"repo": "acme/repo", "path": "b.go", "content": hugeBody}),
+		json.RawMessage(`{"role":"model","parts":[{"functionCall":{"name":"read_github_repo_file","args":{"path":"c.go"}}}]}`),
+		makeToolTurn("read_github_repo_file", map[string]any{"repo": "acme/repo", "path": "c.go", "content": hugeBody}),
+	}
+
+	// Even at turn 4 (<= 6), token threshold triggers compaction of oldest turn only.
+	compactAgentContents(contents, "sys", 4)
+
+	rOld := extractFnResp(t, contents[2])
+	if rOld["compacted"] != true || rOld["repo"] != "acme/repo" || rOld["path"] != "a.go" {
+		t.Fatalf("expected oldest turn compacted with repo/path preserved, got %+v", rOld)
+	}
+	for _, idx := range []int{4, 6} {
+		rRecent := extractFnResp(t, contents[idx])
+		if rRecent["compacted"] != nil || rRecent["content"] != hugeBody {
+			t.Fatalf("expected recent turn at idx %d kept verbatim", idx)
+		}
+	}
+}
