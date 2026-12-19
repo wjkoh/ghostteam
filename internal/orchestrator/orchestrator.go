@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/email"
+	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/ghostbook"
 	"github.com/wjkoh/ghostteam/internal/mcp"
 	"github.com/wjkoh/ghostteam/internal/policy"
@@ -28,40 +30,43 @@ import (
 )
 
 type Orchestrator struct {
-	wl                *config.Whitelist
-	store             *store.Store
-	policy            *policy.Engine
-	tg                telegram.Sender
-	voice             telegram.FileDownloader
-	mail              email.Sender
-	book              ghostbook.BookClient
-	scout             *scout.Scout
-	urlFetcher        URLFetcher
-	builder           builder.StagingWorker
-	cloudrun          cloudrun.JobRunner
-	recall            recall.MeetingClient
-	mediaDir          string
-	publicBaseURL     string
-	gate              DecisionGate
-	synth             Synthesizer
-	compiler          KnowledgeCompiler
-	editorialReviewer EditorialReviewPanel
-	selfImprove       SelfImprovementPanel
-	prReviewer        PRReviewPanel
-	prGitHub          PRGitHubClient
-	agentLoop         AgentLoopRunner
-	mcp               *mcp.Registry
-	telemetry         *telemetry.Collector
-	observer          ServiceObserver
-	modelCatalog      ModelCatalogClient
-	modelRadarFeedURL string // Optional test-only override for official Vertex AI Atom feed.
-	otpGen            func() (string, error)
-	log               *slog.Logger
-	botLocks          sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id
-	prGateMu          sync.Mutex
-	groupRosterMu     sync.RWMutex
-	groupRoster       map[int64][]string
-	groupRosterAt     time.Time
+	wl                     *config.Whitelist
+	store                  *store.Store
+	policy                 *policy.Engine
+	tg                     telegram.Sender
+	voice                  telegram.FileDownloader
+	mail                   email.Sender
+	book                   ghostbook.BookClient
+	scout                  *scout.Scout
+	urlFetcher             URLFetcher
+	builder                builder.StagingWorker
+	cloudrun               cloudrun.JobRunner
+	recall                 recall.MeetingClient
+	mediaDir               string
+	publicBaseURL          string
+	gate                   DecisionGate
+	synth                  Synthesizer
+	compiler               KnowledgeCompiler
+	editorialReviewer      EditorialReviewPanel
+	selfImprove            SelfImprovementPanel
+	prReviewer             PRReviewPanel
+	prGitHub               PRGitHubClient
+	agentLoop              AgentLoopRunner
+	mcp                    *mcp.Registry
+	telemetry              *telemetry.Collector
+	observer               ServiceObserver
+	modelCatalog           ModelCatalogClient
+	modelRadarFeedURL      string // Optional test-only override for official Vertex AI Atom feed.
+	releaseWatchTokens     gcpauth.TokenSource
+	releaseWatchHTTP       *http.Client
+	releaseWatchGCSBaseURL string // Optional test-only override for GCS JSON API base URL.
+	otpGen                 func() (string, error)
+	log                    *slog.Logger
+	botLocks               sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id
+	prGateMu               sync.Mutex
+	groupRosterMu          sync.RWMutex
+	groupRoster            map[int64][]string
+	groupRosterAt          time.Time
 }
 
 type Dependencies struct {

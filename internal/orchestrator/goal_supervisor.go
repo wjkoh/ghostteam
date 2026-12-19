@@ -131,6 +131,16 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		o.log.Warn("model radar sweep error", "err", mrErr)
 	}
 
+	// Step 0b8: Read-only Release Readiness Watcher monitors shadow telemetry & scrubbed logs in GCS
+	// and prod /healthz endpoints, alerting on shadow anomalies or clean 24h+ promotion readiness.
+	if relAlerts, relErr := o.RunReleaseReadinessSweep(ctx, now); relErr == nil {
+		if relAlerts > 0 && o.telemetry != nil {
+			o.telemetry.RecordEvent("release_readiness_alert", true)
+		}
+	} else if !errors.Is(relErr, policy.ErrSystemPaused) {
+		o.log.Warn("release readiness sweep error", "err", relErr)
+	}
+
 	// Step 0c: Reconcile finished Cloud Run PR worker results (non-blocking GCS check) and run the
 	// change-triggered Autonomous Multi-Persona Self-Improvement Loop (default 4h cadence, max 2 PRs/day).
 	prDone := o.ReconcileCloudRunPRJobs(ctx, now)

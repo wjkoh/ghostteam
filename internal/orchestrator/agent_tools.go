@@ -361,6 +361,19 @@ func (o *Orchestrator) buildAgentToolsForCaller(readOnly bool, caller config.Use
 			},
 		})
 	}
+	if o.wl != nil && len(o.wl.ReleaseWatches) > 0 {
+		tools = append(tools, AgentToolSpec{
+			Name:        "check_release_readiness",
+			Description: "Inspect read-only shadow VM telemetry, scrubbed shadow application logs, soak uptime, and production /healthz status for two-channel release repositories to check whether a shadow build is ready to promote to production.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"repo":         map[string]any{"type": "STRING", "description": "Optional repo slug or short name (for example wjkoh/aftershock or arrow) to filter results"},
+					"include_logs": map[string]any{"type": "BOOLEAN", "description": "Optional: set true to include the most recent 60 scrubbed shadow log lines for debugging"},
+				},
+			},
+		})
+	}
 	if o.mcp != nil {
 		for _, t := range o.mcp.Tools(readOnly) {
 			tools = append(tools, AgentToolSpec{
@@ -399,6 +412,12 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			return strings.TrimSpace(v)
 		}
 		return ""
+	}
+	boolArg := func(k string) bool {
+		if v, ok := args[k].(bool); ok {
+			return v
+		}
+		return false
 	}
 	intArg := func(k string, def int) int {
 		switch v := args[k].(type) {
@@ -960,6 +979,9 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			"kind":    "file",
 			"content": truncateRunes(content.Content, 12000),
 		}, nil
+
+	case "check_release_readiness":
+		return o.execCheckReleaseReadinessTool(ctx, strArg("repo"), boolArg("include_logs"))
 
 	case "check_official_models":
 		if o.modelCatalog == nil {
