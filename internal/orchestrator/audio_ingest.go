@@ -844,17 +844,15 @@ func (o *Orchestrator) finalizeMeetingArtifact(ctx context.Context, art store.Me
 			Transcript:   art.Transcript,
 			AudioSaved:   art.AudioPath != "",
 			AudioBytes:   art.AudioBytes,
-			GhostbookURL: o.wl.GhostbookURL,
 		}, o.directReplyLimit())
 		if sErr != nil || strings.TrimSpace(recap) == "" {
-			recap, _ = (TemplateSynthesizer{BookURL: o.wl.GhostbookURL}).SummarizeMeeting(ctx, MeetingSummaryRequest{
+			recap, _ = (TemplateSynthesizer{}).SummarizeMeeting(ctx, MeetingSummaryRequest{
 				Title:        art.Title,
 				BotID:        art.BotID,
 				Participants: art.Participants,
 				Transcript:   art.Transcript,
 				AudioSaved:   art.AudioPath != "",
 				AudioBytes:   art.AudioBytes,
-				GhostbookURL: o.wl.GhostbookURL,
 			}, o.directReplyLimit())
 		}
 		_, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
@@ -896,15 +894,10 @@ func (o *Orchestrator) finalizeMeetingArtifact(ctx context.Context, art store.Me
 					CompiledAt: time.Now().UTC().Format(time.RFC3339),
 				})
 			}
-			shareLink := ""
-			if len(updatedLinks) > 0 {
-				shareLink = updatedLinks[0]
-			} else if len(updatedChapters) > 0 {
-				shareLink = o.chapterURL(updatedChapters[0])
-			}
+			shareLink, chapterLinksNote := o.buildMeetingMasterBookLinks(updatedLinks, updatedChapters)
 			o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+art.BotID,
-				art.Title, art.Participants, truncateRunes(recap+"\n"+art.Transcript, 3000), shareLink)
-			o.SendMeetingDebriefEmails(ctx, art, recap, "", shareLink)
+				art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)
+			o.SendMeetingDebriefEmails(ctx, art, recap, chapterLinksNote, shareLink)
 		}
 	}
 	return nil

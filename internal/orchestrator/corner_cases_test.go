@@ -1147,3 +1147,87 @@ func TestAutoMeetingDebriefGroupAndParticipantEmails(t *testing.T) {
 		t.Fatal("expected uploader_only meeting debrief broadcast to fail closed")
 	}
 }
+
+func TestMeetingDebriefEmailsStripBareHomepageAndLinkRelatedSectionsOnly(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.GhostbookURL = "https://book.example.com"
+	wl.AutoSendMeetingDebriefEmails = true
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	// 1. Unit-test bare homepage stripping across Korean, English, legacy, and mixed link blocks.
+	koWithBare := "<b>회의 요약</b>\n• 핵심 결정 완료.\n\n<b>Master Book 업데이트</b>\n<blockquote>• <a href=\"https://book.example.com\">Master Book 바로가기</a></blockquote>"
+	strippedKo := stripBareMasterBookHomepageSection(stripTelegramHTMLForEmail(koWithBare), wl.GhostbookURL)
+	if strings.Contains(strippedKo, "Master Book 업데이트") || strings.Contains(strippedKo, "https://book.example.com") {
+		t.Fatalf("expected bare Korean homepage block stripped, got %q", strippedKo)
+	}
+
+	mixed := "Summary body.\n\nMaster Book Updates\n• Open Master Book: https://book.example.com/\n• Appendix M: https://book.example.com/chapters/appendix-m#bench"
+	strippedMixed := stripBareMasterBookHomepageSection(mixed, wl.GhostbookURL)
+	if !strings.Contains(strippedMixed, "Master Book Updates") || !strings.Contains(strippedMixed, "https://book.example.com/chapters/appendix-m#bench") {
+		t.Fatalf("expected specific chapter link preserved, got %q", strippedMixed)
+	}
+	if strings.Contains(strippedMixed, "Open Master Book") {
+		t.Fatalf("expected bare homepage bullet removed from mixed block, got %q", strippedMixed)
+	}
+
+	// 2. TemplateSynthesizer.SummarizeMeeting must not append bare homepage link.
+	tmplOut, err := (TemplateSynthesizer{BookURL: wl.GhostbookURL}).SummarizeMeeting(context.Background(), MeetingSummaryRequest{
+		Title:        "Partner Sync",
+		BotID:        "bot_tmpl_1",
+		Participants: []string{"Alice Smith"},
+		Transcript:   "Alice: Ship next Tuesday.",
+		GhostbookURL: wl.GhostbookURL,
+	}, 1000)
+	if err != nil {
+		t.Fatalf("TemplateSynthesizer.SummarizeMeeting: %v", err)
+	}
+	if strings.Contains(tmplOut, "https://book.example.com") {
+		t.Fatalf("expected TemplateSynthesizer.SummarizeMeeting to omit bare homepage link, got %q", tmplOut)
+	}
+
+	// 3. End-to-end DeliverMeetingDebrief strips legacy bare homepage block and keeps only related pages/sections.
+	st, err := store.Open(filepath.Join(t.TempDir(), "debrief_links.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	mail := &fakeMail{pol: pol}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, Email: mail})
+	ctx := context.Background()
+
+	_, _ = st.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:          "bot_visit_1",
+		Title:          "Partner Office Visit",
+		Participants:   []string{"Alice Smith"},
+		AttendeeEmails: []string{"alice@example.com"},
+		Summary:        koWithBare,
+		Transcript:     "Alice: Benchmark reviewed.",
+		Visibility:     "attendees_only",
+	})
+
+	_, sentCount, err := orch.DeliverMeetingDebrief(ctx, "bot_visit_1", []string{
+		"https://book.example.com",
+		"https://book.example.com/chapters/appendix-m#benchmark",
+	}, true)
+	if err != nil || sentCount != 1 {
+		t.Fatalf("DeliverMeetingDebrief failed: sent=%d err=%v", sentCount, err)
+	}
+	gotBody := mail.sent[0].Body
+	if strings.Contains(gotBody, "Master Book 업데이트") || strings.Contains(gotBody, "Master Book 바로가기") {
+		t.Fatalf("expected bare Master Book footer removed from email body, got %q", gotBody)
+	}
+	wantLine := "Related Master Book pages and sections: https://book.example.com/chapters/appendix-m#benchmark"
+	if !strings.Contains(gotBody, wantLine) {
+		t.Fatalf("expected %q in email body, got %q", wantLine, gotBody)
+	}
+	if strings.Count(gotBody, "https://book.example.com") != 1 {
+		t.Fatalf("expected exactly one Master Book URL (the related section link), got %q", gotBody)
+	}
+}

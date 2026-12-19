@@ -310,13 +310,6 @@ func (s TemplateSynthesizer) SummarizeMeeting(_ context.Context, req MeetingSumm
 	if len(req.ChatMessages) > 0 {
 		fmt.Fprintf(&b, "• In-meeting chat messages captured: %d\n", len(req.ChatMessages))
 	}
-	bookURL := req.GhostbookURL
-	if bookURL == "" {
-		bookURL = s.BookURL
-	}
-	if bookURL != "" {
-		fmt.Fprintf(&b, "\n<a href=\"%s\">Open Master Book</a>", html.EscapeString(bookURL))
-	}
 	return truncateRunes(strings.TrimSpace(b.String()), maxChars), nil
 }
 

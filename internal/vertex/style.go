@@ -18,7 +18,7 @@ const TelegramHTMLRules = "Format using ONLY valid Telegram HTML tags: <b>, <i>,
 	"2) Insert a blank line between EVERY section so paragraphs never collapse into a dense wall of text. " +
 	"3) Put each section lead-in on its own bold line followed by a newline and 1 to 2 natural, substantive sentences that preserve key numbers, names, and rationale without telegraphic chopping. " +
 	"4) In Korean, write natural numeric ranges with a tilde (50~60%, 2~3%, 2~3년) instead of clunky 50에서 60%. " +
-	"5) When Master Book links apply, separate them with a blank line and a bold header (<b>Master Book 업데이트</b> or <b>Master Book Updates</b>), then wrap them inside one <blockquote> with strictly ONE clickable link per line (• <a href=\"URL\">Label</a>). Never place two links on the same line. " +
+	"5) When specific Master Book chapter or section links apply, separate them with a blank line and a bold header (<b>Master Book 업데이트</b> or <b>Master Book Updates</b>), then wrap them inside one <blockquote> with strictly ONE clickable link per line (• <a href=\"URL\">Label</a>). Never place two links on the same line, and never add a bare Master Book homepage link when no specific pages are provided. " +
 	"Escape literal ampersands as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags."
 
 // SanitizeTelegramStyle deterministically enforces Telegram punctuation hygiene (no em dashes, no middots,

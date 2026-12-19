@@ -242,6 +242,7 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 			"%s %s "+
 			"Cover clearly spaced sections for: "+
 			"1) key decisions and takeaways, 2) action items with owners if mentioned, 3) any links or notes shared in meeting chat, and 4) confirmation that audio and transcript are archived. "+
+			"Do NOT add a Master Book section or bare Master Book homepage link; specific updated Master Book pages and sections are attached after compilation. "+
 			"Use ONLY facts from the provided transcript and chat log. Keep the entire recap strictly under %d characters.",
 		TelegramStyleRules,
 		TelegramHTMLRules,
@@ -265,13 +266,6 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		for _, c := range req.ChatMessages {
 			fmt.Fprintf(&b, "- %s: %s\n", c.Sender, c.Text)
 		}
-	}
-	bookURL := req.GhostbookURL
-	if bookURL == "" {
-		bookURL = s.bookURL
-	}
-	if bookURL != "" {
-		fmt.Fprintf(&b, "\nMaster Book URL: %s\n", bookURL)
 	}
 
 	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)

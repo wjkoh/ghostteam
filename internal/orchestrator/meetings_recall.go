@@ -283,11 +283,10 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 			ChatMessages: art.ChatMessages,
 			AudioSaved:   art.AudioPath != "",
 			AudioBytes:   art.AudioBytes,
-			GhostbookURL: o.wl.GhostbookURL,
 		}, o.directReplyLimit())
 		if sErr != nil || strings.TrimSpace(recap) == "" {
 			o.log.Warn("meeting summary synthesis fallback", "bot_id", ev.BotID, "err", sErr)
-			recap, _ = (TemplateSynthesizer{BookURL: o.wl.GhostbookURL}).SummarizeMeeting(ctx, MeetingSummaryRequest{
+			recap, _ = (TemplateSynthesizer{}).SummarizeMeeting(ctx, MeetingSummaryRequest{
 				Title:        art.Title,
 				BotID:        art.BotID,
 				Participants: art.Participants,
@@ -295,7 +294,6 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 				ChatMessages: art.ChatMessages,
 				AudioSaved:   art.AudioPath != "",
 				AudioBytes:   art.AudioBytes,
-				GhostbookURL: o.wl.GhostbookURL,
 			}, o.directReplyLimit())
 		}
 
@@ -352,20 +350,8 @@ func (o *Orchestrator) compileAndRouteMeetingArtifact(ctx context.Context, art s
 			"private_notes", cRes.PrivateNotes,
 		)
 	}
-	// Only attach a Master Book URL when this meeting actually updated at least one chapter.
-	shareLink := ""
-	var chapterLinksNote string
-	if len(updatedLinks) > 0 {
-		shareLink = updatedLinks[0]
-		chapterLinksNote = "\nRelated Master Book pages and sections: " + strings.Join(updatedLinks, ", ")
-	} else if len(updatedChapters) > 0 {
-		shareLink = o.chapterURL(updatedChapters[0])
-		var urls []string
-		for _, slug := range updatedChapters {
-			urls = append(urls, o.chapterURL(slug))
-		}
-		chapterLinksNote = "\nRelated Master Book pages: " + strings.Join(urls, ", ")
-	}
+	// Only attach Master Book page/section URLs when this meeting actually updated at least one chapter.
+	shareLink, chapterLinksNote := o.buildMeetingMasterBookLinks(updatedLinks, updatedChapters)
 	o.NotifyInterestedTeammatesExcluding(ctx, "meeting_recap", "mtg:"+art.BotID,
 		art.Title, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 1600), shareLink, art.Participants)
 	o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+art.BotID,
@@ -377,7 +363,184 @@ func (o *Orchestrator) compileAndRouteMeetingArtifact(ctx context.Context, art s
 var (
 	anchorTagRE = regexp.MustCompile(`(?is)<a\s+href="([^"]+)"[^>]*>(.*?)</a>`)
 	htmlTagRE   = regexp.MustCompile(`(?s)<[^>]+>`)
+	httpURLRE   = regexp.MustCompile(`https?://[^\s<>"]+`)
 )
+
+func (o *Orchestrator) isBareMasterBookHomepage(raw string) bool {
+	if o == nil || o.wl == nil {
+		return false
+	}
+	base := strings.TrimRight(strings.TrimSpace(o.wl.GhostbookURL), "/")
+	if base == "" {
+		return false
+	}
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	return strings.EqualFold(trimmed, base)
+}
+
+func (o *Orchestrator) buildMeetingMasterBookLinks(updatedLinks, updatedChapters []string) (shareLink, chapterLinksNote string) {
+	seen := make(map[string]bool)
+	var links []string
+	hasSection := false
+	for _, raw := range updatedLinks {
+		u := strings.TrimSpace(raw)
+		if u == "" || o.isBareMasterBookHomepage(u) || seen[u] {
+			continue
+		}
+		seen[u] = true
+		links = append(links, u)
+		if strings.Contains(u, "#") {
+			hasSection = true
+		}
+	}
+	if len(links) == 0 {
+		for _, slug := range updatedChapters {
+			u := strings.TrimSpace(o.chapterURL(slug))
+			if u == "" || o.isBareMasterBookHomepage(u) || seen[u] {
+				continue
+			}
+			seen[u] = true
+			links = append(links, u)
+			if strings.Contains(u, "#") {
+				hasSection = true
+			}
+		}
+	}
+	if len(links) == 0 {
+		return "", ""
+	}
+	shareLink = links[0]
+	if hasSection {
+		chapterLinksNote = "\nRelated Master Book pages and sections: " + strings.Join(links, ", ")
+	} else {
+		chapterLinksNote = "\nRelated Master Book pages: " + strings.Join(links, ", ")
+	}
+	return shareLink, chapterLinksNote
+}
+
+func isMasterBookSectionHeading(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	trimmed = strings.TrimRight(trimmed, ":")
+	lower := strings.ToLower(strings.TrimSpace(trimmed))
+	switch lower {
+	case "master book", "master book updates", "master book update", "master book links", "master book link",
+		"master book 업데이트", "master book 링크", "마스터북", "마스터북 업데이트":
+		return true
+	default:
+		return false
+	}
+}
+
+func lineIsBareBookHomepageLink(line, baseURL string, underBookHeading bool) bool {
+	urls := httpURLRE.FindAllString(line, -1)
+	if len(urls) == 0 {
+		return false
+	}
+	for _, raw := range urls {
+		cleaned := strings.TrimRight(strings.TrimSpace(raw), ".,);]>")
+		cleaned = strings.TrimRight(cleaned, "/")
+		if !strings.EqualFold(cleaned, baseURL) {
+			return false
+		}
+	}
+	if underBookHeading {
+		return true
+	}
+	trimmed := strings.TrimSpace(line)
+	trimmed = strings.TrimLeft(trimmed, "•-* \t")
+	trimmed = strings.TrimSpace(trimmed)
+	label := strings.TrimSpace(httpURLRE.ReplaceAllString(trimmed, ""))
+	label = strings.TrimSpace(strings.TrimRight(label, ":-—·"))
+	if label == "" {
+		return true
+	}
+	lowerLabel := strings.ToLower(label)
+	return strings.Contains(lowerLabel, "master book") ||
+		strings.Contains(lowerLabel, "ghostbook") ||
+		strings.Contains(label, "마스터북") ||
+		strings.Contains(label, "바로가기")
+}
+
+// stripBareMasterBookHomepageSection removes redundant bare Master Book homepage links
+// (and any orphaned "Master Book 업데이트" / "Master Book Updates" heading left behind)
+// while preserving specific chapter and section links.
+func stripBareMasterBookHomepageSection(text, bookURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(bookURL), "/")
+	if base == "" || strings.TrimSpace(text) == "" {
+		return strings.TrimSpace(text)
+	}
+	lines := strings.Split(text, "\n")
+	keep := make([]bool, len(lines))
+	removedForHeading := make(map[int]bool)
+	underHeading := false
+	lastHeading := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			keep[i] = true
+			underHeading = false
+			continue
+		}
+		if isMasterBookSectionHeading(trimmed) {
+			keep[i] = true
+			underHeading = true
+			lastHeading = i
+			continue
+		}
+		if lineIsBareBookHomepageLink(line, base, underHeading) {
+			keep[i] = false
+			if lastHeading >= 0 {
+				removedForHeading[lastHeading] = true
+			}
+			continue
+		}
+		keep[i] = true
+		underHeading = false
+		lastHeading = -1
+	}
+
+	for i, line := range lines {
+		if !keep[i] || !removedForHeading[i] || !isMasterBookSectionHeading(line) {
+			continue
+		}
+		hasContent := false
+		for j := i + 1; j < len(lines); j++ {
+			if !keep[j] {
+				continue
+			}
+			if strings.TrimSpace(lines[j]) == "" {
+				break
+			}
+			hasContent = true
+			break
+		}
+		if !hasContent {
+			keep[i] = false
+		}
+	}
+
+	var kept []string
+	blankRun := 0
+	for i, line := range lines {
+		if !keep[i] {
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			if len(kept) == 0 || blankRun >= 1 {
+				continue
+			}
+			blankRun++
+			kept = append(kept, "")
+			continue
+		}
+		blankRun = 0
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
 
 func stripTelegramHTMLForEmail(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -472,9 +635,12 @@ func (o *Orchestrator) SendMeetingDebriefEmails(ctx context.Context, art store.M
 	}
 	subject := fmt.Sprintf("[Meeting Debrief] %s (%s)", title, eventTime.UTC().Format("2006-01-02"))
 
-	cleanRecap := stripTelegramHTMLForEmail(recap)
+	cleanRecap := stripBareMasterBookHomepageSection(stripTelegramHTMLForEmail(recap), o.wl.GhostbookURL)
 	if cleanRecap == "" {
 		cleanRecap = "Meeting recap recorded."
+	}
+	if o.isBareMasterBookHomepage(shareLink) {
+		shareLink = ""
 	}
 	var body strings.Builder
 	body.WriteString(cleanRecap)
@@ -483,9 +649,13 @@ func (o *Orchestrator) SendMeetingDebriefEmails(ctx context.Context, art store.M
 			body.WriteString("\n\n")
 			body.WriteString(links)
 		}
-	} else if strings.TrimSpace(shareLink) != "" && !strings.Contains(cleanRecap, shareLink) {
-		body.WriteString("\n\nMaster Book: ")
-		body.WriteString(strings.TrimSpace(shareLink))
+	} else if trimmedShare := strings.TrimSpace(shareLink); trimmedShare != "" && !strings.Contains(cleanRecap, trimmedShare) {
+		if strings.Contains(trimmedShare, "#") {
+			body.WriteString("\n\nRelated Master Book pages and sections: ")
+		} else {
+			body.WriteString("\n\nRelated Master Book pages: ")
+		}
+		body.WriteString(trimmedShare)
 	}
 	body.WriteString("\n\nSent automatically by GhostTeam.")
 	emailBody := strings.TrimSpace(body.String())
@@ -552,18 +722,7 @@ func (o *Orchestrator) DeliverMeetingDebrief(ctx context.Context, botID string, 
 	if recap == "" {
 		recap = truncateRunes(strings.TrimSpace(art.Transcript), 1400)
 	}
-	shareLink := ""
-	var chapterLinksNote string
-	var cleanLinks []string
-	for _, l := range links {
-		if trimmed := strings.TrimSpace(l); trimmed != "" {
-			cleanLinks = append(cleanLinks, trimmed)
-		}
-	}
-	if len(cleanLinks) > 0 {
-		shareLink = cleanLinks[0]
-		chapterLinksNote = "\nRelated Master Book pages: " + strings.Join(cleanLinks, ", ")
-	}
+	shareLink, chapterLinksNote := o.buildMeetingMasterBookLinks(links, nil)
 	if !emailOnly {
 		groupResult = o.QueueGroupRecapApproval(ctx, "meeting_recap", "grp:mtg:"+art.BotID,
 			art.Title, art.Participants, truncateRunes(recap+chapterLinksNote+"\n"+art.Transcript, 3000), shareLink)

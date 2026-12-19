@@ -845,3 +845,39 @@ func TestCompilerEnforcesSingleOwnerDistillationTicketBanAnd36KWindow(t *testing
 		t.Fatalf("DraftSurgicalPatch missing ticket ban or 36K window: ticketBan=%v past18K=%v err=%v", seenTicketBanSurgical, seenPast18K, err)
 	}
 }
+
+func TestSummarizeMeetingOmitsBareMasterBookHomepageURL(t *testing.T) {
+	t.Parallel()
+
+	var capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capturedBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"<b>Weekly Sync</b>\n• Confirmed timeline."}]}}]}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL})
+	cli.SetHTTPClient(srv.Client())
+	synth := NewSynthesizer(cli, "https://book.example.com")
+
+	out, err := synth.SummarizeMeeting(context.Background(), orchestrator.MeetingSummaryRequest{
+		Title:        "Weekly Sync",
+		BotID:        "bot_summary_1",
+		Participants: []string{"Alice Smith"},
+		Transcript:   "Alice Smith: Timeline confirmed.",
+		AudioSaved:   true,
+		AudioBytes:   2048,
+		GhostbookURL: "https://book.example.com",
+	}, 800)
+	if err != nil || out == "" {
+		t.Fatalf("SummarizeMeeting failed: out=%q err=%v", out, err)
+	}
+	if strings.Contains(capturedBody, "Master Book URL: https://book.example.com") {
+		t.Fatalf("expected SummarizeMeeting prompt to omit bare Master Book homepage URL, got %q", capturedBody)
+	}
+	if !strings.Contains(capturedBody, "Do NOT add a Master Book section or bare Master Book homepage link") {
+		t.Fatalf("expected SummarizeMeeting system prompt to forbid bare homepage link, got %q", capturedBody)
+	}
+}
