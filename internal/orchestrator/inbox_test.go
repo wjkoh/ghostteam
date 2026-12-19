@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 )
 
 type fakeOntologyBook struct {
+	mu            sync.Mutex
 	toc           string
 	tools         []string
 	queryCalls    int
@@ -37,33 +39,43 @@ func (f *fakeOntologyBook) PatchChapterSurgical(_ context.Context, _, _, _, _, _
 }
 
 func (f *fakeOntologyBook) ListMCPTools(_ context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return append([]string(nil), f.tools...), nil
 }
 
 func (f *fakeOntologyBook) QueryGraph(_ context.Context, _ map[string]any) (string, error) {
+	f.mu.Lock()
 	f.queryCalls++
+	f.mu.Unlock()
 	return `{"nodes":[],"edges":[]}`, nil
 }
 
 func (f *fakeOntologyBook) UpdateOntology(_ context.Context, args map[string]any) (string, error) {
+	f.mu.Lock()
 	f.updateCalls++
 	if m, ok := args["commit_message"].(string); ok {
 		f.lastUpdateMsg = m
 	}
+	f.mu.Unlock()
 	return `{"entity_count":4,"relation_count":3}`, nil
 }
 
 type fakeInboxAgentLoop struct {
+	mu           sync.Mutex
 	calls        int
 	lastMaxTurns int
 	runFn        func(ctx context.Context, req AgentLoopRequest) (AgentLoopResult, error)
 }
 
 func (f *fakeInboxAgentLoop) RunAgentLoop(ctx context.Context, req AgentLoopRequest) (AgentLoopResult, error) {
+	f.mu.Lock()
 	f.calls++
 	f.lastMaxTurns = req.MaxTurns
-	if f.runFn != nil {
-		return f.runFn(ctx, req)
+	fn := f.runFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
 	}
 	return AgentLoopResult{Text: "done", TurnsUsed: 1}, nil
 }
@@ -143,7 +155,7 @@ func TestInboxGoal_TimeAndConditionGatingAndPostMergeBackfill(t *testing.T) {
 		t.Fatalf("UpsertGoal stale: %v", err)
 	}
 
-	orch.reconcileGoalsOnPRMerge(ctx, "acme", "ghostbook", 2, "Add native ontology graph and update_ontology MCP tool", "Closes #1", []int{1}, 10001, t0)
+	orch.reconcileGoalsOnPRMerge(ctx, "acme", "ghostbook", 2, "Add native ontology graph and update_ontology MCP tool", "Closes #1", "", []int{1}, 10001, t0)
 
 	// Verify stale goal was auto-completed and condition-gated backfill inbox goal was enqueued.
 	allGoals, err := st.ListGoals(ctx, "")
@@ -167,8 +179,8 @@ func TestInboxGoal_TimeAndConditionGatingAndPostMergeBackfill(t *testing.T) {
 		t.Fatalf("expected stale completed (%v) and backfill queued (%v); goals=%+v", foundStaleCompleted, foundBackfill, allGoals)
 	}
 
-	// 2. Also schedule a future time-gated task via the schedule_inbox_task agent tool.
-	futureTS := t0.Add(2 * time.Hour)
+	// 2. Also schedule a future time-gated task via the schedule_inbox_task agent tool (before the 2h docs debounce).
+	futureTS := t0.Add(1 * time.Hour)
 	if res, err := orch.executeAgentTool(ctx, true, config.User{Tier: config.TierPilotAdmin}, "schedule_inbox_task", map[string]any{
 		"title":        "Blocked in read-only",
 		"instructions": "Must fail",
@@ -307,5 +319,66 @@ func TestApprovalNoiseReductionFixes(t *testing.T) {
 	aprAfter, err := st.GetApproval(ctx, aprID)
 	if err != nil || aprAfter.Status == "pending" || !strings.Contains(aprAfter.DecisionReason, "PR merged") {
 		t.Fatalf("expected stale draft_pr_review approval auto-closed on merge, got %+v err=%v", aprAfter, err)
+	}
+}
+
+func TestPostMergeDocsDemoRefreshDebounceAndFiltering(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "docs_refresh.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    policy.New(wl, st),
+	})
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 18, 21, 0, 0, 0, time.UTC)
+
+	// 1. Internal backend refactor PR -> triggers ZERO docs/demo refresh tasks.
+	internalDiff := "diff --git a/internal/store/graph.go b/internal/store/graph.go\n--- a/internal/store/graph.go\n+++ b/internal/store/graph.go\n@@ -1 +1 @@\n+order\n"
+	orch.reconcileGoalsOnPRMerge(ctx, "acme", "ghostbook", 10, "Fix SQL ordering in graph store", "", internalDiff, nil, 10001, t0)
+	if _, found, _ := st.FindGoalBySourceRef(ctx, "docs_demo_refresh:acme/ghostbook:2026-12-18"); found {
+		t.Fatal("expected internal store PR not to schedule docs/demo refresh")
+	}
+
+	// 2. Docs/README/screenshots PR -> skipped by anti-recursion guard.
+	docsDiff := "diff --git a/internal/renderer/assets/graph.js b/internal/renderer/assets/graph.js\n"
+	orch.reconcileGoalsOnPRMerge(ctx, "acme", "ghostbook", 11, "docs: refresh README, demo mode, and screenshots", "", docsDiff, nil, 10001, t0)
+	if _, found, _ := st.FindGoalBySourceRef(ctx, "docs_demo_refresh:acme/ghostbook:2026-12-18"); found {
+		t.Fatal("expected docs/README refresh PR not to recursively schedule another docs refresh")
+	}
+
+	// 3. User-facing UI PR -> schedules exactly 1 debounced (+2h) refresh task for the UTC day.
+	uiDiff := "diff --git a/internal/renderer/assets/graph.js b/internal/renderer/assets/graph.js\ndiff --git a/internal/renderer/templates/graph.html b/internal/renderer/templates/graph.html\n"
+	orch.reconcileGoalsOnPRMerge(ctx, "acme", "ghostbook", 12, "Upgrade /graph renderer to Cytoscape.js", "", uiDiff, nil, 10001, t0)
+	goal, found, err := st.FindGoalBySourceRef(ctx, "docs_demo_refresh:acme/ghostbook:2026-12-18")
+	if err != nil || !found {
+		t.Fatalf("expected debounced docs/demo refresh goal queued, found=%v err=%v", found, err)
+	}
+	if !goal.RunAfter.Equal(t0.Add(docsDemoRefreshDebounce)) {
+		t.Fatalf("expected RunAfter=%v, got %v", t0.Add(docsDemoRefreshDebounce), goal.RunAfter)
+	}
+	if !strings.Contains(goal.Description, "internal/renderer/assets/graph.js") {
+		t.Fatalf("expected touched UI paths in description, got: %s", goal.Description)
+	}
+
+	// 4. Second user-facing PR on the same UTC day deduplicates cleanly (no duplicate task).
+	orch.reconcileGoalsOnPRMerge(ctx, "acme", "ghostbook", 13, "Add hover highlight on /graph", "", uiDiff, nil, 10001, t0.Add(15*time.Minute))
+	all, _ := st.ListGoals(ctx, "")
+	refreshCount := 0
+	for _, g := range all {
+		if strings.HasPrefix(g.SourceRef, "docs_demo_refresh:") {
+			refreshCount++
+		}
+	}
+	if refreshCount != 1 {
+		t.Fatalf("expected strictly 1 deduplicated docs/demo refresh task per repo per UTC day, got %d", refreshCount)
 	}
 }

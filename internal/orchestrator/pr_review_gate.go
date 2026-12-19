@@ -453,6 +453,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 		prNumber     int
 		prTitle      string
 		prBody       string
+		prDiff       string
 		closedIssues []int
 	}
 	var mergedUnblocks []mergedPRUnblock
@@ -502,6 +503,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 						prNumber:     item.PRNumber,
 						prTitle:      snap.Title,
 						prBody:       snap.Body,
+						prDiff:       snap.Diff,
 						closedIssues: closed,
 					})
 				}
@@ -708,7 +710,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 
 	for _, ev := range mergedUnblocks {
 		o.unblockDependentIssuesOnPRMerge(ctx, ev.owner, ev.repoName, ev.prNumber, ev.closedIssues, primaryAdminID, now)
-		o.reconcileGoalsOnPRMerge(ctx, ev.owner, ev.repoName, ev.prNumber, ev.prTitle, ev.prBody, ev.closedIssues, primaryAdminID, now)
+		o.reconcileGoalsOnPRMerge(ctx, ev.owner, ev.repoName, ev.prNumber, ev.prTitle, ev.prBody, ev.prDiff, ev.closedIssues, primaryAdminID, now)
 	}
 	return processed
 }

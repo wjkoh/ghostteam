@@ -272,10 +272,95 @@ func (o *Orchestrator) probeMCPTool(ctx context.Context, wantTool string, cache 
 	return cache.mcpTools[wantTool]
 }
 
+const docsDemoRefreshDebounce = 2 * time.Hour
+
+func extractDiffFilePaths(diff string) []string {
+	if strings.TrimSpace(diff) == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, line := range strings.Split(diff, "\n") {
+		if !strings.HasPrefix(line, "diff --git ") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		p := strings.TrimPrefix(fields[3], "b/")
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func isDocsOrDemoRefreshPR(title string) bool {
+	low := strings.ToLower(strings.TrimSpace(title))
+	for _, marker := range []string{"docs:", "docs(", "readme", "screenshot", "demo mode", "demo seed", "refresh docs"} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUserFacingDiffPath(p string) bool {
+	low := strings.ToLower(strings.TrimSpace(p))
+	if low == "" || strings.HasPrefix(low, ".github/") || strings.HasSuffix(low, "_test.go") || strings.Contains(low, ".test.") || strings.Contains(low, ".spec.") {
+		return false
+	}
+	for _, prefix := range []string{"internal/renderer/", "internal/web/", "frontend/", "web/", "ui/", "static/", "cmd/", "examples/", "demo/"} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	for _, ext := range []string{".html", ".css", ".js", ".ts", ".tsx", ".jsx", ".vue", ".svelte"} {
+		if strings.HasSuffix(low, ext) {
+			return true
+		}
+	}
+	for _, suffix := range []string{"/mcp.go", "/agent_tools.go", "/http.go", "/routes.go"} {
+		if strings.HasSuffix(low, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUserFacingSurfaceChanges reports whether a merged PR modified public UI, CLI, MCP, HTTP, or demo surfaces
+// warranting a debounced README, demo-mode, and screenshot refresh check (ignoring internal refactors and docs-only PRs).
+func hasUserFacingSurfaceChanges(prTitle, prBody string, diffPaths []string) (bool, []string) {
+	if isDocsOrDemoRefreshPR(prTitle) {
+		return false, nil
+	}
+	var matched []string
+	for _, p := range diffPaths {
+		if isUserFacingDiffPath(p) {
+			matched = append(matched, p)
+		}
+	}
+	if len(matched) > 0 {
+		return true, matched
+	}
+	if len(diffPaths) > 0 {
+		return false, nil
+	}
+	lowTitle := strings.ToLower(strings.TrimSpace(prTitle))
+	for _, kw := range []string{"feat(", "/graph", "renderer", "cytoscape", "mcp", "cli", "dashboard", "ui", "endpoint", "demo", "layout"} {
+		if strings.Contains(lowTitle, kw) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // reconcileGoalsOnPRMerge closes stale active goals tied to a merged PR or its closed issues,
-// and enqueues condition-gated follow-up inbox tasks when a foundational capability merges
-// (such as GhostBook knowledge graph support waiting on live deployment before initial backfill).
-func (o *Orchestrator) reconcileGoalsOnPRMerge(ctx context.Context, owner, repoName string, prNum int, prTitle, prBody string, closedIssues []int, primaryAdminID int64, now time.Time) {
+// enqueues condition-gated follow-up inbox tasks when a foundational capability merges,
+// and schedules a debounced daily README, demo-mode, and screenshot refresh check when user-facing surfaces changed.
+func (o *Orchestrator) reconcileGoalsOnPRMerge(ctx context.Context, owner, repoName string, prNum int, prTitle, prBody, prDiff string, closedIssues []int, primaryAdminID int64, now time.Time) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -341,6 +426,39 @@ func (o *Orchestrator) reconcileGoalsOnPRMerge(ctx context.Context, owner, repoN
 		}); err == nil && created {
 			o.log.Info("enqueued post-merge condition-gated graph backfill inbox task",
 				"goal_id", g.ID, "wait_condition", waitCond, "source_ref", sourceRef)
+		}
+	}
+
+	// 3. Debounced post-merge README, demo mode, and screenshot refresh check (max 1 per repo per UTC day,
+	// delayed 2h so bursts of UI PRs batch into one clean follow-up PR with zero noise on internal refactors).
+	diffPaths := extractDiffFilePaths(prDiff)
+	if userFacing, matchedPaths := hasUserFacingSurfaceChanges(prTitle, prBody, diffPaths); userFacing {
+		sourceRef := fmt.Sprintf("docs_demo_refresh:%s:%s", repoSlug, now.UTC().Format("2006-01-02"))
+		pathNote := "user-facing feature changes"
+		if len(matchedPaths) > 0 {
+			if len(matchedPaths) > 6 {
+				matchedPaths = matchedPaths[:6]
+			}
+			pathNote = strings.Join(matchedPaths, ", ")
+		}
+		desc := fmt.Sprintf(
+			"User-facing changes recently merged into %s (including PR #%d: %s; touched %s). "+
+				"Inspect README.md, demo mode seed data, and docs/screenshots on main via read_github_repo_file. "+
+				"Only if README.md, demo fixtures, or screenshots are now stale or missing the new user-facing capability, "+
+				"open a single focused follow-up GitHub Issue labeled %q (or Draft PR) to refresh README.md, update demo seed data so demo mode showcases the new feature, "+
+				"and capture updated Playwright Chromium screenshots. If docs, demo mode, and screenshots are already current, do nothing.",
+			repoSlug, prNum, truncateRunes(strings.TrimSpace(prTitle), 120), pathNote, o.githubIssueTriggerLabel(),
+		)
+		if g, created, err := o.ScheduleInboxTask(ctx, InboxTaskRequest{
+			Title:       fmt.Sprintf("[inbox] Audit README, demo mode, and screenshots for %s", repoSlug),
+			Description: desc,
+			RunAfter:    now.UTC().Add(docsDemoRefreshDebounce),
+			SourceRef:   sourceRef,
+			Priority:    35,
+			OwnerUserID: primaryAdminID,
+		}); err == nil && created {
+			o.log.Info("enqueued debounced post-merge docs/demo/screenshots refresh task",
+				"goal_id", g.ID, "repo", repoSlug, "run_after", g.RunAfter.Format(time.RFC3339), "source_ref", sourceRef)
 		}
 	}
 }
