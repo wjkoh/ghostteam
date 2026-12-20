@@ -113,6 +113,64 @@ type mcpAgentPeer interface {
 	AnswerExternalAgentQuery(ctx context.Context, callerUserID int64, question string) (string, error)
 }
 
+type mcpApprovalReviewer interface {
+	ReviewApprovalWithOptions(ctx context.Context, aprID, action, editedBody string, editedOptions []string, reason string, actorID int64) (store.Approval, error)
+	ReviewOutreachApprovalWithMention(ctx context.Context, aprID, action, editedBody string, editedOptions []string, deliveryChatID int64, includeMention bool, reason string, actorID int64) (store.Approval, error)
+	ReviewGroupPostApproval(ctx context.Context, aprID, action, editedBody string, targetChatID int64, reason string, actorID int64) (store.Approval, error)
+	ResolveOpinionReconciliation(ctx context.Context, aprID, action, editedBody, reason string, actorID int64) (store.Approval, error)
+	RedraftApproval(ctx context.Context, aprID, extraGuidance string) (store.Approval, error)
+}
+
+func allowedApprovalActions(kind string) []string {
+	switch kind {
+	case "opinion_reconciliation":
+		return []string{"adopt_a", "adopt_b", "adopt_synthesis", "record_open", "ask_both", "reject"}
+	case "proactive_dm", "group_post":
+		return []string{"approve", "reject", "redraft"}
+	default:
+		return []string{"approve", "reject"}
+	}
+}
+
+func int64Arg(args map[string]any, key string) (int64, bool) {
+	if args == nil {
+		return 0, false
+	}
+	v, ok := args[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func strSliceArg(args map[string]any, key string) []string {
+	if args == nil {
+		return nil
+	}
+	raw, ok := args[key].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if s, ok := item.(string); ok {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
 func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store, runner cloudrun.JobRunner, publicBaseURL string, peers ...mcpAgentPeer) {
 	var peer mcpAgentPeer
 	if len(peers) > 0 {
@@ -253,11 +311,58 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 				},
 			}
 			if isCallerAdmin {
-				tools = append(tools, map[string]any{
-					"name":        "list_pending_approvals",
-					"description": "List pending Approval Inbox items (pilot_admin only).",
-					"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
-				})
+				tools = append(tools,
+					map[string]any{
+						"name":        "list_pending_approvals",
+						"description": "List pending Approval Inbox items (pilot_admin only).",
+						"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+					},
+					map[string]any{
+						"name":        "get_approval",
+						"description": "Fetch full details, parsed metadata, allowed actions, and available approval-gated groups for one Approval Inbox item (pilot_admin only).",
+						"inputSchema": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"approval_id": map[string]any{"type": "string", "description": "Approval ID (e.g. apr_xxxxxxxx)"},
+							},
+							"required": []string{"approval_id"},
+						},
+					},
+					map[string]any{
+						"name":        "review_approval",
+						"description": "Approve, reject, edit, route, or reconcile a pending Approval Inbox item through the fail-closed policy engine (pilot_admin only). Always elicit explicit confirmation from the user before calling.",
+						"inputSchema": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"approval_id": map[string]any{"type": "string", "description": "Approval ID (e.g. apr_xxxxxxxx)"},
+								"action": map[string]any{
+									"type":        "string",
+									"enum":        []string{"approve", "reject", "adopt_a", "adopt_b", "adopt_synthesis", "record_open", "ask_both"},
+									"description": "Decision action (use approve/reject for standard cards; adopt_a/adopt_b/adopt_synthesis/record_open/ask_both/reject for opinion_reconciliation)",
+								},
+								"edited_body":      map[string]any{"type": "string", "description": "Optional edited message body or reconciliation note"},
+								"edited_options":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional custom one-tap reply buttons for proactive_dm cards"},
+								"target_chat_id":   map[string]any{"type": "integer", "description": "Optional negative approval-gated group chat_id override for group_post cards"},
+								"delivery_chat_id": map[string]any{"type": "integer", "description": "Optional negative approval-gated group chat_id to deliver a proactive_dm card into a group"},
+								"include_mention":  map[string]any{"type": "boolean", "description": "When delivering proactive_dm to a group, whether to prepend the recipient @handle (default true)"},
+								"reason":           map[string]any{"type": "string", "description": "Optional feedback reason recorded on rejection or reconciliation"},
+							},
+							"required": []string{"approval_id", "action"},
+						},
+					},
+					map[string]any{
+						"name":        "redraft_approval",
+						"description": "Regenerate a pending proactive_dm or group_post approval draft using Gemini 4 Neon with optional guidance (pilot_admin only).",
+						"inputSchema": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"approval_id":    map[string]any{"type": "string", "description": "Approval ID (e.g. apr_xxxxxxxx)"},
+								"extra_guidance": map[string]any{"type": "string", "description": "Optional instructions for revising the draft tone, angle, or facts"},
+							},
+							"required": []string{"approval_id"},
+						},
+					},
+				)
 			}
 			writeJSONRPCResult(w, req.ID, map[string]any{"tools": tools})
 		case "tools/call":
@@ -314,6 +419,104 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 				}
 				aprs, aErr := st.ListApprovals(r.Context(), "pending", 25)
 				replyTool(aprs, aErr)
+			case "get_approval":
+				u, ok := wl.LookupUser(tokRec.UserID)
+				if !ok || u.Tier != config.TierPilotAdmin {
+					replyTool(nil, errors.New("forbidden: pilot_admin required"))
+					return
+				}
+				aprID := strArg("approval_id")
+				if aprID == "" {
+					replyTool(nil, errors.New("approval_id is required"))
+					return
+				}
+				apr, gErr := st.GetApproval(r.Context(), aprID)
+				if gErr != nil {
+					replyTool(nil, gErr)
+					return
+				}
+				var parsedMeta any
+				if strings.TrimSpace(apr.MetadataJSON) != "" {
+					_ = json.Unmarshal([]byte(apr.MetadataJSON), &parsedMeta)
+				}
+				groups := wl.ApprovalGroups()
+				groupChoices := make([]map[string]any, 0, len(groups))
+				for _, g := range groups {
+					groupChoices = append(groupChoices, map[string]any{
+						"chat_id":  g.ChatID,
+						"name":     g.Name,
+						"audience": g.Audience,
+					})
+				}
+				replyTool(map[string]any{
+					"approval":                   apr,
+					"metadata":                   parsedMeta,
+					"allowed_actions":            allowedApprovalActions(apr.Kind),
+					"approval_groups":            groupChoices,
+					"requires_user_confirmation": true,
+				}, nil)
+			case "review_approval":
+				u, ok := wl.LookupUser(tokRec.UserID)
+				if !ok || u.Tier != config.TierPilotAdmin {
+					replyTool(nil, errors.New("forbidden: pilot_admin required"))
+					return
+				}
+				reviewer, ok := peer.(mcpApprovalReviewer)
+				if !ok || reviewer == nil {
+					replyTool(nil, errors.New("approval reviewer not configured"))
+					return
+				}
+				aprID := strArg("approval_id")
+				action := strings.ToLower(strArg("action"))
+				if aprID == "" {
+					replyTool(nil, errors.New("approval_id is required"))
+					return
+				}
+				editedBody := strArg("edited_body")
+				editedOpts := strSliceArg(p.Arguments, "edited_options")
+				reason := strArg("reason")
+				switch action {
+				case "adopt_a", "adopt_b", "adopt_synthesis", "record_open", "ask_both":
+					decided, rErr := reviewer.ResolveOpinionReconciliation(r.Context(), aprID, action, editedBody, reason, tokRec.UserID)
+					replyTool(decided, rErr)
+				case "approve", "reject":
+					if targetChatID, hasTarget := int64Arg(p.Arguments, "target_chat_id"); hasTarget && targetChatID < 0 {
+						decided, rErr := reviewer.ReviewGroupPostApproval(r.Context(), aprID, action, editedBody, targetChatID, reason, tokRec.UserID)
+						replyTool(decided, rErr)
+					} else if deliveryChatID, hasDelivery := int64Arg(p.Arguments, "delivery_chat_id"); hasDelivery && deliveryChatID < 0 {
+						includeMention := true
+						if rawMention, exists := p.Arguments["include_mention"]; exists {
+							if b, ok := rawMention.(bool); ok {
+								includeMention = b
+							}
+						}
+						decided, rErr := reviewer.ReviewOutreachApprovalWithMention(r.Context(), aprID, action, editedBody, editedOpts, deliveryChatID, includeMention, reason, tokRec.UserID)
+						replyTool(decided, rErr)
+					} else {
+						decided, rErr := reviewer.ReviewApprovalWithOptions(r.Context(), aprID, action, editedBody, editedOpts, reason, tokRec.UserID)
+						replyTool(decided, rErr)
+					}
+				default:
+					replyTool(nil, fmt.Errorf("invalid action %q", action))
+				}
+			case "redraft_approval":
+				u, ok := wl.LookupUser(tokRec.UserID)
+				if !ok || u.Tier != config.TierPilotAdmin {
+					replyTool(nil, errors.New("forbidden: pilot_admin required"))
+					return
+				}
+				reviewer, ok := peer.(mcpApprovalReviewer)
+				if !ok || reviewer == nil {
+					replyTool(nil, errors.New("approval reviewer not configured"))
+					return
+				}
+				aprID := strArg("approval_id")
+				if aprID == "" {
+					replyTool(nil, errors.New("approval_id is required"))
+					return
+				}
+				updated, rErr := reviewer.RedraftApproval(r.Context(), aprID, strArg("extra_guidance"))
+				replyTool(updated, rErr)
 			default:
 				writeJSONRPCError(w, req.ID, -32601, "unknown tool: "+p.Name)
 			}

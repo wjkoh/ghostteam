@@ -34,10 +34,13 @@ func (f *fakeTaskJobRunner) DispatchJob(_ context.Context, req cloudrun.JobReque
 }
 
 type fakePeerAgent struct {
-	lastQuery string
-	runner    *fakeTaskJobRunner
-	wl        *config.Whitelist
-	st        *store.Store
+	lastQuery         string
+	lastReviewAction  string
+	lastReviewActorID int64
+	lastRedraftGuide  string
+	runner            *fakeTaskJobRunner
+	wl                *config.Whitelist
+	st                *store.Store
 }
 
 func (f *fakePeerAgent) SubmitDevTask(ctx context.Context, ownerID int64, repo, obj string) (store.DevTask, error) {
@@ -79,6 +82,49 @@ func (e *repoErr) Error() string {
 func (f *fakePeerAgent) AnswerExternalAgentQuery(_ context.Context, _ int64, question string) (string, error) {
 	f.lastQuery = question
 	return "Grounded answer for: " + question, nil
+}
+
+func (f *fakePeerAgent) ReviewApprovalWithOptions(ctx context.Context, aprID, action, editedBody string, _ []string, reason string, actorID int64) (store.Approval, error) {
+	f.lastReviewAction = action
+	f.lastReviewActorID = actorID
+	status := "rejected"
+	if action == "approve" {
+		status = "approved"
+	}
+	if err := f.st.DecideApprovalFull(ctx, aprID, status, actorID, editedBody, "", reason); err != nil {
+		return store.Approval{}, err
+	}
+	return f.st.GetApproval(ctx, aprID)
+}
+
+func (f *fakePeerAgent) ReviewOutreachApprovalWithMention(ctx context.Context, aprID, action, editedBody string, editedOptions []string, _ int64, _ bool, reason string, actorID int64) (store.Approval, error) {
+	return f.ReviewApprovalWithOptions(ctx, aprID, action, editedBody, editedOptions, reason, actorID)
+}
+
+func (f *fakePeerAgent) ReviewGroupPostApproval(ctx context.Context, aprID, action, editedBody string, _ int64, reason string, actorID int64) (store.Approval, error) {
+	return f.ReviewApprovalWithOptions(ctx, aprID, action, editedBody, nil, reason, actorID)
+}
+
+func (f *fakePeerAgent) ResolveOpinionReconciliation(ctx context.Context, aprID, action, editedBody, reason string, actorID int64) (store.Approval, error) {
+	f.lastReviewAction = action
+	f.lastReviewActorID = actorID
+	if err := f.st.DecideApprovalFull(ctx, aprID, "approved", actorID, editedBody, "", reason); err != nil {
+		return store.Approval{}, err
+	}
+	return f.st.GetApproval(ctx, aprID)
+}
+
+func (f *fakePeerAgent) RedraftApproval(ctx context.Context, aprID, extraGuidance string) (store.Approval, error) {
+	f.lastRedraftGuide = extraGuidance
+	apr, err := f.st.GetApproval(ctx, aprID)
+	if err != nil {
+		return store.Approval{}, err
+	}
+	updatedBody := apr.Body + " [redrafted: " + extraGuidance + "]"
+	if err := f.st.UpdateApprovalDraft(ctx, aprID, updatedBody, apr.MetadataJSON); err != nil {
+		return store.Approval{}, err
+	}
+	return f.st.GetApproval(ctx, aprID)
 }
 
 type bearerTransport struct {
@@ -128,7 +174,9 @@ func TestMCPDataOnlyAndOfficialA2Av1ClientInterop(t *testing.T) {
 		OwnerUserID: 10001,
 		Visibility:  "uploader_only",
 	})
-	_, _ = st.CreateApproval(ctx, store.Approval{Kind: "book_patch", Body: "Test pending patch"})
+	aprID, _ := st.CreateApproval(ctx, store.Approval{Kind: "book_patch", Body: "Test pending patch"})
+	dmAprID, _ := st.CreateApproval(ctx, store.Approval{Kind: "proactive_dm", TargetUserID: 10002, Body: "Initial outreach draft"})
+	recAprID, _ := st.CreateApproval(ctx, store.Approval{Kind: "opinion_reconciliation", Body: "Opinion A vs Opinion B"})
 
 	runner := &fakeTaskJobRunner{}
 	peer := &fakePeerAgent{runner: runner, wl: wl, st: st}
@@ -250,9 +298,15 @@ func TestMCPDataOnlyAndOfficialA2Av1ClientInterop(t *testing.T) {
 	}
 
 	toolsBody := postMCP(aliceTok, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": map[string]any{}})
-	for _, want := range []string{"list_my_meetings", "get_my_meeting_bundle", "list_my_private_notes", "ack_private_export", "list_pending_approvals"} {
+	for _, want := range []string{"list_my_meetings", "get_my_meeting_bundle", "list_my_private_notes", "ack_private_export", "list_pending_approvals", "get_approval", "review_approval", "redraft_approval"} {
 		if !strings.Contains(toolsBody, want) {
 			t.Fatalf("expected MCP tool %q in tools/list, got %s", want, toolsBody)
+		}
+	}
+	bobToolsBody := postMCP(bobTok, map[string]any{"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": map[string]any{}})
+	for _, adminOnly := range []string{"list_pending_approvals", "get_approval", "review_approval", "redraft_approval"} {
+		if strings.Contains(bobToolsBody, adminOnly) {
+			t.Fatalf("non-admin Bob must not see admin MCP tool %q in tools/list: %s", adminOnly, bobToolsBody)
 		}
 	}
 	for _, forbidden := range []string{"submit_dev_task", "ask_ghostteam", "get_dev_task_status"} {
@@ -283,5 +337,44 @@ func TestMCPDataOnlyAndOfficialA2Av1ClientInterop(t *testing.T) {
 	}
 	if res := postMCP(bobTok, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": map[string]any{"name": "list_pending_approvals", "arguments": map[string]any{}}}); !strings.Contains(res, `"isError":true`) {
 		t.Fatalf("non-admin Bob must be blocked from list_pending_approvals: %s", res)
+	}
+
+	// 4c. get_approval, redraft_approval, and review_approval are strictly pilot_admin only and support all actions.
+	for _, toolName := range []string{"get_approval", "review_approval", "redraft_approval"} {
+		res := postMCP(bobTok, map[string]any{
+			"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+			"params": map[string]any{"name": toolName, "arguments": map[string]any{"approval_id": aprID, "action": "approve"}},
+		})
+		if !strings.Contains(res, `"isError":true`) || !strings.Contains(res, "pilot_admin required") {
+			t.Fatalf("non-admin Bob must be blocked from %s: %s", toolName, res)
+		}
+	}
+	getRes := postMCP(aliceTok, map[string]any{
+		"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+		"params": map[string]any{"name": "get_approval", "arguments": map[string]any{"approval_id": aprID}},
+	})
+	if !strings.Contains(getRes, "Test pending patch") || !strings.Contains(getRes, `\"requires_user_confirmation\":true`) {
+		t.Fatalf("admin Alice get_approval unexpected response: %s", getRes)
+	}
+	redraftRes := postMCP(aliceTok, map[string]any{
+		"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+		"params": map[string]any{"name": "redraft_approval", "arguments": map[string]any{"approval_id": dmAprID, "extra_guidance": "make it concise"}},
+	})
+	if !strings.Contains(redraftRes, "make it concise") || peer.lastRedraftGuide != "make it concise" {
+		t.Fatalf("admin Alice redraft_approval failed: %s", redraftRes)
+	}
+	approveRes := postMCP(aliceTok, map[string]any{
+		"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+		"params": map[string]any{"name": "review_approval", "arguments": map[string]any{"approval_id": aprID, "action": "approve", "reason": "looks good"}},
+	})
+	if !strings.Contains(approveRes, `\"Status\":\"approved\"`) || peer.lastReviewActorID != 10001 {
+		t.Fatalf("admin Alice review_approval approve failed: %s", approveRes)
+	}
+	recRes := postMCP(aliceTok, map[string]any{
+		"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+		"params": map[string]any{"name": "review_approval", "arguments": map[string]any{"approval_id": recAprID, "action": "adopt_synthesis", "edited_body": "Combined thesis"}},
+	})
+	if !strings.Contains(recRes, "Combined thesis") || peer.lastReviewAction != "adopt_synthesis" {
+		t.Fatalf("admin Alice review_approval opinion_reconciliation failed: %s", recRes)
 	}
 }
