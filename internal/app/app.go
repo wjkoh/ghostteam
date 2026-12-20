@@ -88,13 +88,20 @@ func RunValidate(args []string) error {
 			compilerDistinct = true
 		}
 		results := runRoleScopePreflight(context.Background(), scoutClient, scoutDistinct, compilerClient, compilerDistinct, nil)
+		var checkedRoles []string
 		for _, res := range results {
 			if !res.Configured {
 				continue
 			}
-			if !res.ReadOK || res.Overprivileged {
+			if !res.ReadOK || res.Overprivileged || res.Err != nil {
 				return res.Err
 			}
+			checkedRoles = append(checkedRoles, res.Role)
+		}
+		if len(checkedRoles) == 0 {
+			fmt.Println("ROLES none checked (no distinct per-role GhostBook tokens configured)")
+		} else {
+			fmt.Printf("ROLES OK checked=%s\n", strings.Join(checkedRoles, ","))
 		}
 	}
 	fmt.Printf("OK team=%s bot=%s silent_groups=%d users=%d initial_gaps=%d\n",
@@ -135,6 +142,9 @@ func runRoleScopePreflight(
 		case res.Overprivileged:
 			logger.Warn("SECURITY: distinct GHOSTBOOK_SCOUT_TOKEN unexpectedly holds write scope; expected read-only permission denied",
 				"role", res.Role, "severity", "high", "err", res.Err)
+		case res.Err != nil:
+			logger.Error("ghostbook scout role preflight write probe failed",
+				"role", res.Role, "err", res.Err)
 		case res.ReadOnlyEnforced:
 			logger.Info("ghostbook scout role preflight passed (read-only enforced)", "role", res.Role)
 		}

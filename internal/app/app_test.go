@@ -347,6 +347,13 @@ func TestRunRoleScopePreflight(t *testing.T) {
 		case "Bearer scout-rw":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}`))
+		case "Bearer scout-503":
+			if req.Params.Name == "patch_chapter" {
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
 		case "Bearer compiler-ok":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
@@ -406,6 +413,21 @@ func TestRunRoleScopePreflight(t *testing.T) {
 	if !strings.Contains(buf.String(), "failed authentication/read check") {
 		t.Fatalf("expected auth failure log, got %s", buf.String())
 	}
+
+	// 5. Transient 503 during write probe -> logs probe error, NOT SECURITY overprivileged warning.
+	buf.Reset()
+	res = runRoleScopePreflight(
+		context.Background(),
+		ghostbook.NewClient(srv.URL, "scout-503"), true,
+		nil, false,
+		logger,
+	)
+	if len(res) != 1 || !res[0].ReadOK || res[0].Overprivileged || res[0].Err == nil {
+		t.Fatalf("expected transient probe error result, got %+v", res)
+	}
+	if !strings.Contains(buf.String(), "write probe failed") || strings.Contains(buf.String(), "SECURITY:") {
+		t.Fatalf("expected write probe error log without SECURITY warning, got %s", buf.String())
+	}
 }
 
 func TestRunValidateCheckRoles(t *testing.T) {
@@ -419,6 +441,10 @@ func TestRunValidateCheckRoles(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if auth == "Bearer scout-ro" && req.Params.Name == "patch_chapter" {
 			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if auth == "Bearer scout-503" && req.Params.Name == "patch_chapter" {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -442,6 +468,12 @@ func TestRunValidateCheckRoles(t *testing.T) {
 	}
 
 	t.Setenv("GHOSTBOOK_BEARER_TOKEN", "shared-fallback")
+	t.Setenv("GHOSTBOOK_SCOUT_TOKEN", "")
+	t.Setenv("GHOSTBOOK_COMPILER_TOKEN", "")
+	if err := RunValidate([]string{"--whitelist", wlPath, "--check-roles"}); err != nil {
+		t.Fatalf("RunValidate --check-roles should succeed when no distinct tokens configured: %v", err)
+	}
+
 	t.Setenv("GHOSTBOOK_SCOUT_TOKEN", "scout-ro")
 	t.Setenv("GHOSTBOOK_COMPILER_TOKEN", "compiler-ok")
 	if err := RunValidate([]string{"--whitelist", wlPath, "--check-roles"}); err != nil {
@@ -451,5 +483,10 @@ func TestRunValidateCheckRoles(t *testing.T) {
 	t.Setenv("GHOSTBOOK_SCOUT_TOKEN", "scout-overprivileged")
 	if err := RunValidate([]string{"--whitelist", wlPath, "--check-roles"}); err == nil {
 		t.Fatalf("RunValidate --check-roles should fail when scout token holds write scope")
+	}
+
+	t.Setenv("GHOSTBOOK_SCOUT_TOKEN", "scout-503")
+	if err := RunValidate([]string{"--whitelist", wlPath, "--check-roles"}); err == nil {
+		t.Fatalf("RunValidate --check-roles should fail closed on transient 503 write probe error")
 	}
 }

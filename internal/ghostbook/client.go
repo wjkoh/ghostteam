@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -503,6 +506,15 @@ func (c *Client) DryRunWriteProbe(ctx context.Context) error {
 	return err
 }
 
+type mcpHTTPStatusError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *mcpHTTPStatusError) Error() string {
+	return fmt.Sprintf("ghostbook mcp status %d: %s", e.StatusCode, e.Body)
+}
+
 // IsPermissionDeniedError reports whether an error returned by GhostBook indicates
 // a scope or permission denial (e.g. HTTP 403 or MCP tool permission error).
 func IsPermissionDeniedError(err error) bool {
@@ -517,9 +529,7 @@ func IsPermissionDeniedError(err error) bool {
 		"insufficient scope",
 		"missing scope",
 		"requires scope",
-		"write_chapters",
 		"read-only",
-		"readonly",
 		"not permitted",
 		"access denied",
 	} {
@@ -528,6 +538,28 @@ func IsPermissionDeniedError(err error) bool {
 		}
 	}
 	return false
+}
+
+func isTransientProbeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var statusErr *mcpHTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode >= 500 || statusErr.StatusCode == http.StatusTooManyRequests
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
 }
 
 // PreflightRoleScope verifies that a GhostBook client authenticates cleanly for read-only
@@ -552,6 +584,10 @@ func (c *Client) PreflightRoleScope(ctx context.Context, role string, expectRead
 	probeErr := c.DryRunWriteProbe(ctx)
 	if probeErr != nil && IsPermissionDeniedError(probeErr) {
 		res.ReadOnlyEnforced = true
+		return res
+	}
+	if probeErr != nil && isTransientProbeError(probeErr) {
+		res.Err = fmt.Errorf("ghostbook %s dry-run write probe failed: %w", role, probeErr)
 		return res
 	}
 	res.Overprivileged = true
@@ -583,7 +619,10 @@ func (c *Client) postMCPRaw(ctx context.Context, body []byte) (string, error) {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("ghostbook mcp status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return "", &mcpHTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(raw)),
+		}
 	}
 	return string(raw), nil
 }

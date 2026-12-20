@@ -3,10 +3,12 @@ package ghostbook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGhostbookMCPClient(t *testing.T) {
@@ -336,5 +338,84 @@ func TestPreflightRoleScope(t *testing.T) {
 	res = NewClient("", "unused").PreflightRoleScope(context.Background(), "scout", true)
 	if res.Configured || res.Err != nil {
 		t.Fatalf("expected unconfigured no-op, got %+v", res)
+	}
+}
+
+func TestIsPermissionDeniedErrorRejectsNonAuthNeedles(t *testing.T) {
+	for _, msg := range []string{
+		"sqlite: attempt to write a readonly database",
+		"tool write_chapters failed: invalid payload",
+		"chapter not found",
+	} {
+		if IsPermissionDeniedError(errors.New(msg)) {
+			t.Fatalf("expected non-auth error %q not to match IsPermissionDeniedError", msg)
+		}
+	}
+	for _, msg := range []string{
+		"ghostbook mcp status 403: forbidden",
+		"missing scope: write_chapters",
+		"insufficient scope for patch_chapter",
+		"operation requires scope write_chapters",
+		"permission denied: read-only token",
+	} {
+		if !IsPermissionDeniedError(errors.New(msg)) {
+			t.Fatalf("expected auth denial %q to match IsPermissionDeniedError", msg)
+		}
+	}
+}
+
+func TestPreflightRoleScopeTransientAndCanceledWriteProbe(t *testing.T) {
+	probeStarted := make(chan struct{}, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		var req struct {
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Params.Name == "get_table_of_contents" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+			return
+		}
+		switch auth {
+		case "Bearer scout-503":
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		case "Bearer scout-slow":
+			select {
+			case probeStarted <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+		default:
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Transient HTTP 503 during write probe -> Err set, NOT Overprivileged.
+	res := NewClient(srv.URL, "scout-503").PreflightRoleScope(context.Background(), "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || res.Overprivileged || res.Err == nil {
+		t.Fatalf("expected transient 503 error without Overprivileged, got %+v", res)
+	}
+
+	// 2. Context canceled during write probe -> Err set, NOT Overprivileged.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-probeStarted
+		cancel()
+	}()
+	res = NewClient(srv.URL, "scout-slow").PreflightRoleScope(cancelCtx, "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || res.Overprivileged || !errors.Is(res.Err, context.Canceled) {
+		t.Fatalf("expected context.Canceled error without Overprivileged, got %+v", res)
+	}
+
+	// 3. Context deadline exceeded during write probe -> Err set, NOT Overprivileged.
+	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer timeoutCancel()
+	res = NewClient(srv.URL, "scout-slow").PreflightRoleScope(timeoutCtx, "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || res.Overprivileged || !errors.Is(res.Err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded error without Overprivileged, got %+v", res)
 	}
 }
