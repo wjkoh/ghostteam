@@ -127,6 +127,7 @@ type ReleaseWatchConfig struct {
 	MinSoakHours          int    `json:"min_soak_hours,omitempty"`
 	MaxRecentErrors       int    `json:"max_recent_errors,omitempty"`
 	AllowApprovalPromote  bool   `json:"allow_approval_promote,omitempty"`
+	AutoPromote           bool   `json:"auto_promote,omitempty"`
 }
 
 // MonitoredService configures read-only health, telemetry, and optional Cloud Logging observability

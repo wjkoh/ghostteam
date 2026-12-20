@@ -32,6 +32,7 @@ type releaseWatchState struct {
 	LastCheckedAt  time.Time            `json:"last_checked_at"`
 	ReadyAlerted   map[string]time.Time `json:"ready_alerted,omitempty"`
 	AnomalyAlerted map[string]time.Time `json:"anomaly_alerted,omitempty"`
+	LastVersionTag map[string]string    `json:"last_version_tag,omitempty"`
 }
 
 type shadowTelemetryPayload struct {
@@ -366,6 +367,9 @@ func (o *Orchestrator) RunReleaseReadinessSweep(ctx context.Context, now time.Ti
 	if st.AnomalyAlerted == nil {
 		st.AnomalyAlerted = make(map[string]time.Time)
 	}
+	if st.LastVersionTag == nil {
+		st.LastVersionTag = make(map[string]string)
+	}
 
 	alerts := 0
 	for _, w := range o.wl.ReleaseWatches {
@@ -400,8 +404,29 @@ func (o *Orchestrator) RunReleaseReadinessSweep(ctx context.Context, now time.Ti
 				if rep.ProdRevision != "" {
 					prodLine = rep.ProdRevision
 				}
+				repoKey := strings.ToLower(rep.Repo)
+				nextTag := nextPromoteVersionTag(rep.ProdBuildVersion, st.LastVersionTag[repoKey])
+				if w.AutoPromote {
+					if err := o.dispatchPromoteWorkflow(ctx, rep, nextTag, true); err != nil {
+						o.log.Warn("auto-promote dispatch failed; falling back to alert", "repo", rep.Repo, "err", err)
+						o.notifyAdminsHTML(ctx, fmt.Sprintf(
+							"<b>Auto-Promote Failed: %s</b>\n• Repo: <code>%s</code> (%s)\n• Error: <code>%s</code>\n• <a href=\"%s\">Open Promote to Production workflow</a>",
+							html.EscapeString(rep.Name),
+							html.EscapeString(rep.Repo),
+							html.EscapeString(rep.ShadowRevision),
+							html.EscapeString(truncateRunes(err.Error(), 200)),
+							html.EscapeString(rep.PromoteURL),
+						))
+						continue
+					}
+					st.LastVersionTag[repoKey] = nextTag
+					st.ReadyAlerted[key] = now
+					alerts++
+					continue
+				}
 				if w.AllowApprovalPromote {
-					if queued := o.queuePromoteReleaseApproval(ctx, rep, prodLine); queued {
+					if queued := o.queuePromoteReleaseApproval(ctx, rep, prodLine, nextTag); queued {
+						st.LastVersionTag[repoKey] = nextTag
 						st.ReadyAlerted[key] = now
 						alerts++
 					}
@@ -465,23 +490,74 @@ func sameGitRevision(a, b string) bool {
 	return false
 }
 
-func nextPromoteVersionTag(prodVersion string) string {
-	v := strings.TrimSpace(prodVersion)
-	if strings.HasPrefix(v, "v") {
-		parts := strings.Split(strings.TrimPrefix(v, "v"), ".")
-		if len(parts) == 3 {
-			major, err1 := strconv.Atoi(parts[0])
-			minor, err2 := strconv.Atoi(parts[1])
-			patch, err3 := strconv.Atoi(parts[2])
-			if err1 == nil && err2 == nil && err3 == nil && major >= 0 && minor >= 0 && patch >= 0 {
-				return fmt.Sprintf("v%d.%d.%d", major, minor, patch+1)
-			}
-		}
+func parseSemverTriple(raw string) (int, int, int, bool) {
+	v := strings.TrimSpace(raw)
+	if !strings.HasPrefix(v, "v") {
+		return 0, 0, 0, false
 	}
-	return "v0.1.1"
+	parts := strings.Split(strings.TrimPrefix(v, "v"), ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	patch, err3 := strconv.Atoi(parts[2])
+	if err1 != nil || err2 != nil || err3 != nil || major < 0 || minor < 0 || patch < 0 {
+		return 0, 0, 0, false
+	}
+	return major, minor, patch, true
 }
 
-func (o *Orchestrator) queuePromoteReleaseApproval(ctx context.Context, rep ReleaseReadinessReport, prodLine string) bool {
+func nextPromoteVersionTag(prodVersion, lastVersion string) string {
+	bestMaj, bestMin, bestPatch, ok := parseSemverTriple(prodVersion)
+	if lmaj, lmin, lpatch, lok := parseSemverTriple(lastVersion); lok {
+		if !ok || lmaj > bestMaj || (lmaj == bestMaj && lmin > bestMin) || (lmaj == bestMaj && lmin == bestMin && lpatch > bestPatch) {
+			bestMaj, bestMin, bestPatch, ok = lmaj, lmin, lpatch, true
+		}
+	}
+	if ok {
+		return fmt.Sprintf("v%d.%d.%d", bestMaj, bestMin, bestPatch+1)
+	}
+	return "v0.1.2"
+}
+
+func (o *Orchestrator) dispatchPromoteWorkflow(ctx context.Context, rep ReleaseReadinessReport, versionTag string, automatic bool) error {
+	repoSlug := normalizeRepoSlug(rep.Repo)
+	parts := strings.SplitN(repoSlug, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return fmt.Errorf("invalid repo slug %q", repoSlug)
+	}
+	dispatcher, ok := o.prGitHub.(workflowDispatcher)
+	if !ok || dispatcher == nil {
+		return errors.New("github workflow dispatcher not configured; open promote-prod.yml manually")
+	}
+	inputs := map[string]string{
+		"version_tag": strings.TrimSpace(versionTag),
+	}
+	if sha := strings.TrimSpace(rep.ShadowSHA); sha != "" {
+		inputs["source_sha"] = sha
+	}
+	if err := dispatcher.DispatchWorkflow(ctx, parts[0], parts[1], "promote-prod.yml", "main", inputs); err != nil {
+		return fmt.Errorf("dispatch promote-prod.yml failed (%w); manual link: %s", err, rep.PromoteURL)
+	}
+	heading := "Production Promotion Dispatched"
+	if automatic {
+		heading = "Auto-Promoted to Production"
+	}
+	o.notifyAdminsHTML(ctx, fmt.Sprintf(
+		"<b>%s: %s</b>\n• Repo: <code>%s</code>\n• Version tag: <code>%s</code> (commit <code>%s</code>, soaked %.1fh, 0 errors)\n• <a href=\"%s\">Watch promote-prod.yml run</a>",
+		heading,
+		html.EscapeString(rep.Name),
+		html.EscapeString(repoSlug),
+		html.EscapeString(versionTag),
+		html.EscapeString(rep.ShadowRevision),
+		rep.SoakHours,
+		html.EscapeString(rep.PromoteURL),
+	))
+	return nil
+}
+
+func (o *Orchestrator) queuePromoteReleaseApproval(ctx context.Context, rep ReleaseReadinessReport, prodLine, versionTag string) bool {
 	ticketRef := strings.ToLower(rep.Repo) + "@" + strings.ToLower(rep.ShadowRevision)
 	if hasPending, err := o.store.HasPendingApprovalForTicket(ctx, "promote_release", ticketRef); err == nil && hasPending {
 		return true
@@ -491,7 +567,9 @@ func (o *Orchestrator) queuePromoteReleaseApproval(ctx context.Context, rep Rele
 	if len(admins) > 0 {
 		targetAdmin = admins[0].TelegramID
 	}
-	versionTag := nextPromoteVersionTag(rep.ProdBuildVersion)
+	if strings.TrimSpace(versionTag) == "" {
+		versionTag = nextPromoteVersionTag(rep.ProdBuildVersion, "")
+	}
 	meta := PromoteReleaseMeta{
 		Name:           rep.Name,
 		Repo:           rep.Repo,

@@ -303,4 +303,25 @@ func TestReleaseWatchApprovalPromoteAndFailClosed(t *testing.T) {
 	if rep.AheadOfProd {
 		t.Fatalf("expected AheadOfProd=false when prod 7-char rev matches shadow 8-char rev")
 	}
+
+	// Zero-touch AutoPromote dispatches promote-prod.yml without creating an Approval Inbox card
+	// and monotonically increments semver even when prod build_version is a rolling main-* string.
+	wl.ReleaseWatches[0].AutoPromote = true
+	prodHealth["build_version"] = "main-da7c8f13"
+	prodHealth["git_revision"] = "da7c8f13"
+	shadowPayload.GitRevision = "e1234567"
+	shadowPayload.DeployedRelease.SHA = "e1234567890abcdef1234567890abcdef1234567"
+	nAuto, err := orch.RunReleaseReadinessSweep(ctx, t0.Add(time.Hour))
+	if err != nil || nAuto != 1 {
+		t.Fatalf("expected 1 auto-promote dispatch, got n=%d err=%v", nAuto, err)
+	}
+	if len(disp.calls) != 2 {
+		t.Fatalf("expected 2 total workflow dispatches, got %d", len(disp.calls))
+	}
+	if disp.calls[1].inputs["version_tag"] != "v0.1.2" {
+		t.Fatalf("expected sequential v0.1.2 after v0.1.1, got %q", disp.calls[1].inputs["version_tag"])
+	}
+	if disp.calls[1].inputs["source_sha"] != "e1234567890abcdef1234567890abcdef1234567" {
+		t.Fatalf("expected exact source_sha on auto-promote, got %q", disp.calls[1].inputs["source_sha"])
+	}
 }
