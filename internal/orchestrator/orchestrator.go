@@ -62,6 +62,9 @@ type Orchestrator struct {
 	releaseWatchTokens     gcpauth.TokenSource
 	releaseWatchHTTP       *http.Client
 	releaseWatchGCSBaseURL string // Optional test-only override for GCS JSON API base URL.
+	memoryHygieneInterval  time.Duration
+	memoryHygieneMinAge    time.Duration
+	memoryHygieneMinAgeSet bool
 	otpGen                 func() (string, error)
 	log                    *slog.Logger
 	botLocks               sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id

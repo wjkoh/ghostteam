@@ -70,6 +70,90 @@ func (s *Store) ListPrivateNotesForUser(ctx context.Context, ownerUserID int64, 
 	return out, rows.Err()
 }
 
+// ListTeamMemoryCandidatesForHygiene returns ONLY team-visible working_draft and candidate_for_book
+// notes older than minAge, strictly excluding private_only, expired, and promoted notes.
+func (s *Store) ListTeamMemoryCandidatesForHygiene(ctx context.Context, minAge time.Duration, limit int) ([]PrivateNote, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if minAge < 0 {
+		minAge = 0
+	}
+	cutoff := time.Now().UTC().Add(-minAge).Format(time.RFC3339)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, owner_user_id, source_kind, source_ref, sensitivity, chapter_hint, content, created_at, updated_at
+		FROM private_notes
+		WHERE sensitivity IN ('working_draft', 'candidate_for_book')
+		  AND updated_at <= ?
+		ORDER BY updated_at ASC
+		LIMIT ?
+	`, cutoff, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []PrivateNote
+	for rows.Next() {
+		var n PrivateNote
+		var createdRaw, updatedRaw string
+		if err := rows.Scan(&n.ID, &n.OwnerUserID, &n.SourceKind, &n.SourceRef, &n.Sensitivity, &n.ChapterHint, &n.Content, &createdRaw, &updatedRaw); err != nil {
+			return nil, err
+		}
+		// Fail-closed defense in depth: strictly never return private_only notes.
+		if n.Sensitivity != "working_draft" && n.Sensitivity != "candidate_for_book" {
+			continue
+		}
+		n.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+		n.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// ExpirePrivateNotes marks the given approved team-visible note IDs as sensitivity = 'expired'.
+// It strictly refuses to expire private_only notes.
+func (s *Store) ExpirePrivateNotes(ctx context.Context, noteIDs []string) (int, error) {
+	seen := make(map[string]struct{}, len(noteIDs))
+	clean := make([]string, 0, len(noteIDs))
+	for _, id := range noteIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		clean = append(clean, id)
+	}
+	if len(clean) == 0 {
+		return 0, nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	placeholders := make([]string, len(clean))
+	args := make([]any, 0, len(clean)+1)
+	args = append(args, now)
+	for i, id := range clean {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	query := fmt.Sprintf(`
+		UPDATE private_notes
+		SET sensitivity = 'expired', updated_at = ?
+		WHERE id IN (%s)
+		  AND sensitivity IN ('working_draft', 'candidate_for_book')
+	`, strings.Join(placeholders, ", "))
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return int(affected), nil
+}
+
 // working-memory notes, and meeting transcripts with strict per-user privacy isolation.
 type HistorySearchRequest struct {
 	Query             string
