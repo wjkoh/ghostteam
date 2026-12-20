@@ -210,3 +210,36 @@ func TestClientOntologyTyped(t *testing.T) {
 		t.Fatalf("unexpected update_ontology args: %+v", gotUpdateArgs)
 	}
 }
+
+func TestAuditBookHealth(t *testing.T) {
+	var gotTool string
+	var gotMaxFindings float64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&rpc); err != nil {
+			t.Fatalf("decode rpc: %v", err)
+		}
+		gotTool = rpc.Params.Name
+		gotMaxFindings, _ = rpc.Params.Arguments["max_findings"].(float64)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":12,"result":{"content":[{"type":"text","text":"{\"findings\":[{\"kind\":\"broken_link\",\"slug\":\"01-ops\"}]}"}]}}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, "test-token")
+	out, err := cli.AuditBookHealth(context.Background(), 15)
+	if err != nil {
+		t.Fatalf("AuditBookHealth failed: %v", err)
+	}
+	if gotTool != "audit_book_health" || gotMaxFindings != 15 {
+		t.Fatalf("unexpected MCP call: tool=%q max_findings=%v", gotTool, gotMaxFindings)
+	}
+	if !strings.Contains(out, "broken_link") {
+		t.Fatalf("unexpected AuditBookHealth output: %s", out)
+	}
+}

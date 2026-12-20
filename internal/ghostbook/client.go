@@ -41,6 +41,11 @@ type OntologyClient interface {
 	UpdateOntology(ctx context.Context, args map[string]any) (string, error)
 }
 
+// BookHealthAuditor is an optional extension of BookClient for read-only Master Book health audits.
+type BookHealthAuditor interface {
+	AuditBookHealth(ctx context.Context, maxFindings int) (string, error)
+}
+
 type BookClient interface {
 	Search(ctx context.Context, query string) (string, error)
 	TableOfContents(ctx context.Context) (string, error)
@@ -423,6 +428,31 @@ func (c *Client) UpdateOntology(ctx context.Context, args map[string]any) (strin
 		"params": map[string]any{
 			"name":      "update_ontology",
 			"arguments": callArgs,
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return c.postMCP(ctx, payload)
+}
+
+// AuditBookHealth invokes GhostBook's read-only audit_book_health MCP tool.
+func (c *Client) AuditBookHealth(ctx context.Context, maxFindings int) (string, error) {
+	if c.baseURL == "" {
+		return "", nil
+	}
+	if maxFindings <= 0 {
+		maxFindings = 20
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      12,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "audit_book_health",
+			"arguments": map[string]any{
+				"max_findings": maxFindings,
+			},
 		},
 	})
 	if err != nil {

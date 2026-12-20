@@ -141,6 +141,20 @@ func (o *Orchestrator) RunSupervisorTick(ctx context.Context, now time.Time) (Su
 		o.log.Warn("release readiness sweep error", "err", relErr)
 	}
 
+	// Step 0b9: Weekly change-triggered Memory-Hygiene Red-Team Auditor evaluates aged team-visible
+	// working-memory notes against Master Book chapters and AuditBookHealth ($0.00 idle spend),
+	// queueing one bundled memory_prune card in the Approval Inbox.
+	if mhRes, mhErr := o.RunMemoryHygienePass(ctx, now); mhErr == nil {
+		if mhRes.QueuedApproval {
+			res.QueuedApprovals++
+			if o.telemetry != nil {
+				o.telemetry.RecordEvent("memory_hygiene_queued", true)
+			}
+		}
+	} else if !errors.Is(mhErr, policy.ErrSystemPaused) {
+		o.log.Warn("memory hygiene pass error", "err", mhErr)
+	}
+
 	// Step 0c: Reconcile finished Cloud Run PR worker results (non-blocking GCS check) and run the
 	// change-triggered Autonomous Multi-Persona Self-Improvement Loop (default 4h cadence, max 2 PRs/day).
 	prDone := o.ReconcileCloudRunPRJobs(ctx, now)
