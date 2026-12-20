@@ -243,3 +243,98 @@ func TestAuditBookHealth(t *testing.T) {
 		t.Fatalf("unexpected AuditBookHealth output: %s", out)
 	}
 }
+
+func TestPreflightRoleScope(t *testing.T) {
+	var writeProbeDryRun bool
+	var writeProbeSlug string
+	var compilerWriteProbeCalled bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		var req struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		switch auth {
+		case "Bearer scout-readonly":
+			switch req.Params.Name {
+			case "get_table_of_contents":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+			case "patch_chapter":
+				writeProbeDryRun, _ = req.Params.Arguments["dry_run"].(bool)
+				writeProbeSlug, _ = req.Params.Arguments["slug"].(string)
+				http.Error(w, "forbidden: missing scope write_chapters", http.StatusForbidden)
+			default:
+				http.Error(w, "unexpected tool", http.StatusBadRequest)
+			}
+		case "Bearer scout-overprivileged-ok":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}`))
+		case "Bearer scout-overprivileged-notfound":
+			w.Header().Set("Content-Type", "application/json")
+			if req.Params.Name == "get_table_of_contents" {
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":13,"result":{"isError":true,"content":[{"type":"text","text":"chapter not found"}]}}`))
+		case "Bearer compiler-valid":
+			if req.Params.Name == "patch_chapter" {
+				compilerWriteProbeCalled = true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+		default:
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Read-only Scout passes and sends dry_run=true on synthetic slug.
+	res := NewClient(srv.URL, "scout-readonly").PreflightRoleScope(context.Background(), "scout", true)
+	if !res.Configured || !res.ReadOK || !res.ReadOnlyEnforced || res.Overprivileged || res.Err != nil {
+		t.Fatalf("expected read-only scout pass, got %+v", res)
+	}
+	if !writeProbeDryRun || !strings.Contains(writeProbeSlug, "preflight") {
+		t.Fatalf("expected non-destructive dry_run probe on synthetic slug, got dry_run=%v slug=%q", writeProbeDryRun, writeProbeSlug)
+	}
+
+	// 2. Overly-privileged Scout (dry-run succeeds) is flagged.
+	res = NewClient(srv.URL, "scout-overprivileged-ok").PreflightRoleScope(context.Background(), "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || !res.Overprivileged || res.Err == nil {
+		t.Fatalf("expected overly-privileged scout warning, got %+v", res)
+	}
+
+	// 3. Overly-privileged Scout (reaches chapter-not-found past scope gate) is flagged.
+	res = NewClient(srv.URL, "scout-overprivileged-notfound").PreflightRoleScope(context.Background(), "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || !res.Overprivileged || res.Err == nil {
+		t.Fatalf("expected overly-privileged scout warning on non-permission error, got %+v", res)
+	}
+
+	// 4. Auth failure (401) is detected as read/auth failure, not read-only pass.
+	res = NewClient(srv.URL, "bad-token").PreflightRoleScope(context.Background(), "scout", true)
+	if res.ReadOK || res.ReadOnlyEnforced || res.Overprivileged || res.Err == nil {
+		t.Fatalf("expected auth failure, got %+v", res)
+	}
+
+	// 5. Compiler authenticates cleanly without triggering a write probe.
+	res = NewClient(srv.URL, "compiler-valid").PreflightRoleScope(context.Background(), "compiler", false)
+	if !res.Configured || !res.ReadOK || res.Overprivileged || res.Err != nil {
+		t.Fatalf("expected compiler auth pass, got %+v", res)
+	}
+	if compilerWriteProbeCalled {
+		t.Fatalf("compiler preflight must not invoke write probe")
+	}
+
+	// 6. Unconfigured client is a no-op.
+	res = NewClient("", "unused").PreflightRoleScope(context.Background(), "scout", true)
+	if res.Configured || res.Err != nil {
+		t.Fatalf("expected unconfigured no-op, got %+v", res)
+	}
+}

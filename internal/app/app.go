@@ -62,6 +62,7 @@ type ServerConfig struct {
 func RunValidate(args []string) error {
 	fs := flag.NewFlagSet("validate-config", flag.ContinueOnError)
 	wlPath := fs.String("whitelist", "", "Path to static whitelist JSON")
+	checkRoles := fs.Bool("check-roles", false, "Verify configured distinct per-role GhostBook tokens (Scout read-only, Compiler auth)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -72,9 +73,85 @@ func RunValidate(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *checkRoles {
+		bookToken := config.SecretEnv("GHOSTBOOK_BEARER_TOKEN")
+		var scoutClient, compilerClient *ghostbook.Client
+		var scoutDistinct, compilerDistinct bool
+		if scoutTok := config.ResolveGhostBookToken(config.RoleScout); scoutTok != "" && scoutTok != bookToken {
+			scoutClient = ghostbook.NewClient(wl.GhostbookURL, scoutTok)
+			scoutClient.SetAuthorName(config.DefaultRoleRegistry()[config.RoleScout].DisplayName)
+			scoutDistinct = true
+		}
+		if compTok := config.ResolveGhostBookToken(config.RoleCompiler); compTok != "" && compTok != bookToken {
+			compilerClient = ghostbook.NewClient(wl.GhostbookURL, compTok)
+			compilerClient.SetAuthorName(config.DefaultRoleRegistry()[config.RoleCompiler].DisplayName)
+			compilerDistinct = true
+		}
+		results := runRoleScopePreflight(context.Background(), scoutClient, scoutDistinct, compilerClient, compilerDistinct, nil)
+		for _, res := range results {
+			if !res.Configured {
+				continue
+			}
+			if !res.ReadOK || res.Overprivileged {
+				return res.Err
+			}
+		}
+	}
 	fmt.Printf("OK team=%s bot=%s silent_groups=%d users=%d initial_gaps=%d\n",
 		wl.TeamID, wl.BotHandle, len(wl.SilentGroupChats), len(wl.Users), len(wl.InitialGaps))
 	return nil
+}
+
+const rolePreflightTimeout = 5 * time.Second
+
+// runRoleScopePreflight verifies distinct per-role GhostBook tokens (Scout read-only, Compiler auth)
+// with a bounded timeout. It is a no-op when no distinct role tokens are configured.
+func runRoleScopePreflight(
+	ctx context.Context,
+	scoutClient *ghostbook.Client,
+	scoutDistinct bool,
+	compilerClient *ghostbook.Client,
+	compilerDistinct bool,
+	logger *slog.Logger,
+) []ghostbook.RolePreflightResult {
+	if !scoutDistinct && !compilerDistinct {
+		return nil
+	}
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	pCtx, cancel := context.WithTimeout(ctx, rolePreflightTimeout)
+	defer cancel()
+
+	var results []ghostbook.RolePreflightResult
+	if scoutDistinct && scoutClient != nil {
+		res := scoutClient.PreflightRoleScope(pCtx, string(config.RoleScout), true)
+		results = append(results, res)
+		switch {
+		case !res.Configured:
+		case !res.ReadOK:
+			logger.Error("ghostbook scout role preflight failed authentication/read check",
+				"role", res.Role, "err", res.Err)
+		case res.Overprivileged:
+			logger.Warn("SECURITY: distinct GHOSTBOOK_SCOUT_TOKEN unexpectedly holds write scope; expected read-only permission denied",
+				"role", res.Role, "severity", "high", "err", res.Err)
+		case res.ReadOnlyEnforced:
+			logger.Info("ghostbook scout role preflight passed (read-only enforced)", "role", res.Role)
+		}
+	}
+	if compilerDistinct && compilerClient != nil {
+		res := compilerClient.PreflightRoleScope(pCtx, string(config.RoleCompiler), false)
+		results = append(results, res)
+		switch {
+		case !res.Configured:
+		case !res.ReadOK:
+			logger.Error("ghostbook compiler role preflight failed authentication/read check",
+				"role", res.Role, "err", res.Err)
+		default:
+			logger.Info("ghostbook compiler role preflight passed", "role", res.Role)
+		}
+	}
+	return results
 }
 
 // RunSeedGaps seeds initial /board gap tickets into SQLite.
@@ -212,17 +289,21 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		bookClient.SetAuthorName(bookAuthor)
 	}
 	scoutBookClient := bookClient
+	scoutDistinct := false
 	if scoutTok := config.ResolveGhostBookToken(config.RoleScout); scoutTok != "" && scoutTok != bookToken {
 		sc := ghostbook.NewClient(wl.GhostbookURL, scoutTok)
 		sc.SetAuthorName(config.DefaultRoleRegistry()[config.RoleScout].DisplayName)
 		scoutBookClient = sc
+		scoutDistinct = true
 		logger.Info("per-role scout ghostbook token configured", "role", string(config.RoleScout))
 	}
 	compilerBookClient := bookClient
+	compilerDistinct := false
 	if compTok := config.ResolveGhostBookToken(config.RoleCompiler); compTok != "" && compTok != bookToken {
 		cc := ghostbook.NewClient(wl.GhostbookURL, compTok)
 		cc.SetAuthorName(config.DefaultRoleRegistry()[config.RoleCompiler].DisplayName)
 		compilerBookClient = cc
+		compilerDistinct = true
 		logger.Info("per-role compiler ghostbook token configured", "role", string(config.RoleCompiler))
 	}
 	scoutWorker := scout.New(scoutBookClient, st, scout.Config{
@@ -530,6 +611,11 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 	}
 	if startWorker == nil {
 		startWorker = func(fn func()) { go fn() }
+	}
+	if (scoutDistinct || compilerDistinct) && strings.TrimSpace(wl.GhostbookURL) != "" {
+		startWorker(func() {
+			runRoleScopePreflight(workCtx, scoutBookClient, scoutDistinct, compilerBookClient, compilerDistinct, logger)
+		})
 	}
 
 	audioIngestToken := config.SecretEnv("GHOSTTEAM_AUDIO_INGEST_TOKEN")

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -8,12 +9,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/wjkoh/ghostteam/internal/ghostbook"
 	"github.com/wjkoh/ghostteam/internal/store"
 )
 
@@ -321,5 +324,132 @@ func TestLoopbackPprofGuardAndIsolation(t *testing.T) {
 	rt.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil))
 	if rec.Code == http.StatusOK {
 		t.Fatalf("public runtime mux must never expose /debug/pprof/, got status %d", rec.Code)
+	}
+}
+
+func TestRunRoleScopePreflight(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		var req struct {
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch auth {
+		case "Bearer scout-ro":
+			if req.Params.Name == "patch_chapter" {
+				http.Error(w, "permission denied: read-only token", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+		case "Bearer scout-rw":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}`))
+		case "Bearer compiler-ok":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+		default:
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Unset distinct tokens -> no-op.
+	if res := runRoleScopePreflight(context.Background(), nil, false, nil, false, nil); res != nil {
+		t.Fatalf("expected nil results when no distinct role tokens are configured, got %+v", res)
+	}
+
+	// 2. Read-only Scout + valid Compiler -> passes cleanly.
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+	res := runRoleScopePreflight(
+		context.Background(),
+		ghostbook.NewClient(srv.URL, "scout-ro"), true,
+		ghostbook.NewClient(srv.URL, "compiler-ok"), true,
+		logger,
+	)
+	if len(res) != 2 || !res[0].ReadOnlyEnforced || !res[1].ReadOK {
+		t.Fatalf("unexpected preflight results: %+v", res)
+	}
+	if !strings.Contains(buf.String(), "scout role preflight passed") || !strings.Contains(buf.String(), "compiler role preflight passed") {
+		t.Fatalf("expected pass logs, got %s", buf.String())
+	}
+
+	// 3. Overly-privileged Scout -> logs high-severity warning.
+	buf.Reset()
+	res = runRoleScopePreflight(
+		context.Background(),
+		ghostbook.NewClient(srv.URL, "scout-rw"), true,
+		nil, false,
+		logger,
+	)
+	if len(res) != 1 || !res[0].Overprivileged {
+		t.Fatalf("expected overly-privileged scout result, got %+v", res)
+	}
+	if !strings.Contains(buf.String(), "SECURITY: distinct GHOSTBOOK_SCOUT_TOKEN unexpectedly holds write scope") {
+		t.Fatalf("expected high-severity security warning log, got %s", buf.String())
+	}
+
+	// 4. Auth failure -> logs error.
+	buf.Reset()
+	res = runRoleScopePreflight(
+		context.Background(),
+		ghostbook.NewClient(srv.URL, "bad-token"), true,
+		nil, false,
+		logger,
+	)
+	if len(res) != 1 || res[0].ReadOK || res[0].Err == nil {
+		t.Fatalf("expected auth failure result, got %+v", res)
+	}
+	if !strings.Contains(buf.String(), "failed authentication/read check") {
+		t.Fatalf("expected auth failure log, got %s", buf.String())
+	}
+}
+
+func TestRunValidateCheckRoles(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		var req struct {
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if auth == "Bearer scout-ro" && req.Params.Name == "patch_chapter" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+	}))
+	defer srv.Close()
+
+	baseWL, err := os.ReadFile(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("read example whitelist: %v", err)
+	}
+	var wlMap map[string]any
+	if err := json.Unmarshal(baseWL, &wlMap); err != nil {
+		t.Fatalf("unmarshal whitelist: %v", err)
+	}
+	wlMap["ghostbook_url"] = srv.URL
+	rawWL, _ := json.Marshal(wlMap)
+	wlPath := filepath.Join(t.TempDir(), "whitelist.json")
+	if err := os.WriteFile(wlPath, rawWL, 0o600); err != nil {
+		t.Fatalf("write temp whitelist: %v", err)
+	}
+
+	t.Setenv("GHOSTBOOK_BEARER_TOKEN", "shared-fallback")
+	t.Setenv("GHOSTBOOK_SCOUT_TOKEN", "scout-ro")
+	t.Setenv("GHOSTBOOK_COMPILER_TOKEN", "compiler-ok")
+	if err := RunValidate([]string{"--whitelist", wlPath, "--check-roles"}); err != nil {
+		t.Fatalf("RunValidate --check-roles should pass for read-only scout: %v", err)
+	}
+
+	t.Setenv("GHOSTBOOK_SCOUT_TOKEN", "scout-overprivileged")
+	if err := RunValidate([]string{"--whitelist", wlPath, "--check-roles"}); err == nil {
+		t.Fatalf("RunValidate --check-roles should fail when scout token holds write scope")
 	}
 }
