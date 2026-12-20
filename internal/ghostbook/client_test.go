@@ -3,10 +3,12 @@ package ghostbook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGhostbookMCPClient(t *testing.T) {
@@ -241,5 +243,187 @@ func TestAuditBookHealth(t *testing.T) {
 	}
 	if !strings.Contains(out, "broken_link") {
 		t.Fatalf("unexpected AuditBookHealth output: %s", out)
+	}
+}
+
+func TestPreflightRoleScope(t *testing.T) {
+	var writeProbeDryRun bool
+	var writeProbeSlug string
+	var compilerWriteProbeCalled bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		var req struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		switch auth {
+		case "Bearer scout-readonly":
+			switch req.Params.Name {
+			case "get_table_of_contents":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+			case "patch_chapter":
+				writeProbeDryRun, _ = req.Params.Arguments["dry_run"].(bool)
+				writeProbeSlug, _ = req.Params.Arguments["slug"].(string)
+				http.Error(w, "forbidden: missing scope write_chapters", http.StatusForbidden)
+			default:
+				http.Error(w, "unexpected tool", http.StatusBadRequest)
+			}
+		case "Bearer scout-overprivileged-ok":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}]}}`))
+		case "Bearer scout-overprivileged-notfound":
+			w.Header().Set("Content-Type", "application/json")
+			if req.Params.Name == "get_table_of_contents" {
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":13,"result":{"isError":true,"content":[{"type":"text","text":"chapter not found"}]}}`))
+		case "Bearer compiler-valid":
+			if req.Params.Name == "patch_chapter" {
+				compilerWriteProbeCalled = true
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+		default:
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Read-only Scout passes and sends dry_run=true on synthetic slug.
+	res := NewClient(srv.URL, "scout-readonly").PreflightRoleScope(context.Background(), "scout", true)
+	if !res.Configured || !res.ReadOK || !res.ReadOnlyEnforced || res.Overprivileged || res.Err != nil {
+		t.Fatalf("expected read-only scout pass, got %+v", res)
+	}
+	if !writeProbeDryRun || !strings.Contains(writeProbeSlug, "preflight") {
+		t.Fatalf("expected non-destructive dry_run probe on synthetic slug, got dry_run=%v slug=%q", writeProbeDryRun, writeProbeSlug)
+	}
+
+	// 2. Overly-privileged Scout (dry-run succeeds) is flagged.
+	res = NewClient(srv.URL, "scout-overprivileged-ok").PreflightRoleScope(context.Background(), "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || !res.Overprivileged || res.Err == nil {
+		t.Fatalf("expected overly-privileged scout warning, got %+v", res)
+	}
+
+	// 3. Overly-privileged Scout (reaches chapter-not-found past scope gate) is flagged.
+	res = NewClient(srv.URL, "scout-overprivileged-notfound").PreflightRoleScope(context.Background(), "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || !res.Overprivileged || res.Err == nil {
+		t.Fatalf("expected overly-privileged scout warning on non-permission error, got %+v", res)
+	}
+
+	// 4. Auth failure (401) is detected as read/auth failure, not read-only pass.
+	res = NewClient(srv.URL, "bad-token").PreflightRoleScope(context.Background(), "scout", true)
+	if res.ReadOK || res.ReadOnlyEnforced || res.Overprivileged || res.Err == nil {
+		t.Fatalf("expected auth failure, got %+v", res)
+	}
+
+	// 5. Compiler authenticates cleanly without triggering a write probe.
+	res = NewClient(srv.URL, "compiler-valid").PreflightRoleScope(context.Background(), "compiler", false)
+	if !res.Configured || !res.ReadOK || res.Overprivileged || res.Err != nil {
+		t.Fatalf("expected compiler auth pass, got %+v", res)
+	}
+	if compilerWriteProbeCalled {
+		t.Fatalf("compiler preflight must not invoke write probe")
+	}
+
+	// 6. Unconfigured client is a no-op.
+	res = NewClient("", "unused").PreflightRoleScope(context.Background(), "scout", true)
+	if res.Configured || res.Err != nil {
+		t.Fatalf("expected unconfigured no-op, got %+v", res)
+	}
+}
+
+func TestIsPermissionDeniedErrorRejectsNonAuthNeedles(t *testing.T) {
+	for _, msg := range []string{
+		"sqlite: attempt to write a readonly database",
+		"tool write_chapters failed: invalid payload",
+		"chapter not found",
+	} {
+		if IsPermissionDeniedError(errors.New(msg)) {
+			t.Fatalf("expected non-auth error %q not to match IsPermissionDeniedError", msg)
+		}
+	}
+	for _, msg := range []string{
+		"ghostbook mcp status 403: forbidden",
+		"missing scope: write_chapters",
+		"insufficient scope for patch_chapter",
+		"operation requires scope write_chapters",
+		"permission denied: read-only token",
+	} {
+		if !IsPermissionDeniedError(errors.New(msg)) {
+			t.Fatalf("expected auth denial %q to match IsPermissionDeniedError", msg)
+		}
+	}
+}
+
+func TestPreflightRoleScopeTransientAndCanceledWriteProbe(t *testing.T) {
+	probeStarted := make(chan struct{}, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		var req struct {
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Params.Name == "get_table_of_contents" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}}`))
+			return
+		}
+		switch auth {
+		case "Bearer scout-503":
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		case "Bearer scout-503-readonly":
+			http.Error(w, "read-only maintenance", http.StatusServiceUnavailable)
+		case "Bearer scout-slow":
+			select {
+			case probeStarted <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+		default:
+			http.Error(w, "unexpected", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Transient HTTP 503 during write probe -> Err set, NOT Overprivileged.
+	res := NewClient(srv.URL, "scout-503").PreflightRoleScope(context.Background(), "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || res.Overprivileged || res.Err == nil {
+		t.Fatalf("expected transient 503 error without Overprivileged, got %+v", res)
+	}
+
+	// 1b. Transient HTTP 503 with "read-only maintenance" body -> Err set, NOT ReadOnlyEnforced or Overprivileged.
+	res = NewClient(srv.URL, "scout-503-readonly").PreflightRoleScope(context.Background(), "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || res.Overprivileged || res.Err == nil {
+		t.Fatalf("expected transient 503 read-only maintenance error without ReadOnlyEnforced or Overprivileged, got %+v", res)
+	}
+
+	// 2. Context canceled during write probe -> Err set, NOT Overprivileged.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-probeStarted
+		cancel()
+	}()
+	res = NewClient(srv.URL, "scout-slow").PreflightRoleScope(cancelCtx, "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || res.Overprivileged || !errors.Is(res.Err, context.Canceled) {
+		t.Fatalf("expected context.Canceled error without Overprivileged, got %+v", res)
+	}
+
+	// 3. Context deadline exceeded during write probe -> Err set, NOT Overprivileged.
+	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer timeoutCancel()
+	res = NewClient(srv.URL, "scout-slow").PreflightRoleScope(timeoutCtx, "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || res.Overprivileged || !errors.Is(res.Err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded error without Overprivileged, got %+v", res)
 	}
 }

@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -461,6 +464,141 @@ func (c *Client) AuditBookHealth(ctx context.Context, maxFindings int) (string, 
 	return c.postMCP(ctx, payload)
 }
 
+// RolePreflightResult captures the outcome of a non-destructive GhostBook role-scope preflight check.
+type RolePreflightResult struct {
+	Role             string
+	Configured       bool
+	ReadOK           bool
+	ReadOnlyEnforced bool
+	Overprivileged   bool
+	Err              error
+}
+
+// DryRunWriteProbe invokes patch_chapter with dry_run=true against a synthetic non-existent slug
+// to verify write-scope enforcement with zero Git or SQLite mutation.
+func (c *Client) DryRunWriteProbe(ctx context.Context) error {
+	if c.baseURL == "" {
+		return nil
+	}
+	args := map[string]any{
+		"slug":           "__ghostteam_preflight_nonexistent_probe__",
+		"commit_message": "preflight scope check (dry-run)",
+		"old_text":       "__probe_old__",
+		"new_text":       "__probe_new__",
+		"dry_run":        true,
+	}
+	if c.authorName != "" {
+		args["author_name"] = c.authorName
+	}
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      13,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "patch_chapter",
+			"arguments": args,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = c.postMCP(ctx, payload)
+	return err
+}
+
+type mcpHTTPStatusError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *mcpHTTPStatusError) Error() string {
+	return fmt.Sprintf("ghostbook mcp status %d: %s", e.StatusCode, e.Body)
+}
+
+// IsPermissionDeniedError reports whether an error returned by GhostBook indicates
+// a scope or permission denial (e.g. HTTP 403 or MCP tool permission error).
+func IsPermissionDeniedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"status 403",
+		"forbidden",
+		"permission denied",
+		"insufficient scope",
+		"missing scope",
+		"requires scope",
+		"read-only",
+		"not permitted",
+		"access denied",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTransientProbeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var statusErr *mcpHTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode >= 500 || statusErr.StatusCode == http.StatusTooManyRequests
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
+// PreflightRoleScope verifies that a GhostBook client authenticates cleanly for read-only
+// get_table_of_contents and, when expectReadOnly is true, fails closed with permission denied
+// on a non-destructive dry-run write probe.
+func (c *Client) PreflightRoleScope(ctx context.Context, role string, expectReadOnly bool) RolePreflightResult {
+	res := RolePreflightResult{
+		Role:       role,
+		Configured: c != nil && strings.TrimSpace(c.baseURL) != "",
+	}
+	if !res.Configured {
+		return res
+	}
+	if _, err := c.TableOfContents(ctx); err != nil {
+		res.Err = fmt.Errorf("ghostbook %s read preflight failed: %w", role, err)
+		return res
+	}
+	res.ReadOK = true
+	if !expectReadOnly {
+		return res
+	}
+	probeErr := c.DryRunWriteProbe(ctx)
+	if probeErr != nil && isTransientProbeError(probeErr) {
+		res.Err = fmt.Errorf("ghostbook %s dry-run write probe failed: %w", role, probeErr)
+		return res
+	}
+	if probeErr != nil && IsPermissionDeniedError(probeErr) {
+		res.ReadOnlyEnforced = true
+		return res
+	}
+	res.Overprivileged = true
+	if probeErr != nil {
+		res.Err = fmt.Errorf("ghostbook %s dry-run write probe was not rejected with permission denied: %w", role, probeErr)
+	} else {
+		res.Err = fmt.Errorf("ghostbook %s dry-run write probe succeeded unexpectedly", role)
+	}
+	return res
+}
+
 func (c *Client) postMCPRaw(ctx context.Context, body []byte) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/mcp", bytes.NewReader(body))
 	if err != nil {
@@ -481,7 +619,10 @@ func (c *Client) postMCPRaw(ctx context.Context, body []byte) (string, error) {
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("ghostbook mcp status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return "", &mcpHTTPStatusError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(raw)),
+		}
 	}
 	return string(raw), nil
 }
