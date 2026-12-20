@@ -55,6 +55,7 @@ type Whitelist struct {
 	RawMediaRetentionDays         int                  `json:"raw_media_retention_days,omitempty"`
 	EditorialPersonaGateMode      string               `json:"editorial_persona_gate_mode,omitempty"`
 	SelfImproveRepos              []string             `json:"self_improve_repos,omitempty"`
+	ProductIntakeRepos            []string             `json:"product_intake_repos,omitempty"`
 	GitHubIssueRepos              []string             `json:"github_issue_repos,omitempty"`
 	GitHubIssuePollMinutes        int                  `json:"github_issue_poll_minutes,omitempty"`
 	GitHubIssueTriggerLabel       string               `json:"github_issue_trigger_label,omitempty"`
@@ -117,13 +118,15 @@ type PRPreviewConfig struct {
 // ReleaseWatchConfig configures read-only shadow soak telemetry, scrubbed shadow log inspection,
 // and production promotion readiness monitoring for a two-channel repository.
 type ReleaseWatchConfig struct {
-	Name                 string `json:"name"`
-	Repo                 string `json:"repo"`
-	TelemetryGCSURI      string `json:"telemetry_gcs_uri"`
-	ProdHealthURL        string `json:"prod_health_url,omitempty"`
-	MinSoakHours         int    `json:"min_soak_hours,omitempty"`
-	MaxRecentErrors      int    `json:"max_recent_errors,omitempty"`
-	AllowApprovalPromote bool   `json:"allow_approval_promote,omitempty"`
+	Name                  string `json:"name"`
+	Repo                  string `json:"repo"`
+	TelemetryGCSURI       string `json:"telemetry_gcs_uri"`
+	ProdHealthURL         string `json:"prod_health_url,omitempty"`
+	PreviewURL            string `json:"preview_url,omitempty"`
+	ReleaseAnnounceChatID int64  `json:"release_announce_chat_id,omitempty"`
+	MinSoakHours          int    `json:"min_soak_hours,omitempty"`
+	MaxRecentErrors       int    `json:"max_recent_errors,omitempty"`
+	AllowApprovalPromote  bool   `json:"allow_approval_promote,omitempty"`
 }
 
 // MonitoredService configures read-only health, telemetry, and optional Cloud Logging observability

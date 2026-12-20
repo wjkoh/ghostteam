@@ -197,7 +197,8 @@ func (o *Orchestrator) buildAgentToolsForCaller(readOnly bool, caller config.Use
 			},
 		})
 	}
-	if o.issueGitHub() != nil && len(o.allowedGitHubIssueRepos()) > 0 {
+	isAdminOrInternal := caller.TelegramID == 0 || caller.Tier == config.TierPilotAdmin
+	if isAdminOrInternal && o.issueGitHub() != nil && len(o.allowedGitHubIssueRepos()) > 0 {
 		tools = append(tools,
 			AgentToolSpec{
 				Name:        "list_github_issues",
@@ -225,7 +226,7 @@ func (o *Orchestrator) buildAgentToolsForCaller(readOnly bool, caller config.Use
 			},
 		)
 	}
-	if o.repoContentGitHub() != nil && len(o.allowedGitHubIssueRepos()) > 0 {
+	if isAdminOrInternal && o.repoContentGitHub() != nil && len(o.allowedGitHubIssueRepos()) > 0 {
 		tools = append(tools, AgentToolSpec{
 			Name:        "read_github_repo_file",
 			Description: "List a directory or read a text file from an allowlisted GitHub repository default branch to study real code structure before commenting or planning.",
@@ -236,6 +237,46 @@ func (o *Orchestrator) buildAgentToolsForCaller(readOnly bool, caller config.Use
 					"path": map[string]any{"type": "STRING", "description": "Directory or file path inside the repo; leave empty for repository root listing"},
 				},
 				"required": []string{"repo"},
+			},
+		})
+	}
+	if o.wl != nil && len(o.wl.ProductIntakeRepos) > 0 && caller.TelegramID > 0 && caller.Tier != config.TierNeverDM && caller.Tier != config.TierSponsorOnly {
+		tools = append(tools,
+			AgentToolSpec{
+				Name:        "propose_product_issue",
+				Description: "Queue a teammate feature request, UX polish idea, or bug report into pilot_admin's Approval Inbox before filing to the product backlog (never exposes source code or files without admin approval).",
+				Parameters: map[string]any{
+					"type": "OBJECT",
+					"properties": map[string]any{
+						"repo":        map[string]any{"type": "STRING", "description": "Optional allowlisted product repo slug; omit to use the default product repo"},
+						"title":       map[string]any{"type": "STRING", "description": "Concise, clear request title"},
+						"description": map[string]any{"type": "STRING", "description": "Structured user need, context, and expected behavior"},
+						"kind":        map[string]any{"type": "STRING", "enum": []string{"feature", "bug", "ux"}, "description": "Request category"},
+					},
+					"required": []string{"title", "description"},
+				},
+			},
+			AgentToolSpec{
+				Name:        "check_my_requests",
+				Description: "Check the live status of product requests and bug reports submitted by this teammate.",
+				Parameters:  map[string]any{"type": "OBJECT", "properties": map[string]any{}},
+			},
+		)
+	}
+	if caller.Tier == config.TierPilotAdmin {
+		tools = append(tools, AgentToolSpec{
+			Name:        "draft_release_announcement",
+			Description: "Queue an approval-gated group_post release update with a preview URL and a one-tap Telegram bot feedback deep link (never private GitHub issue links). Admin only.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"title":          map[string]any{"type": "STRING", "description": "Short release headline"},
+					"summary":        map[string]any{"type": "STRING", "description": "2-3 concise plain-language bullets of what shipped"},
+					"product_slug":   map[string]any{"type": "STRING", "description": "Product slug for deep link payload (default barbell-v0)"},
+					"preview_url":    map[string]any{"type": "STRING", "description": "Optional live preview URL override"},
+					"target_chat_id": map[string]any{"type": "INTEGER", "description": "Optional negative approval-gated group chat_id override"},
+				},
+				"required": []string{"title", "summary"},
 			},
 		})
 	}
@@ -852,6 +893,9 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		}, nil
 
 	case "list_github_issues":
+		if caller.TelegramID > 0 && caller.Tier != config.TierPilotAdmin {
+			return map[string]any{"error": "list_github_issues is restricted to pilot_admin"}, nil
+		}
 		gh := o.issueGitHub()
 		if gh == nil {
 			return map[string]any{"error": "github issue client not configured"}, nil
@@ -903,6 +947,9 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		return map[string]any{"issues": rows, "count": len(rows)}, nil
 
 	case "get_github_issue":
+		if caller.TelegramID > 0 && caller.Tier != config.TierPilotAdmin {
+			return map[string]any{"error": "get_github_issue is restricted to pilot_admin"}, nil
+		}
 		gh := o.issueGitHub()
 		if gh == nil {
 			return map[string]any{"error": "github issue client not configured"}, nil
@@ -964,6 +1011,9 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		}, nil
 
 	case "read_github_repo_file":
+		if caller.TelegramID > 0 && caller.Tier != config.TierPilotAdmin {
+			return map[string]any{"error": "read_github_repo_file is restricted to pilot_admin"}, nil
+		}
 		rc := o.repoContentGitHub()
 		if rc == nil {
 			return map[string]any{"error": "github repo content reader not configured"}, nil
@@ -994,6 +1044,15 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			"kind":    "file",
 			"content": truncateRunes(content.Content, 12000),
 		}, nil
+
+	case "propose_product_issue":
+		return o.execProposeProductIssueTool(ctx, caller, args)
+
+	case "check_my_requests":
+		return o.execCheckMyRequestsTool(ctx, caller)
+
+	case "draft_release_announcement":
+		return o.execDraftReleaseAnnouncementTool(ctx, caller, args)
 
 	case "check_release_readiness":
 		return o.execCheckReleaseReadinessTool(ctx, strArg("repo"), boolArg("include_logs"))
@@ -1056,7 +1115,7 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 	maxChars := o.directReplyLimit()
 	sysPrompt := fmt.Sprintf(
 		"You are GhostTeam, an autonomous internal AI agent team replying to a teammate in Telegram DM. "+
-			"Use your tools (search_book, read_chapter, get_table_of_contents, query_graph, list_recent_book_changes, list_open_gaps, list_pending_approvals, list_recent_meetings, list_private_notes, search_chat_history, search_web_brightdata, and any MCP tools) across multiple turns whenever needed to verify exact facts, compare chapters, check pending approvals, or inspect past group chats and recent meetings before answering. "+
+			"Use your tools (search_book, read_chapter, get_table_of_contents, query_graph, list_recent_book_changes, list_open_gaps, list_pending_approvals, list_recent_meetings, list_private_notes, search_chat_history, search_web_brightdata, propose_product_issue, check_my_requests, and any MCP tools) across multiple turns whenever needed to verify exact facts, compare chapters, check pending approvals, submit product feature or bug requests into admin review, or inspect past group chats and recent meetings before answering. "+
 			"Reply in the exact same language as the user's message. "+
 			"Apply Strunk & White prose standards across English and Korean: active voice, crisp 12-20 word sentences, omit needless words, natural honorifics with zero flattering fluff, ZERO inline parentheses (...), ZERO single quotes or scare quotes, ZERO em dashes (—), and ZERO middots (·) — use commas or natural conjunctions instead. "+
 			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+

@@ -177,13 +177,14 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 	}
 
 	if strings.HasPrefix(text, "/start") || strings.HasPrefix(text, "/help") {
-		welcome := fmt.Sprintf("Ready. Use /board for gaps, /snooze to pause 7d, or email %s.", o.wl.EmailAddress)
-		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
-			ChatID: user.TelegramID,
-			Kind:   policy.KindDirectReply,
-			Text:   truncateRunes(welcome, o.wl.MaxTelegramChars),
-		}, nil)
-		return err
+		payload := ""
+		if strings.HasPrefix(text, "/start") {
+			fields := strings.Fields(text)
+			if len(fields) >= 2 {
+				payload = fields[1]
+			}
+		}
+		return o.handleStartDeepLink(ctx, user, payload)
 	}
 
 	if strings.HasPrefix(text, "/board") {

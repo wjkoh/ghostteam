@@ -115,6 +115,20 @@ func (s *Store) UpdateApprovalDraft(ctx context.Context, id, body, metadataJSON 
 	return nil
 }
 
+// UpdateApprovalMetadata persists post-decision execution metadata (such as filed issue numbers)
+// without altering approval status.
+func (s *Store) UpdateApprovalMetadata(ctx context.Context, id, metadataJSON string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE approvals SET metadata_json=? WHERE id=?`, metadataJSON, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // UpdateApprovalTarget updates the target chat/user ID and optional metadata of a pending approval
 // (for example when pilot_admin selects a different target Telegram group before approving).
 func (s *Store) UpdateApprovalTarget(ctx context.Context, id string, targetUserID int64, metadataJSON string) error {
