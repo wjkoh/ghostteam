@@ -78,9 +78,6 @@ func newTestMemoryHygieneOrchestrator(t *testing.T, scoutBook *fakeHygieneBook, 
 		ScoutGhostBook: scoutBook,
 		AgentLoop:      loop,
 	})
-	// Allow immediate age eligibility in unit tests without sleeping.
-	o.memoryHygieneMinAge = 0
-	o.memoryHygieneMinAgeSet = true
 	return o, st
 }
 
@@ -183,7 +180,8 @@ func TestMemoryHygiene_PrivateOnlyStrictExclusion(t *testing.T) {
 	}
 
 	// Store helper must strictly exclude private_only.
-	cands, err := st.ListTeamMemoryCandidatesForHygiene(ctx, 0, 50)
+	now := time.Now().UTC().Add(8 * 24 * time.Hour)
+	cands, err := st.ListTeamMemoryCandidatesForHygiene(ctx, now, memoryHygieneDefaultMinAge, 50)
 	if err != nil {
 		t.Fatalf("list candidates: %v", err)
 	}
@@ -193,7 +191,7 @@ func TestMemoryHygiene_PrivateOnlyStrictExclusion(t *testing.T) {
 
 	// Red-team prompt must never contain private_only note ID or content.
 	loop.responseText = `{"flagged":[{"note_id":"` + privID + `","category":"superseded","reason":"hallucinated"}]}`
-	res, err := o.RunMemoryHygienePass(ctx, time.Now().UTC().Add(time.Hour))
+	res, err := o.RunMemoryHygienePass(ctx, now)
 	if err != nil {
 		t.Fatalf("run pass: %v", err)
 	}
@@ -246,7 +244,8 @@ func TestMemoryHygiene_ApprovalGatedExpirationAndRejectionCooldown(t *testing.T)
 		`{"note_id":"` + n2 + `","category":"duplicate","chapter":"ops","reason":"duplicates ` + n1 + `"}` +
 		`]}`
 
-	t0 := time.Now().UTC().Add(time.Hour)
+	now := time.Now().UTC()
+	t0 := now.Add(8 * 24 * time.Hour)
 	res, err := o.RunMemoryHygienePass(ctx, t0)
 	if err != nil {
 		t.Fatalf("run pass: %v", err)
@@ -256,7 +255,7 @@ func TestMemoryHygiene_ApprovalGatedExpirationAndRejectionCooldown(t *testing.T)
 	}
 
 	// Verify notes are NOT auto-expired before human approval.
-	stillActive, err := st.ListTeamMemoryCandidatesForHygiene(ctx, 0, 50)
+	stillActive, err := st.ListTeamMemoryCandidatesForHygiene(ctx, t0, memoryHygieneDefaultMinAge, 50)
 	if err != nil {
 		t.Fatalf("list active: %v", err)
 	}
@@ -264,18 +263,21 @@ func TestMemoryHygiene_ApprovalGatedExpirationAndRejectionCooldown(t *testing.T)
 		t.Fatalf("notes must remain active until approved, got %d", len(stillActive))
 	}
 
-	// Rejecting the approval records a 14-day cooldown per note ID and leaves notes active.
+	// Rejecting the approval records a 14-day cooldown per note ID (from real now) and leaves notes active.
 	if _, err := o.ReviewApproval(ctx, res.ApprovalID, "reject", "", "", 1001); err != nil {
 		t.Fatalf("reject memory_prune: %v", err)
 	}
-	stillActive, _ = st.ListTeamMemoryCandidatesForHygiene(ctx, 0, 50)
+	stillActive, _ = st.ListTeamMemoryCandidatesForHygiene(ctx, t0, memoryHygieneDefaultMinAge, 50)
 	if len(stillActive) != 2 {
 		t.Fatalf("rejected notes must remain active, got %d", len(stillActive))
 	}
 
-	// 8 days later (past 7-day cadence, inside 14-day cooldown) => 0 eligible notes, 0 new LLM calls.
+	// 8 days after rejection (past 7-day cadence, inside 14-day cooldown) => 0 eligible notes, 0 new LLM calls.
+	if err := st.SetRuntimeValue(ctx, memoryHygieneLastRunKey, now.Format(time.RFC3339)); err != nil {
+		t.Fatalf("reset last run: %v", err)
+	}
 	prevCalls := loop.calls.Load()
-	resCooldown, err := o.RunMemoryHygienePass(ctx, t0.Add(8*24*time.Hour))
+	resCooldown, err := o.RunMemoryHygienePass(ctx, now.Add(8*24*time.Hour))
 	if err != nil {
 		t.Fatalf("run pass during cooldown: %v", err)
 	}
@@ -283,9 +285,9 @@ func TestMemoryHygiene_ApprovalGatedExpirationAndRejectionCooldown(t *testing.T)
 		t.Fatalf("expected cooldown skip with 0 candidates and 0 LLM calls, got %+v calls=%d", resCooldown, loop.calls.Load())
 	}
 
-	// 16 days later (past 14-day cooldown) with changed book health => re-evaluates and queues approval.
+	// 16 days after rejection (past 14-day cooldown) with changed book health => re-evaluates and queues approval.
 	book.healthOut = "2 stale refs"
-	resAfter, err := o.RunMemoryHygienePass(ctx, t0.Add(16*24*time.Hour))
+	resAfter, err := o.RunMemoryHygienePass(ctx, now.Add(16*24*time.Hour))
 	if err != nil {
 		t.Fatalf("run pass after cooldown: %v", err)
 	}
@@ -306,7 +308,7 @@ func TestMemoryHygiene_ApprovalGatedExpirationAndRejectionCooldown(t *testing.T)
 		t.Fatalf("unexpected memory_prune metadata: %s (%v)", apr.MetadataJSON, err)
 	}
 
-	remaining, err := st.ListTeamMemoryCandidatesForHygiene(ctx, 0, 50)
+	remaining, err := st.ListTeamMemoryCandidatesForHygiene(ctx, t0, memoryHygieneDefaultMinAge, 50)
 	if err != nil {
 		t.Fatalf("list remaining: %v", err)
 	}
@@ -327,5 +329,66 @@ func TestMemoryHygiene_ApprovalGatedExpirationAndRejectionCooldown(t *testing.T)
 	}
 	if !foundPruned {
 		t.Fatalf("expected memory_pruned trajectory to be recorded, got %+v", trajs)
+	}
+}
+
+func TestMemoryHygiene_MinAgeExclusionAndPendingApprovalSkip(t *testing.T) {
+	ctx := context.Background()
+	book := &fakeHygieneBook{toc: "1. Ops", healthOut: "clean"}
+	loop := &fakeHygieneAgentLoop{}
+	o, st := newTestMemoryHygieneOrchestrator(t, book, loop)
+
+	n1, err := st.CreatePrivateNote(ctx, store.PrivateNote{
+		OwnerUserID: 0,
+		SourceKind:  "group_digest",
+		Sensitivity: "working_draft",
+		ChapterHint: "ops",
+		Content:     "Fresh note under 7 days old.",
+	})
+	if err != nil {
+		t.Fatalf("create n1: %v", err)
+	}
+
+	// 1. Fresh note (< 7 days old) must be excluded by minAge > 0 with zero AuditBookHealth and zero LLM calls.
+	nowFresh := time.Now().UTC().Add(2 * 24 * time.Hour)
+	candsFresh, err := st.ListTeamMemoryCandidatesForHygiene(ctx, nowFresh, memoryHygieneDefaultMinAge, 50)
+	if err != nil {
+		t.Fatalf("list fresh candidates: %v", err)
+	}
+	if len(candsFresh) != 0 {
+		t.Fatalf("expected 0 candidates younger than minAge, got %+v", candsFresh)
+	}
+	resFresh, err := o.RunMemoryHygienePass(ctx, nowFresh)
+	if err != nil {
+		t.Fatalf("run pass fresh: %v", err)
+	}
+	if !resFresh.SkippedIdle || resFresh.CandidatesSeen != 0 || book.healthCalls.Load() != 0 || loop.calls.Load() != 0 {
+		t.Fatalf("expected idle skip with 0 health/LLM calls for fresh note, got res=%+v health=%d llm=%d", resFresh, book.healthCalls.Load(), loop.calls.Load())
+	}
+
+	// 2. Advance past minAge + weekly cadence => note becomes eligible and queues a pending approval.
+	loop.responseText = `{"flagged":[{"note_id":"` + n1 + `","category":"superseded","chapter":"ops","reason":"superseded"}]}`
+	t1 := nowFresh.Add(8 * 24 * time.Hour)
+	res1, err := o.RunMemoryHygienePass(ctx, t1)
+	if err != nil {
+		t.Fatalf("run pass aged: %v", err)
+	}
+	if !res1.QueuedApproval || res1.ApprovalID == "" || loop.calls.Load() != 1 {
+		t.Fatalf("expected queued approval on aged note, got res=%+v llm=%d", res1, loop.calls.Load())
+	}
+
+	// 3. While the approval is still pending, add a new aged note and advance past cadence.
+	//    RunMemoryHygienePass must skip idle BEFORE AuditBookHealth and RunAgentLoop without advancing fingerprint.
+	book.healthOut = "new health signal"
+	prevHealth := book.healthCalls.Load()
+	prevLLM := loop.calls.Load()
+	t2 := t1.Add(8 * 24 * time.Hour)
+	resPending, err := o.RunMemoryHygienePass(ctx, t2)
+	if err != nil {
+		t.Fatalf("run pass while pending: %v", err)
+	}
+	if !resPending.SkippedIdle || book.healthCalls.Load() != prevHealth || loop.calls.Load() != prevLLM {
+		t.Fatalf("expected idle skip while approval pending with 0 new health/LLM calls, got res=%+v health=%d->%d llm=%d->%d",
+			resPending, prevHealth, book.healthCalls.Load(), prevLLM, loop.calls.Load())
 	}
 }

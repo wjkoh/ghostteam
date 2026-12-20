@@ -53,26 +53,12 @@ type MemoryPruneMeta struct {
 	BookHealthSummary string               `json:"book_health_summary,omitempty"`
 }
 
-func (o *Orchestrator) memoryHygieneCadence() time.Duration {
-	if o != nil && o.memoryHygieneInterval > 0 {
-		return o.memoryHygieneInterval
-	}
-	return memoryHygieneDefaultInterval
-}
-
-func (o *Orchestrator) memoryHygieneNoteMinAge() time.Duration {
-	if o != nil && o.memoryHygieneMinAge >= 0 && o.memoryHygieneMinAgeSet {
-		return o.memoryHygieneMinAge
-	}
-	return memoryHygieneDefaultMinAge
-}
-
 // RunMemoryHygienePass runs a bounded weekly, strictly change-triggered red-team audit of
 // team-visible working-memory notes against current Master Book chapters and GhostBook's
 // read-only audit_book_health output. It exits immediately with $0.00 LLM spend when paused,
-// within the cadence window, or when the deterministic signal fingerprint is unchanged.
-// Flagged notes are never auto-deleted; they are queued as one bundled memory_prune card
-// in the Approval Inbox.
+// within the cadence window, while a memory_prune card is pending, or when the deterministic
+// signal fingerprint is unchanged. Flagged notes are never auto-deleted; they are queued as
+// one bundled memory_prune card in the Approval Inbox.
 func (o *Orchestrator) RunMemoryHygienePass(ctx context.Context, now time.Time) (MemoryHygieneResult, error) {
 	var res MemoryHygieneResult
 	if o == nil || o.store == nil {
@@ -89,18 +75,27 @@ func (o *Orchestrator) RunMemoryHygienePass(ctx context.Context, now time.Time) 
 	}
 
 	// 1. Bounded weekly cadence gate (zero LLM spend inside window).
-	interval := o.memoryHygieneCadence()
 	if rawLast, ok, err := o.store.GetRuntimeValue(ctx, memoryHygieneLastRunKey); err == nil && ok && strings.TrimSpace(rawLast) != "" {
 		if lastRun, pErr := time.Parse(time.RFC3339, strings.TrimSpace(rawLast)); pErr == nil {
-			if now.Sub(lastRun) < interval {
+			if now.Sub(lastRun) < memoryHygieneDefaultInterval {
 				res.SkippedIdle = true
 				return res, nil
 			}
 		}
 	}
 
-	// 2. Fetch ONLY team-visible working_draft and candidate_for_book notes older than minAge.
-	rawCandidates, err := o.store.ListTeamMemoryCandidatesForHygiene(ctx, o.memoryHygieneNoteMinAge(), memoryHygieneMaxCandidates)
+	// 2. Skip with zero LLM/HTTP spend while a memory_prune card is awaiting review so new findings are never dropped.
+	hasPending, err := o.store.HasPendingApprovalForTicket(ctx, "memory_prune", memoryHygieneTicketID)
+	if err != nil {
+		return res, err
+	}
+	if hasPending {
+		res.SkippedIdle = true
+		return res, nil
+	}
+
+	// 3. Fetch ONLY team-visible working_draft and candidate_for_book notes older than minAge.
+	rawCandidates, err := o.store.ListTeamMemoryCandidatesForHygiene(ctx, now, memoryHygieneDefaultMinAge, memoryHygieneMaxCandidates)
 	if err != nil {
 		return res, err
 	}
@@ -120,7 +115,14 @@ func (o *Orchestrator) RunMemoryHygienePass(ctx context.Context, now time.Time) 
 	}
 	res.CandidatesSeen = len(eligible)
 
-	// 3. Invoke GhostBook read-only audit_book_health via the read-only Scout client where configured.
+	// 4. Zero eligible notes => zero HTTP and zero LLM spend.
+	if len(eligible) == 0 {
+		_ = o.store.SetRuntimeValue(ctx, memoryHygieneLastRunKey, now.UTC().Format(time.RFC3339))
+		res.SkippedIdle = true
+		return res, nil
+	}
+
+	// 5. Invoke GhostBook read-only audit_book_health via the read-only Scout client where configured.
 	var bookHealth string
 	if book := o.bookForScout(); book != nil {
 		if auditor, ok := book.(ghostbook.BookHealthAuditor); ok {
@@ -133,14 +135,7 @@ func (o *Orchestrator) RunMemoryHygienePass(ctx context.Context, now time.Time) 
 	}
 	res.BookHealthRaw = bookHealth
 
-	// 4. Zero eligible notes => zero LLM spend.
-	if len(eligible) == 0 {
-		_ = o.store.SetRuntimeValue(ctx, memoryHygieneLastRunKey, now.UTC().Format(time.RFC3339))
-		res.SkippedIdle = true
-		return res, nil
-	}
-
-	// 5. Deterministic fingerprint gate over eligible note IDs/updated_at + AuditBookHealth output.
+	// 6. Deterministic fingerprint gate over eligible note IDs/updated_at + AuditBookHealth output.
 	fp := computeMemoryHygieneFingerprint(eligible, bookHealth)
 	if prevFP, ok, err := o.store.GetRuntimeValue(ctx, memoryHygieneSignalFPKey); err == nil && ok && prevFP == fp {
 		_ = o.store.SetRuntimeValue(ctx, memoryHygieneLastRunKey, now.UTC().Format(time.RFC3339))
@@ -217,11 +212,6 @@ func (o *Orchestrator) RunMemoryHygienePass(ctx context.Context, now time.Time) 
 	findings := parseMemoryHygieneFindings(loopRes.Text, eligibleByID)
 	res.FlaggedCount = len(findings)
 	if len(findings) == 0 {
-		return res, nil
-	}
-
-	// Avoid queueing duplicate pending memory_prune cards.
-	if hasPending, _ := o.store.HasPendingApprovalForTicket(ctx, "memory_prune", memoryHygieneTicketID); hasPending {
 		return res, nil
 	}
 
@@ -305,7 +295,9 @@ func (o *Orchestrator) completeMemoryPruneApproval(ctx context.Context, apr stor
 		if id == "" {
 			continue
 		}
-		_ = o.store.SetRuntimeValue(ctx, memoryHygieneCooldownPrefix+id, expiry)
+		if err := o.store.SetRuntimeValue(ctx, memoryHygieneCooldownPrefix+id, expiry); err != nil {
+			return fmt.Errorf("record memory_prune cooldown for %s: %w", id, err)
+		}
 	}
 	return nil
 }

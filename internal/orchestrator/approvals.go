@@ -310,7 +310,7 @@ func (o *Orchestrator) ReviewOutreachApprovalWithMention(ctx context.Context, ap
 		}
 	case apr.Kind == "memory_prune":
 		if err := o.completeMemoryPruneApproval(ctx, apr, status, actorID); err != nil {
-			return apr, err
+			return rollbackPending(err)
 		}
 	}
 	return apr, nil

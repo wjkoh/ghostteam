@@ -71,15 +71,18 @@ func (s *Store) ListPrivateNotesForUser(ctx context.Context, ownerUserID int64, 
 }
 
 // ListTeamMemoryCandidatesForHygiene returns ONLY team-visible working_draft and candidate_for_book
-// notes older than minAge, strictly excluding private_only, expired, and promoted notes.
-func (s *Store) ListTeamMemoryCandidatesForHygiene(ctx context.Context, minAge time.Duration, limit int) ([]PrivateNote, error) {
+// notes older than minAge relative to now, strictly excluding private_only, expired, and promoted notes.
+func (s *Store) ListTeamMemoryCandidatesForHygiene(ctx context.Context, now time.Time, minAge time.Duration, limit int) ([]PrivateNote, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	if minAge < 0 {
 		minAge = 0
 	}
-	cutoff := time.Now().UTC().Add(-minAge).Format(time.RFC3339)
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	cutoff := now.UTC().Add(-minAge).Format(time.RFC3339)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, owner_user_id, source_kind, source_ref, sensitivity, chapter_hint, content, created_at, updated_at
 		FROM private_notes
