@@ -382,6 +382,8 @@ func TestPreflightRoleScopeTransientAndCanceledWriteProbe(t *testing.T) {
 		switch auth {
 		case "Bearer scout-503":
 			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+		case "Bearer scout-503-readonly":
+			http.Error(w, "read-only maintenance", http.StatusServiceUnavailable)
 		case "Bearer scout-slow":
 			select {
 			case probeStarted <- struct{}{}:
@@ -398,6 +400,12 @@ func TestPreflightRoleScopeTransientAndCanceledWriteProbe(t *testing.T) {
 	res := NewClient(srv.URL, "scout-503").PreflightRoleScope(context.Background(), "scout", true)
 	if !res.ReadOK || res.ReadOnlyEnforced || res.Overprivileged || res.Err == nil {
 		t.Fatalf("expected transient 503 error without Overprivileged, got %+v", res)
+	}
+
+	// 1b. Transient HTTP 503 with "read-only maintenance" body -> Err set, NOT ReadOnlyEnforced or Overprivileged.
+	res = NewClient(srv.URL, "scout-503-readonly").PreflightRoleScope(context.Background(), "scout", true)
+	if !res.ReadOK || res.ReadOnlyEnforced || res.Overprivileged || res.Err == nil {
+		t.Fatalf("expected transient 503 read-only maintenance error without ReadOnlyEnforced or Overprivileged, got %+v", res)
 	}
 
 	// 2. Context canceled during write probe -> Err set, NOT Overprivileged.

@@ -582,12 +582,12 @@ func (c *Client) PreflightRoleScope(ctx context.Context, role string, expectRead
 		return res
 	}
 	probeErr := c.DryRunWriteProbe(ctx)
-	if probeErr != nil && IsPermissionDeniedError(probeErr) {
-		res.ReadOnlyEnforced = true
-		return res
-	}
 	if probeErr != nil && isTransientProbeError(probeErr) {
 		res.Err = fmt.Errorf("ghostbook %s dry-run write probe failed: %w", role, probeErr)
+		return res
+	}
+	if probeErr != nil && IsPermissionDeniedError(probeErr) {
+		res.ReadOnlyEnforced = true
 		return res
 	}
 	res.Overprivileged = true
