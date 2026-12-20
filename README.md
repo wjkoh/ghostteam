@@ -40,6 +40,32 @@ docker compose up --build
 
 Verify health at http://127.0.0.1:8090/healthz and readiness at http://127.0.0.1:8090/readyz.
 
+## Web Approval Inbox & Control Plane
+
+GhostTeam includes an optional web Control Plane and Approval Inbox served at `/` when `DASHBOARD_TOKEN` is configured. When `DASHBOARD_TOKEN` is unset, all dashboard routes fail closed with `404`. Opening `/?token=<DASHBOARD_TOKEN>` exchanges the magic link for an `HttpOnly` session cookie (`ghostteam_admin`) and redirects to `/`.
+
+- **Pending Approval Cards:** Review queued Telegram group posts, proactive DMs, opinion reconciliations, and autonomous PR summaries with a live Telegram HTML preview, inline editing or AI regeneration (`Regenerate with AI`), approve/reject actions with feedback, and a top-bar `Pause Outbound` / `Resume Agent` toggle.
+- **Autonomous Pipeline & Spend (Read-Only Ops Strip):** Surfaces live SQLite-backed operational telemetry directly above the approval queue:
+  - **LLM Spend (Today / 7d):** Cumulative USD spend and call counts for today and the trailing 7 days.
+  - **PR Review Gate:** Active PR count in the autonomous review gate alongside peak per-PR spend against the `$2.00` cap.
+  - **External Issue Cap:** Daily UTC auto-dispatched external GitHub issue usage against the configured daily cap (default `2`).
+  - **Golden Eval Tasks:** Count of verified golden evaluation tasks recorded in SQLite.
+
+![GhostTeam Approval Inbox desktop view showing the Autonomous Pipeline & Spend ops strip](docs/screenshots/approval-inbox-desktop.png)
+
+<details>
+<summary>Mobile viewport (390×844)</summary>
+
+![GhostTeam Approval Inbox mobile view showing the Autonomous Pipeline & Spend ops strip](docs/screenshots/approval-inbox-mobile.png)
+
+</details>
+
+Contributors can reproduce the headless Chromium visual QA audit and regenerate screenshots locally against synthetic fixtures:
+
+```bash
+VISUAL_QA_OUT=./tmp-visual-qa go test -v ./internal/web -run TestDashboardVisualQAHeadlessChrome
+```
+
 ## Production Secret Management
 
 Keep your production `whitelist.json` and encrypted secrets in a **separate private ops repository**, never in a public GhostTeam fork.

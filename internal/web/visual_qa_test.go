@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
@@ -159,6 +160,33 @@ func TestDashboardVisualQAHeadlessChrome(t *testing.T) {
 		AfterText:  "messages=4 speakers=2 auto_patched=1 queued=0",
 		Decision:   "digested",
 	})
+
+	// Seed synthetic SQLite metrics for the read-only Autonomous Pipeline & Spend ops strip.
+	nowUTC := time.Now().UTC()
+	_ = st.RecordLLMUsage(ctx, nowUTC, "generate", "gemini-4-neon", 180_000, 18_000, 6_000, true)
+	_ = st.RecordLLMUsage(ctx, nowUTC, "decide", "gemini-decision-2", 95_000, 4_200, 0, true)
+	_ = st.RecordLLMUsage(ctx, nowUTC.AddDate(0, 0, -1), "generate", "gemini-4-neon", 320_000, 28_000, 9_500, true)
+	_ = st.RecordLLMUsage(ctx, nowUTC.AddDate(0, 0, -3), "review", "gemini-4-neon", 260_000, 22_000, 7_000, true)
+	_ = st.SetRuntimeValue(ctx, prReviewGateQueueRuntimeKey, `[{"pr_number":14,"estimated_spend_usd":0.58},{"pr_number":17,"estimated_spend_usd":1.24}]`)
+	_ = st.SetRuntimeValue(ctx, githubIssueExternalDayPrefix+nowUTC.Format("2006-01-02"), "1")
+	for _, tc := range []struct {
+		id       string
+		category string
+		instr    string
+	}{
+		{id: "eval-acme-1", category: "pr_merge", instr: "Add direct wire validation banner to acme/service-api"},
+		{id: "eval-acme-2", category: "doc_audit", instr: "Reconcile Chapter 4 custody wording for acme-product-pilot"},
+		{id: "eval-acme-3", category: "issue_triage", instr: "Triage external issue and enforce daily auto-dispatch cap"},
+	} {
+		_ = st.UpsertGoldenEvalTask(ctx, store.GoldenEvalTask{
+			TaskID:           tc.id,
+			Category:         tc.category,
+			Instruction:      tc.instr,
+			ReferenceOutcome: "Passed blind review quorum",
+			BaselineModel:    "gemini-4-neon",
+			CreatedAt:        nowUTC,
+		})
+	}
 
 	dash := NewDashboard("visual-qa-token", wl, st, orch)
 	col := telemetry.NewCollector()
