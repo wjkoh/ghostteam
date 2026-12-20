@@ -117,12 +117,13 @@ type PRPreviewConfig struct {
 // ReleaseWatchConfig configures read-only shadow soak telemetry, scrubbed shadow log inspection,
 // and production promotion readiness monitoring for a two-channel repository.
 type ReleaseWatchConfig struct {
-	Name            string `json:"name"`
-	Repo            string `json:"repo"`
-	TelemetryGCSURI string `json:"telemetry_gcs_uri"`
-	ProdHealthURL   string `json:"prod_health_url,omitempty"`
-	MinSoakHours    int    `json:"min_soak_hours,omitempty"`
-	MaxRecentErrors int    `json:"max_recent_errors,omitempty"`
+	Name                 string `json:"name"`
+	Repo                 string `json:"repo"`
+	TelemetryGCSURI      string `json:"telemetry_gcs_uri"`
+	ProdHealthURL        string `json:"prod_health_url,omitempty"`
+	MinSoakHours         int    `json:"min_soak_hours,omitempty"`
+	MaxRecentErrors      int    `json:"max_recent_errors,omitempty"`
+	AllowApprovalPromote bool   `json:"allow_approval_promote,omitempty"`
 }
 
 // MonitoredService configures read-only health, telemetry, and optional Cloud Logging observability

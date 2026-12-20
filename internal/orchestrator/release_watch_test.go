@@ -148,3 +148,159 @@ func TestReleaseReadinessWatcherPromotionAndAnomalyAlerts(t *testing.T) {
 		t.Fatalf("expected 2 log_tail lines when include_logs=true, got %d", len(reports[0].LogTail))
 	}
 }
+
+type stubWorkflowDispatcher struct {
+	PRGitHubClient
+	calls []struct {
+		owner, repo, workflow, ref string
+		inputs                     map[string]string
+	}
+}
+
+func (s *stubWorkflowDispatcher) DispatchWorkflow(_ context.Context, owner, repo, workflowFile, ref string, inputs map[string]string) error {
+	s.calls = append(s.calls, struct {
+		owner, repo, workflow, ref string
+		inputs                     map[string]string
+	}{owner, repo, workflowFile, ref, inputs})
+	return nil
+}
+
+func TestReleaseWatchApprovalPromoteAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+	var shadowPayload shadowTelemetryPayload
+	shadowPayload.App = "acme-web"
+	shadowPayload.Channel = "dev"
+	shadowPayload.Service = "acme-web-dev.service"
+	shadowPayload.CollectedAtUTC = "2026-12-20T19:00:00Z"
+	shadowPayload.HealthReachable = true
+	shadowPayload.GitRevision = "da7c8f13"
+	shadowPayload.DeployedRelease.SHA = "da7c8f13658d6e6b08bd7bfabf4fec89fe7b0a4d"
+	shadowPayload.Health = map[string]any{
+		"status":        "ready",
+		"sqlite_wal_ok": true,
+	}
+	shadowPayload.Systemd.ActiveState = "active"
+	shadowPayload.Systemd.UptimeSeconds = 3 * 3600
+
+	prodHealth := map[string]any{
+		"status":        "ready",
+		"build_version": "v0.1.0",
+		"git_revision":  "1a7d95f",
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/storage/v1/b/test-bucket/o/"):
+			_ = json.NewEncoder(w).Encode(shadowPayload)
+		case r.URL.Path == "/prod/readyz":
+			_ = json.NewEncoder(w).Encode(prodHealth)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.ReleaseWatches = []config.ReleaseWatchConfig{
+		{
+			Name:                 "Acme Web",
+			Repo:                 "acme/web",
+			TelemetryGCSURI:      "gs://test-bucket/acme-web/telemetry/dev-latest.json",
+			ProdHealthURL:        srv.URL + "/prod/readyz",
+			MinSoakHours:         2,
+			MaxRecentErrors:      0,
+			AllowApprovalPromote: true,
+		},
+		{
+			Name:                 "Acme Trading",
+			Repo:                 "acme/trading",
+			TelemetryGCSURI:      "gs://test-bucket/acme-trading/telemetry/shadow-latest.json",
+			ProdHealthURL:        srv.URL + "/prod/readyz",
+			MinSoakHours:         24,
+			MaxRecentErrors:      0,
+			AllowApprovalPromote: false,
+		},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "promote.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	disp := &stubWorkflowDispatcher{}
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  tg,
+		PRGitHub:  disp,
+	})
+	orch.releaseWatchTokens = stubTokenSource{tok: "test-gcp-token"}
+	orch.releaseWatchHTTP = srv.Client()
+	orch.releaseWatchGCSBaseURL = srv.URL
+
+	t0 := time.Date(2026, 12, 20, 19, 0, 0, 0, time.UTC)
+	n, err := orch.RunReleaseReadinessSweep(ctx, t0)
+	if err != nil || n != 1 {
+		t.Fatalf("expected 1 promote_release card queued, got n=%d err=%v", n, err)
+	}
+	pending, err := st.ListApprovals(ctx, "pending", 10)
+	if err != nil || len(pending) != 1 || pending[0].Kind != "promote_release" {
+		t.Fatalf("expected 1 pending promote_release approval, got %+v err=%v", pending, err)
+	}
+
+	// Approving the allowlisted opt-in repo dispatches promote-prod.yml with bumped tag + exact source_sha.
+	admins := wl.AdminUsers()
+	if _, err := orch.ReviewApproval(ctx, pending[0].ID, "approve", "", "", admins[0].TelegramID); err != nil {
+		t.Fatalf("approve promote_release: %v", err)
+	}
+	if len(disp.calls) != 1 {
+		t.Fatalf("expected 1 workflow dispatch, got %d", len(disp.calls))
+	}
+	got := disp.calls[0]
+	if got.owner != "acme" || got.repo != "web" || got.workflow != "promote-prod.yml" || got.ref != "main" {
+		t.Fatalf("unexpected dispatch target: %+v", got)
+	}
+	if got.inputs["version_tag"] != "v0.1.1" || got.inputs["source_sha"] != "da7c8f13658d6e6b08bd7bfabf4fec89fe7b0a4d" {
+		t.Fatalf("unexpected dispatch inputs: %+v", got.inputs)
+	}
+
+	// Fail-closed: a repo without allow_approval_promote must NEVER dispatch even if an approval row exists.
+	badMeta, _ := json.Marshal(PromoteReleaseMeta{
+		Name:           "Acme Trading",
+		Repo:           "acme/trading",
+		ShadowRevision: "da7c8f13",
+		VersionTag:     "v0.1.1",
+	})
+	badID, err := st.CreateApproval(ctx, store.Approval{
+		Kind:         "promote_release",
+		TargetUserID: admins[0].TelegramID,
+		TicketID:     "acme/trading@da7c8f13",
+		Body:         "forged promote",
+		MetadataJSON: string(badMeta),
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+	if _, err := orch.ReviewApproval(ctx, badID, "approve", "", "", admins[0].TelegramID); err == nil {
+		t.Fatalf("expected fail-closed error for repo with allow_approval_promote=false")
+	}
+	if len(disp.calls) != 1 {
+		t.Fatalf("expected no additional workflow dispatch on forbidden repo, got %d", len(disp.calls))
+	}
+
+	// Prefix SHA match check: 7-char vs 8-char matching prefix reports AheadOfProd=false.
+	prodHealth["git_revision"] = "da7c8f1"
+	rep := orch.inspectReleaseWatch(ctx, wl.ReleaseWatches[0], false)
+	if rep.AheadOfProd {
+		t.Fatalf("expected AheadOfProd=false when prod 7-char rev matches shadow 8-char rev")
+	}
+}

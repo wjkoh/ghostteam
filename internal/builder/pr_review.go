@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -575,4 +576,34 @@ func (c *PRReviewClient) do(ctx context.Context, method, endpoint, accept string
 		return resp.StatusCode, nil, err
 	}
 	return resp.StatusCode, raw, nil
+}
+
+// DispatchWorkflow triggers a GitHub Actions workflow_dispatch event on an allowlisted repository.
+func (c *PRReviewClient) DispatchWorkflow(ctx context.Context, owner, repo, workflowFile, ref string, inputs map[string]string) error {
+	if !c.Enabled() {
+		return ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	workflowFile = strings.TrimSpace(workflowFile)
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		ref = "main"
+	}
+	if owner == "" || repo == "" || workflowFile == "" {
+		return fmt.Errorf("invalid workflow dispatch target %s/%s:%s", owner, repo, workflowFile)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/actions/workflows/%s/dispatches", c.apiBase, owner, repo, url.PathEscape(workflowFile))
+	payload := map[string]any{
+		"ref":    ref,
+		"inputs": inputs,
+	}
+	status, raw, err := c.do(ctx, http.MethodPost, endpoint, "application/vnd.github+json", payload, 16<<10)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("github workflow_dispatch %s/%s/%s HTTP %d: %s", owner, repo, workflowFile, status, strings.TrimSpace(string(raw)))
+	}
+	return nil
 }

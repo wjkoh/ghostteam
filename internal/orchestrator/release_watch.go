@@ -3,17 +3,20 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/policy"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
 const (
@@ -63,29 +66,47 @@ type shadowTelemetryPayload struct {
 
 // ReleaseReadinessReport summarizes read-only shadow telemetry and prod health for a managed repository.
 type ReleaseReadinessReport struct {
-	Name            string         `json:"name"`
-	Repo            string         `json:"repo"`
-	ShadowRevision  string         `json:"shadow_revision"`
-	ShadowVersion   string         `json:"shadow_version,omitempty"`
-	ProdRevision    string         `json:"prod_revision,omitempty"`
-	ProdStatus      string         `json:"prod_status,omitempty"`
-	ProdUptimeHours float64        `json:"prod_uptime_hours,omitempty"`
-	ShadowHealthy   bool           `json:"shadow_healthy"`
-	ShadowActive    string         `json:"shadow_active_state"`
-	SoakHours       float64        `json:"soak_hours"`
-	MinSoakHours    int            `json:"min_soak_hours"`
-	Restarts        int            `json:"restarts"`
-	WarnLines       int            `json:"warn_lines"`
-	ErrorLines      int            `json:"error_lines"`
-	RecentErrors    []string       `json:"recent_errors,omitempty"`
-	AheadOfProd     bool           `json:"ahead_of_prod"`
-	ReadyToPromote  bool           `json:"ready_to_promote"`
-	Reason          string         `json:"reason"`
-	CollectedAtUTC  string         `json:"collected_at_utc,omitempty"`
-	PromoteURL      string         `json:"promote_url,omitempty"`
-	ShadowHealth    map[string]any `json:"shadow_health,omitempty"`
-	LogTail         []string       `json:"log_tail,omitempty"`
-	Error           string         `json:"error,omitempty"`
+	Name             string         `json:"name"`
+	Repo             string         `json:"repo"`
+	ShadowRevision   string         `json:"shadow_revision"`
+	ShadowSHA        string         `json:"shadow_sha,omitempty"`
+	ShadowVersion    string         `json:"shadow_version,omitempty"`
+	ProdRevision     string         `json:"prod_revision,omitempty"`
+	ProdBuildVersion string         `json:"prod_build_version,omitempty"`
+	ProdStatus       string         `json:"prod_status,omitempty"`
+	ProdUptimeHours  float64        `json:"prod_uptime_hours,omitempty"`
+	ShadowHealthy    bool           `json:"shadow_healthy"`
+	ShadowActive     string         `json:"shadow_active_state"`
+	SoakHours        float64        `json:"soak_hours"`
+	MinSoakHours     int            `json:"min_soak_hours"`
+	Restarts         int            `json:"restarts"`
+	WarnLines        int            `json:"warn_lines"`
+	ErrorLines       int            `json:"error_lines"`
+	RecentErrors     []string       `json:"recent_errors,omitempty"`
+	AheadOfProd      bool           `json:"ahead_of_prod"`
+	ReadyToPromote   bool           `json:"ready_to_promote"`
+	Reason           string         `json:"reason"`
+	CollectedAtUTC   string         `json:"collected_at_utc,omitempty"`
+	PromoteURL       string         `json:"promote_url,omitempty"`
+	ShadowHealth     map[string]any `json:"shadow_health,omitempty"`
+	LogTail          []string       `json:"log_tail,omitempty"`
+	Error            string         `json:"error,omitempty"`
+}
+
+// PromoteReleaseMeta holds structured metadata for an approval-gated promote-prod.yml dispatch.
+type PromoteReleaseMeta struct {
+	Name           string  `json:"name"`
+	Repo           string  `json:"repo"`
+	ShadowRevision string  `json:"shadow_revision"`
+	ShadowSHA      string  `json:"shadow_sha,omitempty"`
+	ProdRevision   string  `json:"prod_revision,omitempty"`
+	VersionTag     string  `json:"version_tag"`
+	SoakHours      float64 `json:"soak_hours"`
+	PromoteURL     string  `json:"promote_url,omitempty"`
+}
+
+type workflowDispatcher interface {
+	DispatchWorkflow(ctx context.Context, owner, repo, workflowFile, ref string, inputs map[string]string) error
 }
 
 func (o *Orchestrator) releaseWatchTokenProvider() gcpauth.TokenSource {
@@ -257,6 +278,7 @@ func (o *Orchestrator) inspectReleaseWatch(ctx context.Context, w config.Release
 		}
 	}
 	rep.ShadowRevision = shadowRev
+	rep.ShadowSHA = strings.TrimSpace(shadow.DeployedRelease.SHA)
 	rep.ShadowVersion = strings.TrimSpace(shadow.DeployedRelease.Version)
 	rep.ShadowActive = strings.TrimSpace(shadow.Systemd.ActiveState)
 	rep.SoakHours = float64(shadow.Systemd.UptimeSeconds) / 3600.0
@@ -280,7 +302,7 @@ func (o *Orchestrator) inspectReleaseWatch(ctx context.Context, w config.Release
 	sqliteOK := boolFieldOrTrue(shadow.Health, "sqlite_wal_ok")
 	rep.ShadowHealthy = shadow.HealthReachable &&
 		strings.EqualFold(rep.ShadowActive, "active") &&
-		healthStatus == "ok" &&
+		(healthStatus == "ok" || healthStatus == "ready") &&
 		hledgerOK &&
 		withinCent &&
 		sqliteOK &&
@@ -289,6 +311,7 @@ func (o *Orchestrator) inspectReleaseWatch(ctx context.Context, w config.Release
 	if w.ProdHealthURL != "" {
 		if prod, pErr := o.fetchProdHealth(ctx, w.ProdHealthURL); pErr == nil && prod != nil {
 			rep.ProdRevision = stringField(prod, "git_revision")
+			rep.ProdBuildVersion = stringField(prod, "build_version")
 			rep.ProdStatus = stringField(prod, "status")
 			if up := floatField(prod, "uptime_seconds"); up > 0 {
 				rep.ProdUptimeHours = up / 3600.0
@@ -297,7 +320,7 @@ func (o *Orchestrator) inspectReleaseWatch(ctx context.Context, w config.Release
 	}
 
 	rep.AheadOfProd = rep.ShadowRevision != "" && rep.ShadowRevision != "unknown" && rep.ShadowRevision != "dev" &&
-		(rep.ProdRevision == "" || !strings.EqualFold(rep.ProdRevision, rep.ShadowRevision))
+		(rep.ProdRevision == "" || !sameGitRevision(rep.ProdRevision, rep.ShadowRevision))
 
 	switch {
 	case !rep.ShadowHealthy:
@@ -377,6 +400,13 @@ func (o *Orchestrator) RunReleaseReadinessSweep(ctx context.Context, now time.Ti
 				if rep.ProdRevision != "" {
 					prodLine = rep.ProdRevision
 				}
+				if w.AllowApprovalPromote {
+					if queued := o.queuePromoteReleaseApproval(ctx, rep, prodLine); queued {
+						st.ReadyAlerted[key] = now
+						alerts++
+					}
+					continue
+				}
 				o.notifyAdminsHTML(ctx, fmt.Sprintf(
 					"<b>Ready to Promote to Production: %s</b>\n• Repo: <code>%s</code>\n• Shadow revision: <code>%s</code> (soaked %.1fh, 0 errors)\n• Current prod: <code>%s</code>\n• <a href=\"%s\">Open Promote to Production workflow</a>",
 					html.EscapeString(rep.Name),
@@ -418,4 +448,120 @@ func (o *Orchestrator) execCheckReleaseReadinessTool(ctx context.Context, filter
 		"count":      len(reports),
 		"reports":    reports,
 	}, nil
+}
+
+func sameGitRevision(a, b string) bool {
+	na := strings.ToLower(strings.TrimSpace(a))
+	nb := strings.ToLower(strings.TrimSpace(b))
+	if na == "" || nb == "" {
+		return false
+	}
+	if na == nb {
+		return true
+	}
+	if len(na) >= 7 && len(nb) >= 7 {
+		return strings.HasPrefix(na, nb) || strings.HasPrefix(nb, na)
+	}
+	return false
+}
+
+func nextPromoteVersionTag(prodVersion string) string {
+	v := strings.TrimSpace(prodVersion)
+	if strings.HasPrefix(v, "v") {
+		parts := strings.Split(strings.TrimPrefix(v, "v"), ".")
+		if len(parts) == 3 {
+			major, err1 := strconv.Atoi(parts[0])
+			minor, err2 := strconv.Atoi(parts[1])
+			patch, err3 := strconv.Atoi(parts[2])
+			if err1 == nil && err2 == nil && err3 == nil && major >= 0 && minor >= 0 && patch >= 0 {
+				return fmt.Sprintf("v%d.%d.%d", major, minor, patch+1)
+			}
+		}
+	}
+	return "v0.1.1"
+}
+
+func (o *Orchestrator) queuePromoteReleaseApproval(ctx context.Context, rep ReleaseReadinessReport, prodLine string) bool {
+	ticketRef := strings.ToLower(rep.Repo) + "@" + strings.ToLower(rep.ShadowRevision)
+	if hasPending, err := o.store.HasPendingApprovalForTicket(ctx, "promote_release", ticketRef); err == nil && hasPending {
+		return true
+	}
+	admins := o.wl.AdminUsers()
+	var targetAdmin int64
+	if len(admins) > 0 {
+		targetAdmin = admins[0].TelegramID
+	}
+	versionTag := nextPromoteVersionTag(rep.ProdBuildVersion)
+	meta := PromoteReleaseMeta{
+		Name:           rep.Name,
+		Repo:           rep.Repo,
+		ShadowRevision: rep.ShadowRevision,
+		ShadowSHA:      rep.ShadowSHA,
+		ProdRevision:   prodLine,
+		VersionTag:     versionTag,
+		SoakHours:      rep.SoakHours,
+		PromoteURL:     rep.PromoteURL,
+	}
+	metaBytes, _ := json.Marshal(meta)
+	body := fmt.Sprintf(
+		"Promote %s (%s) commit %s to production as %s.\nSoaked %.1fh cleanly with 0 errors (current prod: %s).\nWorkflow: %s",
+		rep.Name, rep.Repo, rep.ShadowRevision, versionTag, rep.SoakHours, prodLine, rep.PromoteURL,
+	)
+	aprID, err := o.store.CreateApproval(ctx, store.Approval{
+		Kind:         "promote_release",
+		TargetUserID: targetAdmin,
+		TicketID:     ticketRef,
+		Body:         body,
+		MetadataJSON: string(metaBytes),
+	})
+	if err != nil {
+		o.log.Warn("failed to queue promote_release approval", "repo", rep.Repo, "err", err)
+		return false
+	}
+	o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Promote %s to Prod (%s)", rep.Name, versionTag), body)
+	return true
+}
+
+func (o *Orchestrator) executePromoteReleaseApproval(ctx context.Context, apr store.Approval) error {
+	var meta PromoteReleaseMeta
+	if err := json.Unmarshal([]byte(apr.MetadataJSON), &meta); err != nil {
+		return fmt.Errorf("decode promote_release metadata: %w", err)
+	}
+	repoSlug := normalizeRepoSlug(meta.Repo)
+	allowed := false
+	for _, w := range o.wl.ReleaseWatches {
+		if strings.EqualFold(normalizeRepoSlug(w.Repo), repoSlug) && w.AllowApprovalPromote {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return fmt.Errorf("release promotion dispatch is disabled for %s (allow_approval_promote=false)", repoSlug)
+	}
+	parts := strings.SplitN(repoSlug, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return fmt.Errorf("invalid repo slug %q", repoSlug)
+	}
+	dispatcher, ok := o.prGitHub.(workflowDispatcher)
+	if !ok || dispatcher == nil {
+		return errors.New("github workflow dispatcher not configured; open promote-prod.yml manually")
+	}
+	inputs := map[string]string{
+		"version_tag": strings.TrimSpace(meta.VersionTag),
+	}
+	if sha := strings.TrimSpace(meta.ShadowSHA); sha != "" {
+		inputs["source_sha"] = sha
+	}
+	if err := dispatcher.DispatchWorkflow(ctx, parts[0], parts[1], "promote-prod.yml", "main", inputs); err != nil {
+		return fmt.Errorf("dispatch promote-prod.yml failed (%w); manual link: %s", err, meta.PromoteURL)
+	}
+	o.notifyAdminsHTML(ctx, fmt.Sprintf(
+		"<b>Production Promotion Dispatched: %s</b>\n• Repo: <code>%s</code>\n• Version tag: <code>%s</code> (commit <code>%s</code>)\n• <a href=\"%s\">Watch promote-prod.yml run</a>",
+		html.EscapeString(meta.Name),
+		html.EscapeString(repoSlug),
+		html.EscapeString(meta.VersionTag),
+		html.EscapeString(meta.ShadowRevision),
+		html.EscapeString(meta.PromoteURL),
+	))
+	return nil
 }

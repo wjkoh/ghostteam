@@ -304,6 +304,10 @@ func (o *Orchestrator) ReviewOutreachApprovalWithMention(ctx context.Context, ap
 		if err := o.executeQuarantineBriefApproval(ctx, apr); err != nil {
 			return rollbackPending(err)
 		}
+	case status == "approved" && apr.Kind == "promote_release":
+		if err := o.executePromoteReleaseApproval(ctx, apr); err != nil {
+			return rollbackPending(err)
+		}
 	}
 	return apr, nil
 }
