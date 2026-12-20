@@ -72,6 +72,35 @@
     {{end}}
   </section>
 
+  <section class="ops-strip" aria-label="Autonomous Pipeline and Spend">
+    <div class="ops-strip-head">
+      <span class="ops-strip-title">Autonomous Pipeline &amp; Spend</span>
+      <span class="pill neutral">Read-only</span>
+    </div>
+    <div class="ops-strip-grid">
+      <div class="ops-item">
+        <div class="ops-k">LLM Spend (Today / 7d)</div>
+        <div class="ops-v">{{.Ops.TodaySpendLabel}} <span class="ops-sep">/</span> {{.Ops.WeekSpendLabel}}</div>
+        <div class="ops-sub">{{.Ops.TodayCalls}} today · {{.Ops.WeekCalls}} 7d calls</div>
+      </div>
+      <div class="ops-item">
+        <div class="ops-k">PR Review Gate</div>
+        <div class="ops-v">{{.Ops.ActiveReviewGatePRs}} active</div>
+        <div class="ops-sub">Peak {{.Ops.HighestPRSpendLabel}} / {{.Ops.PRSpendCapLabel}} cap</div>
+      </div>
+      <div class="ops-item">
+        <div class="ops-k">External Issue Cap</div>
+        <div class="ops-v">{{.Ops.ExternalIssuesToday}} / {{.Ops.ExternalIssuesDailyCap}}</div>
+        <div class="ops-sub">Auto-dispatched today (UTC)</div>
+      </div>
+      <div class="ops-item">
+        <div class="ops-k">Golden Eval Tasks</div>
+        <div class="ops-v">{{.Ops.GoldenEvalTasks}}</div>
+        <div class="ops-sub">Verified evals recorded</div>
+      </div>
+    </div>
+  </section>
+
   <div class="section-head" id="inbox">
     <h2>Pending Approvals <span class="pill neutral">{{len .Pending}}</span></h2>
   </div>

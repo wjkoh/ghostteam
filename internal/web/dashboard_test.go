@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
@@ -297,6 +298,108 @@ func TestDashboardPauseToggleAndGroupDeliverySubmit(t *testing.T) {
 	}
 	if len(tg.sent) != 1 || tg.sent[0].ChatID != -99099 {
 		t.Fatalf("expected message delivered to group -99099, got %+v", tg.sent)
+	}
+}
+
+func TestDashboardOpsSummaryZeroStateAndPopulatedMetrics(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "ops_strip.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	pol := policy.New(wl, st)
+	orch := orchestrator.New(orchestrator.Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    pol,
+		Telegram:  &fakeSender{pol: pol},
+	})
+	dash := NewDashboard("ops-test-token", wl, st, orch)
+	mux := http.NewServeMux()
+	dash.Register(mux)
+
+	ctx := context.Background()
+	renderIndex := func() string {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.Header.Set("Authorization", "Bearer ops-test-token")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on /, got %d", rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	// 1. Zero-state safety with empty store and no runtime keys.
+	zeroHTML := renderIndex()
+	for _, want := range []string{
+		"Autonomous Pipeline &amp; Spend",
+		"$0.00",
+		"0 active",
+		"Peak $0.00 / $2.00 cap",
+		"0 / 2",
+		"Golden Eval Tasks",
+	} {
+		if !strings.Contains(zeroHTML, want) {
+			t.Fatalf("zero-state HTML missing %q", want)
+		}
+	}
+
+	// 2. Malformed runtime values fail safely to zero.
+	nowUTC := time.Now().UTC()
+	dayKey := githubIssueExternalDayPrefix + nowUTC.Format("2006-01-02")
+	_ = st.SetRuntimeValue(ctx, prReviewGateQueueRuntimeKey, "{not-valid-json")
+	_ = st.SetRuntimeValue(ctx, dayKey, "not-an-int")
+	malformedHTML := renderIndex()
+	if !strings.Contains(malformedHTML, "0 active") || !strings.Contains(malformedHTML, "0 / 2") {
+		t.Fatalf("malformed runtime values did not fail safely to zero")
+	}
+
+	// 3. Populated metrics across LLM usage, PR review gate, external issue cap, and golden evals.
+	wl.GitHubIssueExternalMaxPerDay = 3
+	if err := st.RecordLLMUsage(ctx, nowUTC, "generate", "gemini-4-neon", 150_000, 15_000, 5_000, true); err != nil {
+		t.Fatalf("RecordLLMUsage today: %v", err)
+	}
+	if err := st.RecordLLMUsage(ctx, nowUTC.AddDate(0, 0, -1), "decide", "gemini-decision-2", 200_000, 0, 0, true); err != nil {
+		t.Fatalf("RecordLLMUsage yesterday: %v", err)
+	}
+	if err := st.SetRuntimeValue(ctx, prReviewGateQueueRuntimeKey, `[{"pr_number":10,"estimated_spend_usd":0.60},{"pr_number":11,"estimated_spend_usd":1.35}]`); err != nil {
+		t.Fatalf("SetRuntimeValue pr_review_gate_queue: %v", err)
+	}
+	if err := st.SetRuntimeValue(ctx, dayKey, "2"); err != nil {
+		t.Fatalf("SetRuntimeValue external day: %v", err)
+	}
+	for _, id := range []string{"eval-1", "eval-2"} {
+		if err := st.UpsertGoldenEvalTask(ctx, store.GoldenEvalTask{
+			TaskID:           id,
+			Category:         "pr_merge",
+			Instruction:      "Synthetic test task",
+			ReferenceOutcome: "Merged cleanly",
+			BaselineModel:    "gemini-4-neon",
+			CreatedAt:        nowUTC,
+		}); err != nil {
+			t.Fatalf("UpsertGoldenEvalTask %s: %v", id, err)
+		}
+	}
+
+	popHTML := renderIndex()
+	for _, want := range []string{
+		"$0.39",
+		"$0.41",
+		"1 today · 2 7d calls",
+		"2 active",
+		"Peak $1.35 / $2.00 cap",
+		"2 / 3",
+		`<div class="ops-v">2</div>`,
+	} {
+		if !strings.Contains(popHTML, want) {
+			t.Fatalf("populated HTML missing %q", want)
+		}
 	}
 }
 
