@@ -26,7 +26,31 @@ import (
 	"github.com/wjkoh/ghostteam/internal/telemetry"
 )
 
-const cookieName = "ghostteam_admin"
+const (
+	cookieName                       = "ghostteam_admin"
+	prReviewGateQueueRuntimeKey      = "pr_review_gate_queue"
+	prReviewSpendCapUSD              = 2.00
+	githubIssueExternalDayPrefix     = "github_issue_external_day:"
+	defaultGitHubIssueExternalMaxDay = 2
+)
+
+// OpsSummary aggregates compact read-only autonomous pipeline and spend metrics for the Approval Inbox ops strip.
+type OpsSummary struct {
+	TodaySpendUSD          float64
+	TodaySpendLabel        string
+	TodayCalls             int
+	WeekSpendUSD           float64
+	WeekSpendLabel         string
+	WeekCalls              int
+	ActiveReviewGatePRs    int
+	HighestPRSpendUSD      float64
+	HighestPRSpendLabel    string
+	PRSpendCapUSD          float64
+	PRSpendCapLabel        string
+	ExternalIssuesToday    int
+	ExternalIssuesDailyCap int
+	GoldenEvalTasks        int
+}
 
 // Dashboard renders the token-gated HTML approval inbox and operations overview at "/".
 type Dashboard struct {
@@ -370,8 +394,53 @@ type dashboardData struct {
 	RecentErrors      []telemetry.LogEntry
 	RecentLLMCalls    []telemetry.LLMCallTrace
 	LLMUsage          store.LLMUsageSummary
+	Ops               OpsSummary
 	TodaySpendLabel   string
 	WeekSpendLabel    string
+}
+
+func (d *Dashboard) buildOpsSummary(ctx context.Context, now time.Time, llmUsage store.LLMUsageSummary) OpsSummary {
+	dailyCap := defaultGitHubIssueExternalMaxDay
+	if d.wl != nil && d.wl.GitHubIssueExternalMaxPerDay > 0 {
+		dailyCap = d.wl.GitHubIssueExternalMaxPerDay
+	}
+	summary := OpsSummary{
+		TodaySpendUSD:          llmUsage.TodayUSD,
+		TodayCalls:             llmUsage.TodayCalls,
+		WeekSpendUSD:           llmUsage.Last7DaysUSD,
+		WeekCalls:              llmUsage.Last7DaysCalls,
+		PRSpendCapUSD:          prReviewSpendCapUSD,
+		ExternalIssuesDailyCap: dailyCap,
+	}
+	if d.store != nil {
+		if raw, exists, err := d.store.GetRuntimeValue(ctx, prReviewGateQueueRuntimeKey); err == nil && exists && strings.TrimSpace(raw) != "" {
+			var queue []struct {
+				EstimatedSpendUSD float64 `json:"estimated_spend_usd"`
+			}
+			if err := json.Unmarshal([]byte(raw), &queue); err == nil {
+				summary.ActiveReviewGatePRs = len(queue)
+				for _, item := range queue {
+					if item.EstimatedSpendUSD > summary.HighestPRSpendUSD {
+						summary.HighestPRSpendUSD = item.EstimatedSpendUSD
+					}
+				}
+			}
+		}
+		dayKey := githubIssueExternalDayPrefix + now.UTC().Format("2006-01-02")
+		if raw, exists, err := d.store.GetRuntimeValue(ctx, dayKey); err == nil && exists {
+			if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
+				summary.ExternalIssuesToday = n
+			}
+		}
+		if cnt, err := d.store.CountGoldenEvalTasks(ctx); err == nil && cnt > 0 {
+			summary.GoldenEvalTasks = cnt
+		}
+	}
+	summary.TodaySpendLabel = fmt.Sprintf("$%.2f", summary.TodaySpendUSD)
+	summary.WeekSpendLabel = fmt.Sprintf("$%.2f", summary.WeekSpendUSD)
+	summary.HighestPRSpendLabel = fmt.Sprintf("$%.2f", summary.HighestPRSpendUSD)
+	summary.PRSpendCapLabel = fmt.Sprintf("$%.2f", summary.PRSpendCapUSD)
+	return summary
 }
 
 func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -482,7 +551,9 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	llmUsage, _ := d.store.LLMUsageSummary(ctx, time.Now().UTC(), 7)
+	nowUTC := time.Now().UTC()
+	llmUsage, _ := d.store.LLMUsageSummary(ctx, nowUTC, 7)
+	opsSummary := d.buildOpsSummary(ctx, nowUTC, llmUsage)
 	devTasksRaw, _ := d.store.ListDevTasks(ctx, adminID, 10)
 	devTasks := make([]devTaskView, 0, len(devTasksRaw))
 	for _, dt := range devTasksRaw {
@@ -519,6 +590,7 @@ func (d *Dashboard) handleIndex(w http.ResponseWriter, r *http.Request) {
 		RecentErrors:      recentErrs,
 		RecentLLMCalls:    recentLLM,
 		LLMUsage:          llmUsage,
+		Ops:               opsSummary,
 		TodaySpendLabel:   fmt.Sprintf("$%.3f", llmUsage.TodayUSD),
 		WeekSpendLabel:    fmt.Sprintf("$%.3f", llmUsage.Last7DaysUSD),
 	}
