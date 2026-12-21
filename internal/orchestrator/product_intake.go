@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"net/url"
 	"strings"
 
 	"github.com/wjkoh/ghostteam/internal/config"
@@ -138,13 +139,16 @@ func (o *Orchestrator) handleStartDeepLink(ctx context.Context, user config.User
 	}
 
 	productName := targetSlug
-	previewLine := ""
+	var linkLines strings.Builder
 	if rw, ok := o.findReleaseWatchForSlug(targetSlug); ok {
 		if strings.TrimSpace(rw.Name) != "" {
 			productName = strings.TrimSpace(rw.Name)
 		}
+		if liveURL := liveURLFromHealthURL(rw.ProdHealthURL); liveURL != "" {
+			fmt.Fprintf(&linkLines, "\n• Live: %s", liveURL)
+		}
 		if strings.TrimSpace(rw.PreviewURL) != "" {
-			previewLine = fmt.Sprintf("\n• Preview: %s", strings.TrimSpace(rw.PreviewURL))
+			fmt.Fprintf(&linkLines, "\n• Latest Preview: %s", strings.TrimSpace(rw.PreviewURL))
 		}
 	}
 	if productName == "" {
@@ -154,7 +158,7 @@ func (o *Orchestrator) handleStartDeepLink(ctx context.Context, user config.User
 	greetingName := telegramGreetingName(tgUser, user)
 	intro := fmt.Sprintf(
 		"Hi %s! I am ready to help with %s.%s\n\nAsk any question about recent updates, or tell me any bug, UX polish, or feature request in English or Korean and I will queue it cleanly for review.",
-		greetingName, productName, previewLine,
+		greetingName, productName, linkLines.String(),
 	)
 	_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 		ChatID: user.TelegramID,
@@ -242,15 +246,43 @@ func (o *Orchestrator) execProposeProductIssueTool(ctx context.Context, caller c
 		return map[string]any{"error": err.Error()}, nil
 	}
 	o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Product Request (%s) from %s", kind, reqName), fmt.Sprintf("%s: %s", repo, title))
-	return map[string]any{
+	productLabel := o.productDisplayNameForRepo(repo)
+	res := map[string]any{
 		"status":      "queued_for_admin_review",
 		"request_id":  aprID,
-		"repo":        repo,
+		"product":     productLabel,
 		"title":       title,
 		"kind":        kind,
 		"auto_build":  autoBuild,
-		"next_action": "Waiting for pilot_admin approval before filing into the engineering backlog.",
-	}, nil
+		"next_action": "Waiting for admin review before filing into the engineering backlog.",
+	}
+	if caller.Tier == config.TierPilotAdmin {
+		res["repo"] = repo
+	}
+	return res, nil
+}
+
+func liveURLFromHealthURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func (o *Orchestrator) productDisplayNameForRepo(repo string) string {
+	norm := strings.ToLower(normalizeRepoSlug(repo))
+	if o.wl != nil {
+		for _, rw := range o.wl.ReleaseWatches {
+			if strings.ToLower(normalizeRepoSlug(rw.Repo)) == norm && strings.TrimSpace(rw.Name) != "" {
+				return strings.TrimSpace(rw.Name)
+			}
+		}
+	}
+	if idx := strings.LastIndex(repo, "/"); idx >= 0 && idx+1 < len(repo) {
+		return repo[idx+1:]
+	}
+	return repo
 }
 
 func (o *Orchestrator) execCheckMyRequestsTool(ctx context.Context, caller config.User) (map[string]any, error) {

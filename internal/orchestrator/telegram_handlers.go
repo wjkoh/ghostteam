@@ -205,6 +205,17 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 		return o.handleJoinMeetingCommand(ctx, user, text)
 	}
 
+	// Fast-path bare greetings (<200ms) without invoking heavy reasoning models or SRE jargon.
+	if isBareGreeting(text) {
+		greet := buildQuickGreetingReply(msg.From, user, text)
+		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+			ChatID: user.TelegramID,
+			Kind:   policy.KindDirectReply,
+			Text:   truncateRunes(greet, o.directReplyLimit()),
+		}, nil)
+		return err
+	}
+
 	// Flexible natural-language or command snooze (e.g., holiday pause).
 	if dur, matched := parseSnoozeRequest(text); matched {
 		until := time.Now().UTC().Add(dur)
@@ -317,7 +328,8 @@ func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.Use
 
 	var gb strings.Builder
 	if o.book != nil {
-		if res, err := o.book.Search(ctx, text); err == nil && strings.TrimSpace(res) != "" {
+		searchQuery := extractCompactSearchQuery(text)
+		if res, err := o.book.Search(ctx, searchQuery); err == nil && strings.TrimSpace(res) != "" {
 			gb.WriteString("Search matches:\n")
 			gb.WriteString(truncateRunes(strings.TrimSpace(res), 3000))
 			gb.WriteString("\n")

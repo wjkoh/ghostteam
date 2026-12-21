@@ -25,6 +25,7 @@ import (
 const (
 	defaultLocation      = "global"
 	defaultDecisionModel = "gemini-decision-2"
+	defaultHeliumModel   = "gemini-helium"
 	defaultNeonModel     = "gemini-4-neon"
 	defaultMetadataURL   = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
 	maxResponseBytes     = 2 << 20
@@ -54,6 +55,7 @@ type Config struct {
 	VertexProject  string
 	VertexLocation string
 	DecisionModel  string
+	HeliumModel    string
 	NeonModel      string
 	MediaBucket    string // Optional GCS bucket for large (>12 MiB) multimodal MP3 fileData URIs.
 	BaseURL        string // Optional origin override for hermetic HTTP tests.
@@ -71,6 +73,7 @@ func ConfigFromEnv() Config {
 		VertexProject:  project,
 		VertexLocation: strings.TrimSpace(os.Getenv("VERTEX_LOCATION")),
 		DecisionModel:  strings.TrimSpace(os.Getenv("GEMINI_DECISION_MODEL")),
+		HeliumModel:    strings.TrimSpace(os.Getenv("GEMINI_HELIUM_MODEL")),
 		NeonModel:      strings.TrimSpace(os.Getenv("GEMINI_NEON_MODEL")),
 		MediaBucket:    strings.TrimSpace(os.Getenv("MEDIA_GCS_BUCKET")),
 	}.Normalized()
@@ -82,6 +85,7 @@ func (c Config) Normalized() Config {
 	c.VertexProject = strings.TrimSpace(c.VertexProject)
 	c.VertexLocation = strings.TrimSpace(c.VertexLocation)
 	c.DecisionModel = strings.TrimSpace(c.DecisionModel)
+	c.HeliumModel = strings.TrimSpace(c.HeliumModel)
 	c.NeonModel = strings.TrimSpace(c.NeonModel)
 	c.MediaBucket = strings.TrimPrefix(strings.TrimSpace(c.MediaBucket), "gs://")
 	c.MediaBucket = strings.TrimRight(c.MediaBucket, "/")
@@ -93,6 +97,9 @@ func (c Config) Normalized() Config {
 	}
 	if c.DecisionModel == "" {
 		c.DecisionModel = defaultDecisionModel
+	}
+	if c.HeliumModel == "" {
+		c.HeliumModel = defaultHeliumModel
 	}
 	if c.NeonModel == "" {
 		c.NeonModel = defaultNeonModel

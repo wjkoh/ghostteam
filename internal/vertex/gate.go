@@ -275,6 +275,35 @@ func (g *DecisionGate) ClassifyAudioQuarantine(ctx context.Context, transcript s
 	return parsed, nil
 }
 
+var _ orchestrator.DMComplexityClassifier = (*DecisionGate)(nil)
+
+// ClassifyDMHeavy uses native gemini-decision-2 (0 output tokens, ~400ms) to detect whether a
+// teammate DM requires heavy multi-chapter synthesis or cross-document strategic/regulatory analysis
+// (routed to gemini-4-neon after a quick waiting ack) versus standard Q&A, status lookup, or UX intake
+// (handled directly by gemini-helium in a few seconds).
+func (g *DecisionGate) ClassifyDMHeavy(ctx context.Context, text string) (bool, error) {
+	if g == nil || g.client == nil {
+		return false, nil
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || len([]rune(trimmed)) < 24 {
+		return false, nil
+	}
+	if strings.Contains(strings.ToLower(g.client.cfg.DecisionModel), "decision") {
+		answers, err := g.client.Decide(ctx, g.client.cfg.DecisionModel, trimmed, map[string]any{
+			"requires_deep_reasoning": map[string]any{
+				"type":         "noul",
+				"instructions": "Does this teammate DM require heavy multi-chapter synthesis, cross-document legal or regulatory structuring comparison, deep architecture review, or multi-step strategic trade-off analysis that justifies a slower flagship reasoning model? Return false for greetings, single-feature explanations, checking request status, or submitting a bug, UX polish, or feature request.",
+			},
+		})
+		if err != nil {
+			return false, err
+		}
+		return answers["requires_deep_reasoning"].Noul >= 0.72, nil
+	}
+	return false, nil
+}
+
 func sampleTranscriptForTriage(s string, maxRunes int) string {
 	runes := []rune(s)
 	if len(runes) <= maxRunes || maxRunes < 300 {

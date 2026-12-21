@@ -212,3 +212,52 @@ func TestCompactAgentContentsTokenThreshold(t *testing.T) {
 		}
 	}
 }
+
+type fallbackTestTokenSource struct{}
+
+func (fallbackTestTokenSource) Token(_ context.Context) (string, error) { return "test-token", nil }
+
+func TestAgentRunnerFallbackModelOnPrimaryFailure(t *testing.T) {
+	t.Parallel()
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if strings.Contains(r.URL.Path, "gemini-4-neon") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"overloaded"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"<b>Helium Fallback OK</b>"}]}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	cli := NewClient(Config{
+		VertexProject: "demo-proj",
+		NeonModel:     "gemini-4-neon",
+		HeliumModel:   "gemini-helium",
+		BaseURL:       srv.URL,
+	})
+	cli.SetTokenSource(fallbackTestTokenSource{})
+	cli.SetHTTPClient(srv.Client())
+
+	runner := NewAgentRunner(cli)
+	if runner.HeliumModel() != "gemini-helium" {
+		t.Fatalf("HeliumModel() = %q, want gemini-helium", runner.HeliumModel())
+	}
+	res, err := runner.RunAgentLoop(context.Background(), orchestrator.AgentLoopRequest{
+		Model:         "gemini-4-neon",
+		FallbackModel: "gemini-helium",
+		UserPrompt:    "Test fallback",
+		MaxTurns:      2,
+	})
+	if err != nil {
+		t.Fatalf("RunAgentLoop fallback failed: %v", err)
+	}
+	if res.Text != "<b>Helium Fallback OK</b>" {
+		t.Fatalf("unexpected fallback text: %q", res.Text)
+	}
+	if len(paths) != 2 || !strings.Contains(paths[0], "gemini-4-neon") || !strings.Contains(paths[1], "gemini-helium") {
+		t.Fatalf("expected primary neon then fallback helium call, got %v", paths)
+	}
+}

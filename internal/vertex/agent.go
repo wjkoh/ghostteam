@@ -26,6 +26,14 @@ func NewAgentRunner(client *Client) *AgentRunner {
 	return &AgentRunner{client: client}
 }
 
+// HeliumModel returns the configured fast interactive model ID (default "gemini-helium").
+func (r *AgentRunner) HeliumModel() string {
+	if r == nil || r.client == nil {
+		return defaultHeliumModel
+	}
+	return r.client.cfg.Normalized().HeliumModel
+}
+
 // RunAgentLoop executes up to req.MaxTurns (default 6, hard-capped at 12) of multi-turn thinking and tool calling.
 func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLoopRequest) (orchestrator.AgentLoopResult, error) {
 	if r.client == nil {
@@ -75,6 +83,27 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 	if op == "" {
 		op = operationFromContext(ctx, "agent_turn")
 	}
+	fallbackModel := strings.TrimSpace(req.FallbackModel)
+	callTurn := func(turnModel string, payload map[string]any) ([]byte, []rawModelPart, error) {
+		runOnce := func(m string) ([]byte, []rawModelPart, error) {
+			tctx := ctx
+			var cancel context.CancelFunc
+			if req.PerTurnTimeout > 0 {
+				tctx, cancel = context.WithTimeout(ctx, req.PerTurnTimeout)
+				defer cancel()
+			}
+			return r.callGenerateRaw(tctx, op, cfg, m, payload)
+		}
+		raw, parts, err := runOnce(turnModel)
+		if err != nil && fallbackModel != "" && fallbackModel != turnModel && ctx.Err() == nil {
+			if r.client.log != nil {
+				r.client.log.Warn("agent turn primary model failed; falling back",
+					"op", op, "primary_model", turnModel, "fallback_model", fallbackModel, "err", err)
+			}
+			return runOnce(fallbackModel)
+		}
+		return raw, parts, err
+	}
 
 	var out orchestrator.AgentLoopResult
 	for turn := 1; turn <= maxTurns; turn++ {
@@ -99,7 +128,7 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 			payload["tools"] = []map[string]any{{"functionDeclarations": decls}}
 		}
 
-		rawModelContent, parts, err := r.callGenerateRaw(ctx, op, cfg, model, payload)
+		rawModelContent, parts, err := callTurn(model, payload)
 		if err != nil {
 			return out, err
 		}
@@ -196,7 +225,7 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 				},
 			}
 		}
-		_, parts, err := r.callGenerateRaw(ctx, op, cfg, model, payload)
+		_, parts, err := callTurn(model, payload)
 		if err != nil {
 			return out, err
 		}

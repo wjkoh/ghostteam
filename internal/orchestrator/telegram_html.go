@@ -132,6 +132,26 @@ func truncateTelegramHTML(s string, maxRunes int) string {
 			}
 		}
 		res = strings.TrimRight(res, " \t\n")
+		// Trim orphan trailing bullet prefixes left behind when an entire trailing line/link was dropped.
+		for {
+			trimmed := strings.TrimRight(res, " \t\n")
+			if strings.HasSuffix(trimmed, "•") {
+				cand := strings.TrimSuffix(trimmed, "•")
+				if cand == "" || strings.HasSuffix(cand, "\n") {
+					res = strings.TrimRight(cand, " \t\n")
+					continue
+				}
+			}
+			if strings.HasSuffix(trimmed, "-") {
+				cand := strings.TrimSuffix(trimmed, "-")
+				if cand == "" || strings.HasSuffix(cand, "\n") {
+					res = strings.TrimRight(cand, " \t\n")
+					continue
+				}
+			}
+			res = trimmed
+			break
+		}
 		var suffix strings.Builder
 		if utf8.RuneCountInString(res)+closingCost(stack)+ellipsisRunes <= maxRunes {
 			suffix.WriteString(ellipsis)

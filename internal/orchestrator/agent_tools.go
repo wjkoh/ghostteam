@@ -11,6 +11,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/ghostbook"
+	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/scout"
 	"github.com/wjkoh/ghostteam/internal/store"
 	"github.com/wjkoh/ghostteam/internal/telemetry"
@@ -28,14 +29,27 @@ type AgentToolExecutor func(ctx context.Context, name string, args map[string]an
 
 // AgentLoopRequest configures one bounded multi-turn thinking and tool-calling session.
 type AgentLoopRequest struct {
-	Operation     string // Optional llm_usage_daily operation tag; defaults to "agent_turn".
-	Model         string
-	ThinkingLevel string // "LOW" | "HIGH"
-	SystemPrompt  string
-	UserPrompt    string
-	MaxTurns      int
-	Tools         []AgentToolSpec
-	Execute       AgentToolExecutor
+	Operation      string // Optional llm_usage_daily operation tag; defaults to "agent_turn".
+	Model          string
+	FallbackModel  string        // Optional faster fallback model used if Model stalls or errors on a turn.
+	PerTurnTimeout time.Duration // Optional per-turn deadline to prevent tail-latency stalls.
+	ThinkingLevel  string        // "LOW" | "HIGH"
+	SystemPrompt   string
+	UserPrompt     string
+	MaxTurns       int
+	Tools          []AgentToolSpec
+	Execute        AgentToolExecutor
+}
+
+// InteractiveModelProvider exposes the fast interactive model ID (e.g. "gemini-helium") on an AgentLoopRunner.
+type InteractiveModelProvider interface {
+	HeliumModel() string
+}
+
+// DMComplexityClassifier classifies whether an inbound teammate DM requires heavy multi-chapter
+// reasoning (routed to gemini-4-neon after a quick waiting ack) vs. fast interactive handling.
+type DMComplexityClassifier interface {
+	ClassifyDMHeavy(ctx context.Context, text string) (bool, error)
 }
 
 // AgentLoopResult captures the final grounded response plus telemetry for trajectory auditing.
@@ -1127,16 +1141,22 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 		return "", false
 	}
 	maxChars := o.directReplyLimit()
+	isAdmin := user.Tier == config.TierPilotAdmin
+	roleGuidance := "Address teammates using only their name plus 님 in Korean or their first name in English; NEVER use Korean job titles or ranks (such as 부사장님, 소장님, 상무님, 전무님, 부장님, 차장님, 과장님, 책임님, or 매니저님). "
+	if !isAdmin {
+		roleGuidance += "Never expose internal GitHub owner/repo slugs (refer to the product by friendly name such as Barbell Prototype or 바벨 프로토타입), never reveal source code, and never use internal SRE or ops phrasing such as GhostTeam Ready or inspect system health. "
+	}
 	sysPrompt := fmt.Sprintf(
-		"You are GhostTeam, an autonomous internal AI agent team replying to a teammate in Telegram DM. "+
-			"Use your tools (search_book, read_chapter, get_table_of_contents, query_graph, list_recent_book_changes, list_open_gaps, list_pending_approvals, list_recent_meetings, list_private_notes, search_chat_history, search_web_brightdata, propose_product_issue, check_my_requests, and any MCP tools) across multiple turns whenever needed to verify exact facts, compare chapters, check pending approvals, submit product feature or bug requests into admin review, or inspect past group chats and recent meetings before answering. "+
+		"You are Barbell AI Assistant, an internal AI team assistant replying to a teammate in Telegram DM. "+
+			"%s"+
+			"Use your tools (search_book, read_chapter, get_table_of_contents, query_graph, list_recent_book_changes, list_open_gaps, list_pending_approvals, list_recent_meetings, list_private_notes, search_chat_history, search_web_brightdata, propose_product_issue, check_my_requests, and any MCP tools) across turns whenever needed to verify exact facts, compare chapters, check pending approvals, submit product feature or bug requests into admin review, or inspect past group chats and recent meetings before answering. "+
 			"Reply in the exact same language as the user's message. "+
-			"Apply Strunk & White prose standards across English and Korean: active voice, crisp 12-20 word sentences, omit needless words, natural honorifics with zero flattering fluff, ZERO inline parentheses (...), ZERO single quotes or scare quotes, ZERO em dashes (—), and ZERO middots (·) — use commas or natural conjunctions instead. "+
+			"Apply Strunk & White prose standards across English and Korean: active voice, crisp 12-20 word sentences, omit needless words, natural tone with zero flattering fluff, ZERO inline parentheses (...), ZERO single quotes or scare quotes, ZERO em dashes (—), and ZERO middots (·) — use commas or natural conjunctions instead. "+
 			"Format using ONLY valid Telegram HTML tags: <b>bold title</b>, <code>ID</code>, and <a href=\"URL\">link text</a>. "+
 			"Use a crisp bold header line, clean newline bullets starting with '• ', and end with clickable links to the exact related Master Book chapter or section URL(s) (%s/chapters/<slug>#<section>) rather than the bare homepage whenever specific chapters apply. "+
 			"Escape literal & as &amp;. Never use Markdown asterisks, backticks, <br>, <p>, or <ul> tags. "+
 			"Never fabricate facts. Keep the entire reply strictly under %d characters.",
-		strings.TrimRight(o.wl.GhostbookURL, "/"), maxChars,
+		roleGuidance, strings.TrimRight(o.wl.GhostbookURL, "/"), maxChars,
 	)
 	var prompt strings.Builder
 	prompt.WriteString(formatTeammatePromptLine(user))
@@ -1147,16 +1167,53 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 	}
 	fmt.Fprintf(&prompt, "\nUser message:\n%s", strings.TrimSpace(text))
 
-	res, err := o.agentLoop.RunAgentLoop(ctx, AgentLoopRequest{
-		ThinkingLevel: "LOW",
-		SystemPrompt:  sysPrompt,
-		UserPrompt:    prompt.String(),
-		MaxTurns:      6,
-		Tools:         o.buildAgentToolsForCaller(true, user),
+	heliumModel := ""
+	if imp, ok := o.agentLoop.(InteractiveModelProvider); ok {
+		heliumModel = strings.TrimSpace(imp.HeliumModel())
+	}
+
+	heavy := false
+	if clf, ok := o.gate.(DMComplexityClassifier); ok && heliumModel != "" {
+		if isHeavy, cErr := clf.ClassifyDMHeavy(ctx, text); cErr == nil && isHeavy {
+			heavy = true
+		}
+	}
+
+	loopReq := AgentLoopRequest{
+		Operation:      "dm_helium",
+		Model:          heliumModel,
+		PerTurnTimeout: 35 * time.Second,
+		ThinkingLevel:  "LOW",
+		SystemPrompt:   sysPrompt,
+		UserPrompt:     prompt.String(),
+		MaxTurns:       4,
+		Tools:          o.buildAgentToolsForCaller(true, user),
 		Execute: func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
 			return o.executeAgentTool(tctx, true, user, name, args)
 		},
-	})
+	}
+	if heavy {
+		// Heavy multi-chapter or regulatory synthesis: send an immediate friendly ack in the user's
+		// language, then run flagship neon with a 45s per-turn cap and clean helium fallback.
+		if o.tg != nil && user.TelegramID > 0 {
+			ack := "Checking across the Master Book and recent notes now. I will reply shortly."
+			if containsHangul(text) {
+				ack = "마스터 북과 관련 문서를 교차 확인하고 있습니다. 잠시만 기다려 주세요."
+			}
+			_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
+				ChatID: user.TelegramID,
+				Kind:   policy.KindDirectReply,
+				Text:   ack,
+			}, nil)
+		}
+		loopReq.Operation = "dm_neon_heavy"
+		loopReq.Model = "" // default primary reasoning model (gemini-4-neon)
+		loopReq.FallbackModel = heliumModel
+		loopReq.PerTurnTimeout = 45 * time.Second
+		loopReq.MaxTurns = 4
+	}
+
+	res, err := o.agentLoop.RunAgentLoop(ctx, loopReq)
 	if err != nil || strings.TrimSpace(res.Text) == "" {
 		if err != nil {
 			o.log.Warn("multi-turn DM agent loop fallback", "err", err)
