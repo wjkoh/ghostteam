@@ -214,7 +214,58 @@ func TestLiveTelegramBotAPIInteraction(t *testing.T) {
 	if fallbackMsgID <= 0 || strings.Contains(fallbackRenderedText, "<b>") || strings.Contains(fallbackRenderedText, "<a ") || !strings.Contains(fallbackRenderedText, "Smoke Link: https://example.com/fb") {
 		t.Fatalf("unexpected live fallback text (msg_id=%d): %q", fallbackMsgID, fallbackRenderedText)
 	}
-	t.Logf("live Telegram HTML entity parse (msg=%d) + 400->stripped fallback (msg=%d) verified and cleaned up.", sendOut.Result.MessageID, fallbackMsgID)
+
+	// 4. Exercise real policy-gated Client.SendDocument with a minimal valid PDF against live api.telegram.org.
+	var docMsgID int
+	var docFileName string
+	var docMimeType string
+	cli.http = &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp, err := origRT.RoundTrip(req)
+			if err != nil {
+				return nil, err
+			}
+			var buf bytes.Buffer
+			if _, rErr := buf.ReadFrom(resp.Body); rErr == nil {
+				_ = resp.Body.Close()
+				var parsed struct {
+					OK     bool `json:"ok"`
+					Result struct {
+						MessageID int `json:"message_id"`
+						Document  struct {
+							FileName string `json:"file_name"`
+							MimeType string `json:"mime_type"`
+						} `json:"document"`
+					} `json:"result"`
+				}
+				if json.Unmarshal(buf.Bytes(), &parsed) == nil && parsed.OK {
+					docMsgID = parsed.Result.MessageID
+					docFileName = parsed.Result.Document.FileName
+					docMimeType = parsed.Result.Document.MimeType
+				}
+				resp.Body = ioNopCloser(bytes.NewReader(buf.Bytes()))
+			}
+			return resp, nil
+		}),
+	}
+	t.Cleanup(func() { deleteMsg(docMsgID) })
+
+	minimalPDF := []byte("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
+	docDec, err := cli.SendDocument(ctx, policy.TelegramRequest{
+		ChatID:          chatID,
+		Kind:            kind,
+		Text:            "<b>GhostTeam PDF Smoke</b>",
+		ParseMode:       "HTML",
+		AdminPreApprove: adminPreApprove,
+	}, "ghostteam-smoke.pdf", minimalPDF)
+	if err != nil || !docDec.Allow || docMsgID <= 0 {
+		t.Fatalf("live Client.SendDocument failed: dec=%+v msg=%d err=%v", docDec, docMsgID, err)
+	}
+	if docFileName != "ghostteam-smoke.pdf" || docMimeType != "application/pdf" {
+		t.Fatalf("unexpected live document metadata: file_name=%q mime_type=%q", docFileName, docMimeType)
+	}
+	t.Logf("live Telegram HTML entity parse (msg=%d) + 400->stripped fallback (msg=%d) + PDF sendDocument (msg=%d) verified and cleaned up.", sendOut.Result.MessageID, fallbackMsgID, docMsgID)
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

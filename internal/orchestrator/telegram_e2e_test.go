@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -128,6 +129,26 @@ func (m *strictTelegramMock) handler() http.Handler {
 			m.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, msgID)
+		case strings.HasSuffix(r.URL.Path, "/sendDocument"):
+			if err := r.ParseMultipartForm(8 << 20); err != nil {
+				http.Error(w, `{"ok":false,"description":"bad multipart"}`, http.StatusBadRequest)
+				return
+			}
+			_, hdr, err := r.FormFile("document")
+			if err != nil {
+				http.Error(w, `{"ok":false,"description":"missing document"}`, http.StatusBadRequest)
+				return
+			}
+			var chatID int64
+			_, _ = fmt.Sscanf(r.FormValue("chat_id"), "%d", &chatID)
+			m.mu.Lock()
+			m.calls = append(m.calls, recordedTGCall{
+				ChatID: chatID, Text: "doc:" + hdr.Filename, ParseMode: r.FormValue("parse_mode"), Status: http.StatusOK,
+			})
+			msgID := len(m.calls)
+			m.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, msgID)
 		case strings.HasSuffix(r.URL.Path, "/sendChatAction"):
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
@@ -165,6 +186,9 @@ func TestTelegramBotEndToEndRealClientStrictHTML(t *testing.T) {
 	}
 	wl.MaxDirectReplyChars = 1200
 	wl.ProductIntakeRepos = []string{"acme/app"}
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -999004, Name: "Acme Release Room", Mode: config.ModeApprovalGatedPost},
+	}
 	wl.ReleaseWatches = []config.ReleaseWatchConfig{
 		{Name: "Acme App", Repo: "acme/app", PreviewURL: "https://dev.acme.example"},
 	}
@@ -309,5 +333,33 @@ func TestTelegramBotEndToEndRealClientStrictHTML(t *testing.T) {
 	}
 	if len(mock.snapshot()) != before {
 		t.Fatalf("silent group write sent unexpected HTTP request to Telegram API")
+	}
+
+	// 6. Approved group_post with PDF AttachmentPaths delivers HTML announcement + PDF via sendDocument.
+	pdfPath := filepath.Join(t.TempDir(), "release-slides.pdf")
+	if err := os.WriteFile(pdfPath, []byte("%PDF-1.4\n%%EOF\n"), 0o600); err != nil {
+		t.Fatalf("write sample pdf: %v", err)
+	}
+	metaJSON, _ := json.Marshal(GroupPostMeta{
+		GroupName:       "Acme Release Room",
+		SourceKind:      "release_announcement",
+		AttachmentPaths: []string{pdfPath},
+	})
+	aprID, err := st.CreateApproval(ctx, store.Approval{
+		Kind:         "group_post",
+		TargetUserID: -999004,
+		Body:         "<b>Release v0.1.2 Live</b>\nAttached slide deck.",
+		MetadataJSON: string(metaJSON),
+	})
+	if err != nil {
+		t.Fatalf("CreateApproval: %v", err)
+	}
+	before = len(mock.snapshot())
+	if _, err := orch.ReviewApproval(ctx, aprID, "approve", "", "", admin.TelegramID); err != nil {
+		t.Fatalf("ReviewApproval group_post with PDF: %v", err)
+	}
+	postCalls := mock.snapshot()[before:]
+	if len(postCalls) != 2 || postCalls[0].Status != http.StatusOK || postCalls[1].Text != "doc:release-slides.pdf" {
+		t.Fatalf("expected HTML announcement + PDF sendDocument on approval, got %+v", postCalls)
 	}
 }

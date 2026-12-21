@@ -297,3 +297,104 @@ func TestClientRedactsBotTokenFromTransportErrors(t *testing.T) {
 		t.Fatalf("expected [REDACTED] placeholder in sanitized error, got %q", err.Error())
 	}
 }
+
+func TestClientSendDocumentPolicyAndHTMLFallback(t *testing.T) {
+	var docCalls atomic.Int32
+	var gotFilename string
+	var gotCaption string
+	var gotData []byte
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bottest-token/sendDocument" {
+			http.NotFound(w, r)
+			return
+		}
+		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			http.Error(w, "bad multipart", http.StatusBadRequest)
+			return
+		}
+		n := docCalls.Add(1)
+		if r.FormValue("parse_mode") == "HTML" && strings.Contains(r.FormValue("caption"), "<b>Unclosed") {
+			http.Error(w, `{"ok":false,"description":"Bad Request: can't parse entities"}`, http.StatusBadRequest)
+			return
+		}
+		gotCaption = r.FormValue("caption")
+		f, hdr, err := r.FormFile("document")
+		if err != nil {
+			http.Error(w, "missing document", http.StatusBadRequest)
+			return
+		}
+		defer func() { _ = f.Close() }()
+		gotFilename = hdr.Filename
+		var buf [64]byte
+		nr, _ := f.Read(buf[:])
+		gotData = append([]byte(nil), buf[:nr]...)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":` + string(rune('0'+n)) + `}}`))
+	}))
+	defer srv.Close()
+
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.ApprovalGatedGroups = []config.GroupChat{
+		{ChatID: -100999888, Name: "Acme Release Room", Mode: config.ModeApprovalGatedPost},
+	}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "tg_doc.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cli := NewClient("test-token", policy.New(wl, st), st)
+	cli.SetBaseURL(srv.URL)
+	pdfBytes := []byte("%PDF-1.4\n%smoke\n%%EOF\n")
+
+	// 1. Silent group is blocked fail-closed BEFORE any HTTP call.
+	if _, err := cli.SendDocument(context.Background(), policy.TelegramRequest{
+		ChatID:          wl.SilentGroupChats[0].ChatID,
+		Kind:            policy.KindGroupRecap,
+		AdminPreApprove: true,
+	}, "deck.pdf", pdfBytes); !errors.Is(err, policy.ErrSilentGroupWriteBlocked) {
+		t.Fatalf("expected silent group block, got %v", err)
+	}
+	if docCalls.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls for blocked silent group, got %d", docCalls.Load())
+	}
+
+	// 2. Approval-gated group without AdminPreApprove is blocked fail-closed.
+	if _, err := cli.SendDocument(context.Background(), policy.TelegramRequest{
+		ChatID: -100999888,
+		Kind:   policy.KindGroupRecap,
+	}, "deck.pdf", pdfBytes); !errors.Is(err, policy.ErrGroupApprovalRequired) {
+		t.Fatalf("expected group approval block, got %v", err)
+	}
+	if docCalls.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls without AdminPreApprove, got %d", docCalls.Load())
+	}
+
+	// 3. Approved group upload with malformed HTML caption retries cleanly with stripped plain text.
+	dec, err := cli.SendDocument(context.Background(), policy.TelegramRequest{
+		ChatID:          -100999888,
+		Kind:            policy.KindGroupRecap,
+		Text:            `<b>Unclosed &amp; <a href="https://example.com/deck">Slide Deck</a>`,
+		ParseMode:       "HTML",
+		AdminPreApprove: true,
+	}, "/tmp/nested/release-v0.1.1.pdf", pdfBytes)
+	if err != nil || !dec.Allow || docCalls.Load() != 2 {
+		t.Fatalf("expected approved SendDocument with HTML fallback retry, dec=%+v calls=%d err=%v", dec, docCalls.Load(), err)
+	}
+	if gotFilename != "release-v0.1.1.pdf" {
+		t.Fatalf("expected sanitized basename filename, got %q", gotFilename)
+	}
+	if string(gotData) != string(pdfBytes) {
+		t.Fatalf("uploaded PDF payload mismatch: got %q", string(gotData))
+	}
+	if strings.Contains(gotCaption, "<b>") || !strings.Contains(gotCaption, "Slide Deck: https://example.com/deck") {
+		t.Fatalf("expected stripped plain-text caption without raw HTML, got %q", gotCaption)
+	}
+}

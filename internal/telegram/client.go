@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"path"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,7 +22,10 @@ import (
 	"github.com/wjkoh/ghostteam/internal/store"
 )
 
-const maxDownloadBytes = 20 << 20 // 20 MiB ceiling matches Telegram Bot API limit.
+const (
+	maxDownloadBytes       = 20 << 20 // 20 MiB ceiling matches Telegram Bot API download limit.
+	maxUploadDocumentBytes = 50 << 20 // 50 MiB ceiling matches Telegram Bot API sendDocument limit.
+)
 
 type InlineKeyboardMarkup struct {
 	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
@@ -118,6 +124,11 @@ type Chat struct {
 type Sender interface {
 	SendMessage(ctx context.Context, req policy.TelegramRequest, markup *InlineKeyboardMarkup) (policy.Decision, error)
 	AnswerCallback(ctx context.Context, callbackID, text string) error
+}
+
+// DocumentSender uploads policy-gated files (e.g., release PDFs) via Telegram sendDocument.
+type DocumentSender interface {
+	SendDocument(ctx context.Context, req policy.TelegramRequest, filename string, data []byte) (policy.Decision, error)
 }
 
 type FileDownloader interface {
@@ -244,6 +255,118 @@ recordSent:
 		ChatID:      req.ChatID,
 		UserID:      req.ChatID,
 		PayloadJSON: string(body),
+	})
+	return dec, nil
+}
+
+// SendDocument uploads a file (such as a release PDF) through Telegram's sendDocument endpoint.
+// Every upload passes through policy.Engine before any network call so silent-group locks,
+// never_dm blocks, approval gates, snoozes, and /pause invariants can never be bypassed.
+func (c *Client) SendDocument(ctx context.Context, req policy.TelegramRequest, filename string, data []byte) (policy.Decision, error) {
+	dec, err := c.policy.CheckTelegramSend(ctx, req)
+	if err != nil {
+		return dec, err
+	}
+	if !dec.Allow {
+		return dec, nil
+	}
+	if c.token == "" {
+		return dec, errors.New("telegram: bot token not configured")
+	}
+	cleanName := filepath.Base(strings.TrimSpace(filename))
+	if cleanName == "" || cleanName == "." || cleanName == string(filepath.Separator) {
+		return dec, errors.New("telegram: document filename is required")
+	}
+	if len(data) == 0 {
+		return dec, errors.New("telegram: document payload is empty")
+	}
+	if len(data) > maxUploadDocumentBytes {
+		return dec, fmt.Errorf("telegram: document exceeds 50 MiB Bot API limit (%d bytes)", len(data))
+	}
+
+	postDoc := func(caption, parseMode string) (int, []byte, error) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		if err := mw.WriteField("chat_id", strconv.FormatInt(req.ChatID, 10)); err != nil {
+			return 0, nil, err
+		}
+		if caption != "" {
+			if err := mw.WriteField("caption", caption); err != nil {
+				return 0, nil, err
+			}
+			if parseMode != "" {
+				if err := mw.WriteField("parse_mode", parseMode); err != nil {
+					return 0, nil, err
+				}
+			}
+		}
+		part, err := mw.CreateFormFile("document", cleanName)
+		if err != nil {
+			return 0, nil, err
+		}
+		if _, err := part.Write(data); err != nil {
+			return 0, nil, err
+		}
+		if err := mw.Close(); err != nil {
+			return 0, nil, err
+		}
+
+		endpoint := fmt.Sprintf("%s/bot%s/sendDocument", c.baseURL, c.token)
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
+		if err != nil {
+			return 0, nil, err
+		}
+		httpReq.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := c.doHTTP(httpReq)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return resp.StatusCode, raw, nil
+	}
+
+	caption := req.Text
+	parseMode := req.ParseMode
+	status, raw, err := postDoc(caption, parseMode)
+	if err != nil {
+		return dec, err
+	}
+	if status < 200 || status >= 300 {
+		if status == http.StatusBadRequest && parseMode != "" {
+			if strings.EqualFold(parseMode, "HTML") {
+				caption = stripTelegramHTML(caption)
+			}
+			parseMode = ""
+			retryStatus, retryRaw, rErr := postDoc(caption, "")
+			if rErr == nil && retryStatus >= 200 && retryStatus < 300 {
+				goto recordDocSent
+			}
+			if rErr != nil {
+				return dec, rErr
+			}
+			return dec, fmt.Errorf("telegram sendDocument retry status %d: %s", retryStatus, strings.TrimSpace(string(retryRaw)))
+		}
+		return dec, fmt.Errorf("telegram sendDocument status %d: %s", status, strings.TrimSpace(string(raw)))
+	}
+
+recordDocSent:
+	if req.Kind == policy.KindProactiveQuestion && dec.DayKey != "" {
+		_ = c.store.RecordOutbound(ctx, req.ChatID, "telegram", string(req.Kind), dec.DayKey)
+	}
+	auditPayload, _ := json.Marshal(map[string]any{
+		"chat_id":    req.ChatID,
+		"filename":   cleanName,
+		"bytes":      len(data),
+		"caption":    caption,
+		"parse_mode": parseMode,
+	})
+	_, _ = c.store.RecordEvent(ctx, store.Event{
+		Channel:     "telegram",
+		Direction:   "outbound",
+		ChatID:      req.ChatID,
+		UserID:      req.ChatID,
+		PayloadJSON: string(auditPayload),
 	})
 	return dec, nil
 }

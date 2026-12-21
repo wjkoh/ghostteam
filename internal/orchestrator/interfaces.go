@@ -155,12 +155,13 @@ type ProactiveDMMeta struct {
 
 // GroupPostMeta stores the target group metadata and routing rationale for an approval-gated group_post approval.
 type GroupPostMeta struct {
-	GroupName       string  `json:"group_name,omitempty"`
-	Rationale       string  `json:"rationale,omitempty"`
-	ImportanceScore float64 `json:"importance_score,omitempty"`
-	SourceKind      string  `json:"source_kind,omitempty"`
-	ShareTitle      string  `json:"share_title,omitempty"`
-	ShareLink       string  `json:"share_link,omitempty"`
+	GroupName       string   `json:"group_name,omitempty"`
+	Rationale       string   `json:"rationale,omitempty"`
+	ImportanceScore float64  `json:"importance_score,omitempty"`
+	SourceKind      string   `json:"source_kind,omitempty"`
+	ShareTitle      string   `json:"share_title,omitempty"`
+	ShareLink       string   `json:"share_link,omitempty"`
+	AttachmentPaths []string `json:"attachment_paths,omitempty"`
 }
 
 // GroupRouteRequest asks the synthesizer to pick the single best approval-gated Telegram group (or 0 for none)

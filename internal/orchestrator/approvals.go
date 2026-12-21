@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -271,6 +273,32 @@ func (o *Orchestrator) ReviewOutreachApprovalWithMention(ctx context.Context, ap
 		}
 		if !dec.Allow {
 			return rollbackPending(fmt.Errorf("blocked by policy: %s", dec.Reason))
+		}
+		if docSender, ok := o.tg.(telegram.DocumentSender); ok && strings.TrimSpace(apr.MetadataJSON) != "" {
+			var gMeta GroupPostMeta
+			if json.Unmarshal([]byte(apr.MetadataJSON), &gMeta) == nil && len(gMeta.AttachmentPaths) > 0 {
+				for _, rawPath := range gMeta.AttachmentPaths {
+					cleanPath := filepath.Clean(strings.TrimSpace(rawPath))
+					if cleanPath == "" || cleanPath == "." {
+						continue
+					}
+					info, sErr := os.Stat(cleanPath)
+					if sErr != nil || info.IsDir() {
+						return apr, fmt.Errorf("group_post attachment %q unavailable: %v", cleanPath, sErr)
+					}
+					data, rErr := os.ReadFile(cleanPath)
+					if rErr != nil {
+						return apr, fmt.Errorf("read group_post attachment %q: %w", cleanPath, rErr)
+					}
+					if _, dErr := docSender.SendDocument(ctx, policy.TelegramRequest{
+						ChatID:          apr.TargetUserID,
+						Kind:            policy.KindGroupRecap,
+						AdminPreApprove: true,
+					}, filepath.Base(cleanPath), data); dErr != nil {
+						return apr, fmt.Errorf("send group_post attachment %q: %w", filepath.Base(cleanPath), dErr)
+					}
+				}
+			}
 		}
 	case apr.Kind == "onboarding":
 		if err := o.completeOnboardingApproval(ctx, apr, status, actorID); err != nil {
