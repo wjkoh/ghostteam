@@ -3,10 +3,13 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -64,7 +67,8 @@ func TestAudioIngestEndpoints_AuthCheckAndStreamedUpload(t *testing.T) {
 	}
 
 	// 2. Upload without prior check (and without manual header) returns 403.
-	sha := "abcdef0123456789abcdef0123456789"
+	// Use a full 64-char source SHA-256 distinct from the transcoded MP3 payload hash.
+	sha := strings.Repeat("ab", 32)
 	forbReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/audio/upload", bytes.NewReader([]byte("ID3-mp3")))
 	forbReq.Header.Set("Authorization", "Bearer test-audio-token")
 	forbReq.Header.Set(audiowatch.HeaderAudioSHA256, sha)
@@ -99,11 +103,31 @@ func TestAudioIngestEndpoints_AuthCheckAndStreamedUpload(t *testing.T) {
 		t.Fatalf("expected 200 upload quarantine, status=%d out=%+v", chkResp.StatusCode, chkOut)
 	}
 
-	// 4. Now upload succeeds with 202 Accepted and runs async quarantine cleanup cleanly!
-	upReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/audio/upload", bytes.NewReader([]byte("ID3-sample-mp3-bytes")))
+	// 4a. Mismatched X-Upload-SHA256 returns 400 Bad Request.
+	mp3Payload := []byte("ID3-sample-mp3-bytes")
+	badUpReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/audio/upload", bytes.NewReader(mp3Payload))
+	badUpReq.Header.Set("Authorization", "Bearer test-audio-token")
+	badUpReq.Header.Set("Content-Type", "audio/mpeg")
+	badUpReq.Header.Set(audiowatch.HeaderAudioSHA256, sha)
+	badUpReq.Header.Set(audiowatch.HeaderUploadSHA256, strings.Repeat("00", 32))
+	badUpReq.Header.Set(audiowatch.HeaderAudioMode, audiowatch.ModeQuarantine)
+	badUpResp, err := http.DefaultClient.Do(badUpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badUpResp.Body.Close()
+	if badUpResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for mismatched X-Upload-SHA256, got %d", badUpResp.StatusCode)
+	}
+
+	// 4b. Upload succeeds with 202 Accepted when source X-Audio-SHA256 differs from transcoded MP3 payload hash
+	// and X-Upload-SHA256 matches the uploaded MP3 bytes (or is omitted by older watchers).
+	mp3Sum := sha256.Sum256(mp3Payload)
+	upReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/audio/upload", bytes.NewReader(mp3Payload))
 	upReq.Header.Set("Authorization", "Bearer test-audio-token")
 	upReq.Header.Set("Content-Type", "audio/mpeg")
 	upReq.Header.Set(audiowatch.HeaderAudioSHA256, sha)
+	upReq.Header.Set(audiowatch.HeaderUploadSHA256, hex.EncodeToString(mp3Sum[:]))
 	upReq.Header.Set(audiowatch.HeaderAudioMode, audiowatch.ModeQuarantine)
 	upReq.Header.Set(audiowatch.HeaderDevice, "laptop-1")
 	upResp, err := http.DefaultClient.Do(upReq)

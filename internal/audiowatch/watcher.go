@@ -472,6 +472,11 @@ func streamUploadMP3(ctx context.Context, client *http.Client, ep Endpoint, mp3P
 		return UploadResponse{}, fmt.Errorf("transcoded mp3 exceeds %d-byte limit (%d bytes)", MaxUploadBytes, info.Size())
 	}
 
+	uploadSHA, err := hashFileSHA256(mp3Path)
+	if err != nil {
+		return UploadResponse{}, fmt.Errorf("hash transcoded mp3: %w", err)
+	}
+
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.BaseURL+"/api/audio/upload", f)
 	if err != nil {
 		return UploadResponse{}, err
@@ -480,6 +485,7 @@ func streamUploadMP3(ctx context.Context, client *http.Client, ep Endpoint, mp3P
 	httpReq.Header.Set("Authorization", "Bearer "+ep.Token)
 	httpReq.Header.Set("Content-Type", "audio/mpeg")
 	httpReq.Header.Set(HeaderAudioSHA256, sha)
+	httpReq.Header.Set(HeaderUploadSHA256, uploadSHA)
 	if mode != "" {
 		httpReq.Header.Set(HeaderAudioMode, mode)
 	}

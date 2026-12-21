@@ -695,6 +695,7 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 			return
 		}
 		sha := strings.ToLower(strings.TrimSpace(r.Header.Get(audiowatch.HeaderAudioSHA256)))
+		uploadSHA := strings.ToLower(strings.TrimSpace(r.Header.Get(audiowatch.HeaderUploadSHA256)))
 		reqMode := strings.ToLower(strings.TrimSpace(r.Header.Get(audiowatch.HeaderAudioMode)))
 		reqUID := strings.TrimSpace(r.Header.Get(audiowatch.HeaderMeetingUID))
 		device := strings.TrimSpace(r.Header.Get(audiowatch.HeaderDevice))
@@ -734,9 +735,11 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 			return
 		}
 		actualSHA := hex.EncodeToString(hasher.Sum(nil))
-		if len(sha) == 64 && !strings.EqualFold(actualSHA, sha) {
+		// X-Audio-SHA256 identifies the pre-transcode source recording used for deduplication at /api/audio/check.
+		// Verify transport integrity against X-Upload-SHA256 when provided by the client for the transcoded MP3 payload.
+		if uploadSHA != "" && !strings.EqualFold(actualSHA, uploadSHA) {
 			_ = os.Remove(tmpPath)
-			http.Error(w, "sha256 mismatch between X-Audio-SHA256 header and uploaded bytes", http.StatusBadRequest)
+			http.Error(w, "sha256 mismatch between X-Upload-SHA256 header and uploaded bytes", http.StatusBadRequest)
 			return
 		}
 

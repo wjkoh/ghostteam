@@ -10,13 +10,14 @@ const (
 	ModeMeeting    = "meeting"
 	ModeQuarantine = "quarantine"
 
-	HeaderAudioSHA256 = "X-Audio-SHA256"
-	HeaderAudioMode   = "X-Audio-Mode"
-	HeaderMeetingUID  = "X-Meeting-UID"
-	HeaderDevice      = "X-Device"
-	HeaderTitle       = "X-Title"
-	HeaderManual      = "X-Manual-Upload"
-	HeaderDurationSec = "X-Duration-Sec"
+	HeaderAudioSHA256  = "X-Audio-SHA256"
+	HeaderUploadSHA256 = "X-Upload-SHA256"
+	HeaderAudioMode    = "X-Audio-Mode"
+	HeaderMeetingUID   = "X-Meeting-UID"
+	HeaderDevice       = "X-Device"
+	HeaderTitle        = "X-Title"
+	HeaderManual       = "X-Manual-Upload"
+	HeaderDurationSec  = "X-Duration-Sec"
 
 	MaxUploadBytes = 96 << 20 // 96 MiB (~6.5 hours at 32 kbps mono MP3)
 )
