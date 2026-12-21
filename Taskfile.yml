@@ -36,6 +36,11 @@ tasks:
     cmds:
       - go test -v -run TestDashboardVisualQAHeadlessChrome ./internal/web
 
+  test:tg-live:
+    desc: Run opt-in live Telegram Bot API HTML & fallback smoke test (requires GHOSTTEAM_LIVE_TG_TEST=1, TELEGRAM_BOT_TOKEN, TELEGRAM_SMOKE_CHAT_ID)
+    cmds:
+      - GHOSTTEAM_LIVE_TG_TEST=1 go test -v -count=1 -run TestLiveTelegramBotAPIInteraction ./internal/telegram
+
   check:coverage:
     desc: Enforce minimum Go test coverage
     cmds:

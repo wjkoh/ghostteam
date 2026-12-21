@@ -649,7 +649,7 @@ func (o *Orchestrator) maybeCaptureNaturalGoalReply(ctx context.Context, user co
 	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
 		ChatID:    user.TelegramID,
 		Kind:      policy.KindDirectReply,
-		Text:      truncateRunes(reply, o.directReplyLimit()),
+		Text:      truncateTelegramHTML(reply, o.directReplyLimit()),
 		ParseMode: "HTML",
 	}, nil)
 	return true, err
@@ -696,7 +696,7 @@ func (o *Orchestrator) handleListGoalsCommand(ctx context.Context, admin config.
 	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
 		ChatID:    admin.TelegramID,
 		Kind:      policy.KindAdminControl,
-		Text:      truncateRunes(strings.TrimSpace(b.String()), o.directReplyLimit()),
+		Text:      truncateTelegramHTML(strings.TrimSpace(b.String()), o.directReplyLimit()),
 		ParseMode: "HTML",
 	}, nil)
 	return err

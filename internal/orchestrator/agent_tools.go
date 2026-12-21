@@ -1168,7 +1168,7 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 			Decision:   "replied",
 		})
 	}
-	return truncateRunes(strings.TrimSpace(res.Text), maxChars), true
+	return truncateTelegramHTML(strings.TrimSpace(res.Text), maxChars), true
 }
 
 func (o *Orchestrator) runGoalWithAgentLoop(ctx context.Context, goal store.Goal, now time.Time, maxTurns int) (findings string, turns int, toolCalls []string, ok bool) {

@@ -865,7 +865,7 @@ func (o *Orchestrator) finalizeMeetingArtifact(ctx context.Context, art store.Me
 				_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
 					ChatID:    art.OwnerUserID,
 					Kind:      policy.KindDirectReply,
-					Text:      truncateRunes(recap, o.directReplyLimit()),
+					Text:      truncateTelegramHTML(recap, o.directReplyLimit()),
 					ParseMode: "HTML",
 				}, nil)
 			}

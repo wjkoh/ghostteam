@@ -519,7 +519,7 @@ func (o *Orchestrator) notifyAdminsHTML(ctx context.Context, text string) {
 		_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
 			ChatID:    admin.TelegramID,
 			Kind:      policy.KindAdminControl,
-			Text:      truncateRunes(text, o.directReplyLimit()),
+			Text:      truncateTelegramHTML(text, o.directReplyLimit()),
 			ParseMode: "HTML",
 		}, nil)
 	}
