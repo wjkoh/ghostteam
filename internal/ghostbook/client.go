@@ -481,7 +481,7 @@ func (c *Client) DryRunWriteProbe(ctx context.Context) error {
 		return nil
 	}
 	args := map[string]any{
-		"slug":           "__ghostteam_preflight_nonexistent_probe__",
+		"slug":           "ghostteam-preflight-nonexistent-probe",
 		"commit_message": "preflight scope check (dry-run)",
 		"old_text":       "__probe_old__",
 		"new_text":       "__probe_new__",

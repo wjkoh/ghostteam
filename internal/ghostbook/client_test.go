@@ -303,8 +303,8 @@ func TestPreflightRoleScope(t *testing.T) {
 	if !res.Configured || !res.ReadOK || !res.ReadOnlyEnforced || res.Overprivileged || res.Err != nil {
 		t.Fatalf("expected read-only scout pass, got %+v", res)
 	}
-	if !writeProbeDryRun || !strings.Contains(writeProbeSlug, "preflight") {
-		t.Fatalf("expected non-destructive dry_run probe on synthetic slug, got dry_run=%v slug=%q", writeProbeDryRun, writeProbeSlug)
+	if !writeProbeDryRun || !strings.Contains(writeProbeSlug, "preflight") || strings.Contains(writeProbeSlug, "_") {
+		t.Fatalf("expected non-destructive dry_run probe on valid kebab-case slug (no underscores), got dry_run=%v slug=%q", writeProbeDryRun, writeProbeSlug)
 	}
 
 	// 2. Overly-privileged Scout (dry-run succeeds) is flagged.
