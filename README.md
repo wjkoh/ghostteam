@@ -2,7 +2,13 @@
 
 Created: Wednesday, December 16, 2026 at 2:30 PM PST
 
-GhostTeam is a single-binary, pure-Go autonomous AI agent team built to pair with its sibling project [GhostBook](https://github.com/wjkoh/ghostbook). Teammates interact through one Telegram bot, one dedicated email address, and an optional web Approval Inbox, while isolated blind personas guard documentation quality, architectural invariants, and autonomous pull requests.
+GhostTeam is a 24/7, single-binary pure-Go AI agent team paired with [GhostBook](https://github.com/wjkoh/ghostbook). Behind one Telegram bot, one email address, and an optional web Approval Inbox, five specialist agents run around the clock under fail-closed Go guardrails:
+
+- **Scout** joins your Google Meet, Zoom, and Teams calls, ingests audio recordings, reads group chats and emails, and tracks GitHub issues.
+- **Compiler** gardens your [GhostBook](https://github.com/wjkoh/ghostbook) Context Layer autonomously, committing verified decisions and knowledge graph updates through **two blind Editorial Auditors**.
+- **Builder** writes code and unit tests across your repositories inside isolated sandboxes, deploys live PR UI previews, and opens Draft pull requests.
+- **Blind Code Reviewers** audit every pull request independently across security, simplicity, and product impact, fixing or rejecting weak diffs and marking only CI-green PRs Ready for Human Merge.
+- **Coordinator** answers teammates across three latency lanes, reconciles conflicting opinions, and routes every sensitive action through deterministic policy gates and your Approval Inbox.
 
 ![GhostTeam Control Plane and Approval Inbox showing the Autonomous Pipeline & Spend ops strip and live Telegram HTML preview](docs/screenshots/approval-inbox-hero.png)
 
