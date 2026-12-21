@@ -17,19 +17,23 @@ GhostTeam is the execution half of a two-repository open-source stack paired wit
 
 When paired over MCP, GhostTeam observes meetings, group discussions, and GitHub activity, compiles verified decisions into GhostBook chapters and `ONTOLOGY.json` with attributed Git commits, and cites exact GhostBook section links in every reply. GhostTeam also runs standalone with its embedded SQLite memory when no GhostBook URL is configured.
 
-## Core Architecture and Guardrails
+## What GhostTeam Does for Your Team
+
+- **Joins Video Calls Automatically:** Attends invited Google Meet, Zoom, and Microsoft Teams calls from `.ics` calendar invites or `/join` via Recall.ai, captures speaker-attributed audio and in-meeting chat, compiles verified decisions into GhostBook, and drafts participant debriefs.
+- **Ingests Local Audio Recordings:** Accepts `.m4a`, `.mp3`, `.wav`, and `.ogg` files via `ghostteam upload-audio`, the read-only `ghostteam watch-audio` folder daemon, or Telegram voice notes, slices long recordings automatically, transcribes multimodally, and compiles approved takeaways into GhostBook while isolating personal audio under `uploader_only` ACLs.
+- **Compiles Decisions and Reconciles Conflicts:** Monitors Telegram groups, inbound emails, and meetings, patches GhostBook chapters and `ONTOLOGY.json` with attributed Git commits, and surfaces conflicting teammate opinions side by side in the Approval Inbox.
+- **Answers Team Questions in Three Lanes:** Replies to bare greetings in under 50 ms at zero LLM spend, serves everyday grounded Q&A on `GEMINI_HELIUM_MODEL`, and routes deep multi-document audits to `GEMINI_NEON_MODEL` with per-turn timeouts and automatic fallback.
+- **Ships Pre-Vetted Pull Requests and UI Previews:** Scopes GitHub issues, dispatches isolated Cloud Run or Docker coding workers under a dedicated GitHub App bot identity, deploys per-PR Cloud Run UI previews, runs blind 3-persona diff reviews, and promotes only CI-green, reviewed pull requests to humans.
+- **Meets Teams Across Channels:** Connects through Telegram and Email today, with native Slack and Google Chat support for Google Workspace planned next on the same policy layer.
+
+## Architecture and Guardrails
 
 - **Zero-CGO Single Binary:** Compiles to one static Go binary using `modernc.org/sqlite` in WAL mode with zero external runtime dependencies and runs cleanly inside a 512 MiB memory ceiling.
-- **Fail-Closed Policy Engine:** Every outbound Telegram message, email, and GitHub write routes through `internal/policy.Engine` and repository visibility guards. Silent observer groups, `never_dm_observer_only` users, daily rate caps, snooze windows, per-user meeting ACLs, and `/pause` hold deterministically at the server layer.
-- **Autonomous Video Call Attendance:** Joins invited Google Meet, Zoom, and Microsoft Teams calls automatically from `.ics` calendar invites or `/join` via Recall.ai, captures speaker-attributed audio and in-meeting chat, compiles verified decisions into GhostBook, and drafts debriefs under strict per-user ACLs.
-- **Audio File Ingestion and Private Quarantine:** Ingests local `.m4a`, `.mp3`, `.wav`, and `.ogg` recordings via `ghostteam upload-audio`, the read-only `ghostteam watch-audio` folder daemon, or Telegram voice notes. Transcribes audio multimodally, slices long recordings automatically, compiles approved team takeaways into GhostBook, and keeps personal or unscheduled recordings isolated under `uploader_only` ACLs with MCP export and automatic raw audio purge.
-- **Messaging Channels and Roadmap:** Supports Telegram and Email out of the box today, with Slack and Google Chat for Google Workspace planned next on top of the same `internal/policy.Engine`.
-- **Three-Lane Interactive DM Router:** Handles bare greetings in under 50 ms without an LLM call, gates message complexity with a decision model, serves everyday Q&A on a low-latency interactive model configured via `GEMINI_HELIUM_MODEL`, and routes deep multi-turn audits to `GEMINI_NEON_MODEL` with per-turn timeouts and automatic fallback.
-- **Blind Multi-Persona Reviews:** Documentation updates pass through two blind editorial auditors, and autonomous pull requests pass through three blind code reviewers with deterministic Go quorum aggregation, hard-veto safety, and per-persona spend telemetry.
-- **Autonomous Pull Requests and Sandbox Workers:** Supports pure-Go RS256 GitHub App bot identity, isolated Cloud Run or local Docker sandbox workers, per-PR Cloud Run tagged UI previews, and a fail-closed `.git/hooks/pre-push` leak guard.
-- **Standards-Native MCP and A2A v1.0:** Serves a scoped, data-only Streamable HTTP `/mcp` endpoint alongside an official A2A v1.0 `/a2a` agent endpoint with per-user isolated task storage.
-- **Configurable Domain Invariants:** Teams define their own architectural, security, or operational guardrails in `whitelist.json` under `domain_invariants` with zero domain rules hardcoded in Go.
-- **Cloud-Agnostic Secret Contract:** Every secret resolves from direct environment variables, `<KEY>_FILE` secret mounts, or `$CREDENTIALS_DIRECTORY/<KEY>`.
+- **Fail-Closed Policy Engine:** Routes every outbound Telegram message, email, webhook, and GitHub write through `internal/policy.Engine` and visibility guards. Silent observer groups, `never_dm_observer_only` users, daily rate caps, snooze windows, per-user meeting ACLs, and `/pause` hold deterministically at the server layer.
+- **Blind Multi-Persona Reviews:** Gates GhostBook updates through two blind editorial auditors and autonomous pull requests through three blind code reviewers with deterministic Go quorum aggregation, hard-veto safety, and per-persona spend telemetry.
+- **Standards-Native MCP and A2A v1.0:** Serves a scoped, data-only Streamable HTTP `/mcp` endpoint for private meeting export and approvals alongside an official A2A v1.0 `/a2a` endpoint with per-user isolated task storage.
+- **Configurable Domain Invariants:** Lets teams declare their own architectural, security, or operational guardrails in `whitelist.json` under `domain_invariants` with zero domain rules hardcoded in Go.
+- **Cloud-Agnostic Secret Contract:** Resolves every secret from direct environment variables, `<KEY>_FILE` secret mounts, or `$CREDENTIALS_DIRECTORY/<KEY>`, and enforces a fail-closed `.git/hooks/pre-push` secret and deny-list scanner inside coding workers.
 
 ## Web Approval Inbox and Control Plane
 
