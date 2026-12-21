@@ -27,7 +27,7 @@ class TestPrePushLeakGuard(unittest.TestCase):
             f"+const tok = \"{secret_tok}\"\n"
             f"+const pem = \"{pem_header}\"\n"
             "+const tg = \"123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi\"\n"
-            "+const age = \"AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQ\"\n"
+            "+const age = \"" + "AGE-SECRET-KEY-" + "1" + ("Q" * 28) + "\"\n"
         )
         findings = agent_runner.scan_diff_for_leaks(diff)
         self.assertEqual(len(findings), 4)
