@@ -48,13 +48,24 @@ func TestLiveTelegramBotAPIInteraction(t *testing.T) {
 		if msgID <= 0 {
 			return
 		}
+		delCtx, delCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer delCancel()
 		payload, _ := json.Marshal(map[string]any{"chat_id": chatID, "message_id": msgID})
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost,
+		req, _ := http.NewRequestWithContext(delCtx, http.MethodPost,
 			fmt.Sprintf("https://api.telegram.org/bot%s/deleteMessage", token), bytes.NewReader(payload))
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := httpCli.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
+		if err != nil {
+			t.Errorf("deleteMessage(%d) transport error: %v", msgID, err)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var delOut struct {
+			OK          bool   `json:"ok"`
+			Description string `json:"description"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&delOut); err != nil || !delOut.OK {
+			t.Errorf("deleteMessage(%d) failed: status=%d out=%+v err=%v", msgID, resp.StatusCode, delOut, err)
 		}
 	}
 
@@ -251,14 +262,14 @@ func TestLiveTelegramBotAPIInteraction(t *testing.T) {
 	}
 	t.Cleanup(func() { deleteMsg(docMsgID) })
 
-	minimalPDF := []byte("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n")
+	validPDF := buildValidMinimalPDF("GhostTeam Live PDF Smoke Test")
 	docDec, err := cli.SendDocument(ctx, policy.TelegramRequest{
 		ChatID:          chatID,
 		Kind:            kind,
 		Text:            "<b>GhostTeam PDF Smoke</b>",
 		ParseMode:       "HTML",
 		AdminPreApprove: adminPreApprove,
-	}, "ghostteam-smoke.pdf", minimalPDF)
+	}, "ghostteam-smoke.pdf", validPDF)
 	if err != nil || !docDec.Allow || docMsgID <= 0 {
 		t.Fatalf("live Client.SendDocument failed: dec=%+v msg=%d err=%v", docDec, docMsgID, err)
 	}
@@ -277,3 +288,30 @@ func ioNopCloser(r *bytes.Reader) readCloser { return readCloser{r} }
 type readCloser struct{ *bytes.Reader }
 
 func (readCloser) Close() error { return nil }
+
+// buildValidMinimalPDF produces a standards-compliant 1-page PDF 1.4 with a valid xref table.
+func buildValidMinimalPDF(label string) []byte {
+	esc := strings.NewReplacer(`\`, `\\`, `(`, `\(`, `)`, `\)`).Replace(label)
+	stream := fmt.Sprintf("BT /F1 18 Tf 72 720 Td (%s) Tj ET\n", esc)
+	objects := []string{
+		"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+		"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+		"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+		"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+		fmt.Sprintf("5 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", len(stream), stream),
+	}
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	offsets := make([]int, len(objects))
+	for i, obj := range objects {
+		offsets[i] = buf.Len()
+		buf.WriteString(obj)
+	}
+	xrefOffset := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(objects)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects)+1, xrefOffset)
+	return buf.Bytes()
+}
