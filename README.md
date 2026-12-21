@@ -21,6 +21,8 @@ When paired over MCP, GhostTeam observes meetings, group discussions, and GitHub
 
 - **Zero-CGO Single Binary:** Compiles to one static Go binary using `modernc.org/sqlite` in WAL mode with zero external runtime dependencies and runs cleanly inside a 512 MiB memory ceiling.
 - **Fail-Closed Policy Engine:** Every outbound Telegram message, email, and GitHub write routes through `internal/policy.Engine` and repository visibility guards. Silent observer groups, `never_dm_observer_only` users, daily rate caps, snooze windows, per-user meeting ACLs, and `/pause` hold deterministically at the server layer.
+- **Autonomous Video Call Attendance:** Joins invited Google Meet, Zoom, and Microsoft Teams calls automatically from `.ics` calendar invites or `/join` via Recall.ai, captures speaker-attributed audio and in-meeting chat, compiles verified decisions into GhostBook, and drafts debriefs under strict per-user ACLs.
+- **Messaging Channels and Roadmap:** Supports Telegram and Email out of the box today, with Slack and Google Chat for Google Workspace planned next on top of the same `internal/policy.Engine`.
 - **Three-Lane Interactive DM Router:** Handles bare greetings in under 50 ms without an LLM call, gates message complexity with a decision model, serves everyday Q&A on a low-latency interactive model configured via `GEMINI_HELIUM_MODEL`, and routes deep multi-turn audits to `GEMINI_NEON_MODEL` with per-turn timeouts and automatic fallback.
 - **Blind Multi-Persona Reviews:** Documentation updates pass through two blind editorial auditors, and autonomous pull requests pass through three blind code reviewers with deterministic Go quorum aggregation, hard-veto safety, and per-persona spend telemetry.
 - **Autonomous Pull Requests and Sandbox Workers:** Supports pure-Go RS256 GitHub App bot identity, isolated Cloud Run or local Docker sandbox workers, per-PR Cloud Run tagged UI previews, and a fail-closed `.git/hooks/pre-push` leak guard.
@@ -54,7 +56,9 @@ VISUAL_QA_OUT=./tmp-visual-qa go test -v ./internal/web -run TestDashboardVisual
 
 ## Two-Minute Quick Start
 
-### Option 1: Local Static Binary
+### Option 1: Precompiled Release Binary or Local Build
+
+Download a static `CGO_ENABLED=0` binary for Linux, macOS, or Windows from [GitHub Releases](https://github.com/wjkoh/ghostteam/releases) and verify `SHA256SUMS`, or build locally:
 
 ```bash
 cp deploy/env.example .env
