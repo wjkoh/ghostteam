@@ -13,6 +13,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telegram"
 )
 
 // GitHubIssueIntakeMeta holds structured metadata for a teammate product/bug request
@@ -97,7 +98,26 @@ func (o *Orchestrator) findReleaseWatchForSlug(slug string) (config.ReleaseWatch
 	return config.ReleaseWatchConfig{}, false
 }
 
-func (o *Orchestrator) handleStartDeepLink(ctx context.Context, user config.User, payload string) error {
+func telegramGreetingName(tgUser *telegram.User, user config.User) string {
+	if tgUser != nil {
+		fullName := strings.TrimSpace(strings.TrimSpace(tgUser.FirstName) + " " + strings.TrimSpace(tgUser.LastName))
+		if fullName != "" {
+			return fullName
+		}
+		if uname := strings.TrimPrefix(strings.TrimSpace(tgUser.Username), "@"); uname != "" {
+			return "@" + uname
+		}
+	}
+	if name := strings.TrimSpace(user.DisplayName); name != "" {
+		return name
+	}
+	if handle := strings.TrimPrefix(strings.TrimSpace(user.Handle), "@"); handle != "" {
+		return "@" + handle
+	}
+	return "there"
+}
+
+func (o *Orchestrator) handleStartDeepLink(ctx context.Context, user config.User, tgUser *telegram.User, payload string) error {
 	payload = strings.TrimSpace(payload)
 	if payload == "" {
 		welcome := fmt.Sprintf("Ready. Use /board for gaps, /snooze to pause 7d, or email %s.", o.wl.EmailAddress)
@@ -131,10 +151,7 @@ func (o *Orchestrator) handleStartDeepLink(ctx context.Context, user config.User
 		productName = "our product"
 	}
 
-	greetingName := strings.TrimSpace(user.Honorific)
-	if greetingName == "" {
-		greetingName = strings.TrimSpace(user.DisplayName)
-	}
+	greetingName := telegramGreetingName(tgUser, user)
 	intro := fmt.Sprintf(
 		"Hi %s! I am ready to help with %s.%s\n\nAsk any question about recent updates, or tell me any bug, UX polish, or feature request in English or Korean and I will queue it cleanly for review.",
 		greetingName, productName, previewLine,

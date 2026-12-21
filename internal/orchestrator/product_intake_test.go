@@ -10,6 +10,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telegram"
 )
 
 func TestProductIntakeApprovalFlowDeepLinkAndRepoIsolation(t *testing.T) {
@@ -74,12 +75,21 @@ func TestProductIntakeApprovalFlowDeepLinkAndRepoIsolation(t *testing.T) {
 		}
 	}
 
-	// 2. Context-aware /start deep link greets teammate with product preview context.
-	if err := orch.handleStartDeepLink(ctx, teammate, "feedback_app"); err != nil {
+	// 2. Context-aware /start deep link greets teammate with Telegram display name or handle (never job-title honorific).
+	teammateWithTitle := teammate
+	teammateWithTitle.Honorific = "Wrong Title"
+	if err := orch.handleStartDeepLink(ctx, teammateWithTitle, &telegram.User{ID: teammate.TelegramID, FirstName: "Alice", LastName: "Smith", Username: "alice_tg"}, "feedback_app"); err != nil {
 		t.Fatalf("handleStartDeepLink: %v", err)
 	}
-	if len(tg.sent) == 0 || !strings.Contains(tg.sent[len(tg.sent)-1].Text, "https://dev.acme.example") {
-		t.Fatalf("expected contextual deep-link greeting with preview URL, got %+v", tg.sent)
+	gotGreeting := tg.sent[len(tg.sent)-1].Text
+	if !strings.Contains(gotGreeting, "Hi Alice Smith!") || !strings.Contains(gotGreeting, "https://dev.acme.example") || strings.Contains(gotGreeting, "Wrong Title") {
+		t.Fatalf("expected Telegram display-name greeting without honorific, got %q", gotGreeting)
+	}
+	if err := orch.handleStartDeepLink(ctx, teammateWithTitle, &telegram.User{ID: teammate.TelegramID, Username: "alice_tg"}, "feedback_app"); err != nil {
+		t.Fatalf("handleStartDeepLink username fallback: %v", err)
+	}
+	if !strings.Contains(tg.sent[len(tg.sent)-1].Text, "Hi @alice_tg!") {
+		t.Fatalf("expected @handle fallback greeting, got %q", tg.sent[len(tg.sent)-1].Text)
 	}
 
 	// 3. Teammate cannot propose an issue against a non-allowlisted repo (fail-closed).

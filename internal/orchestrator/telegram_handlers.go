@@ -184,7 +184,7 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 				payload = fields[1]
 			}
 		}
-		return o.handleStartDeepLink(ctx, user, payload)
+		return o.handleStartDeepLink(ctx, user, msg.From, payload)
 	}
 
 	if strings.HasPrefix(text, "/board") {

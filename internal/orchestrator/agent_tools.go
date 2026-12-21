@@ -1125,7 +1125,18 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 		strings.TrimRight(o.wl.GhostbookURL, "/"), maxChars,
 	)
 	var prompt strings.Builder
-	fmt.Fprintf(&prompt, "Teammate: %s (%s, role: %s)\n", user.DisplayName, user.Honorific, user.Role)
+	teammateMeta := make([]string, 0, 2)
+	if h := strings.TrimSpace(user.Honorific); h != "" && h != strings.TrimSpace(user.DisplayName) {
+		teammateMeta = append(teammateMeta, h)
+	}
+	if r := strings.TrimSpace(user.Role); r != "" {
+		teammateMeta = append(teammateMeta, "role: "+r)
+	}
+	if len(teammateMeta) > 0 {
+		fmt.Fprintf(&prompt, "Teammate: %s (%s)\n", user.DisplayName, strings.Join(teammateMeta, ", "))
+	} else {
+		fmt.Fprintf(&prompt, "Teammate: %s\n", user.DisplayName)
+	}
 	fmt.Fprintf(&prompt, "Current UTC time: %s\n", time.Now().UTC().Format(time.RFC3339))
 	if strings.TrimSpace(meetingsSummary) != "" {
 		fmt.Fprintf(&prompt, "\nUpcoming calendar snapshot:\n%s\n", truncateRunes(meetingsSummary, 1000))
