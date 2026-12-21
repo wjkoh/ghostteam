@@ -195,7 +195,7 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 		_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
 			ChatID:    user.TelegramID,
 			Kind:      policy.KindDirectReply,
-			Text:      truncateRunes(summary, o.directReplyLimit()),
+			Text:      truncateTelegramHTML(summary, o.directReplyLimit()),
 			ParseMode: "HTML",
 		}, nil)
 		return err
@@ -252,7 +252,7 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
 		ChatID:    user.TelegramID,
 		Kind:      policy.KindDirectReply,
-		Text:      truncateRunes(reply, o.directReplyLimit()),
+		Text:      truncateTelegramHTML(reply, o.directReplyLimit()),
 		ParseMode: "HTML",
 	}, nil)
 	return err

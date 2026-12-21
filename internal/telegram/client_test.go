@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -143,6 +144,7 @@ func TestClientGetFileAndDownloadVoice(t *testing.T) {
 func TestClientGetUpdatesCallbackHTMLFallbackAndMimeInference(t *testing.T) {
 	var sendCalls atomic.Int32
 	var gotCallbackText string
+	var gotFallbackText string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/bottest-token/getUpdates":
@@ -154,6 +156,11 @@ func TestClientGetUpdatesCallbackHTMLFallbackAndMimeInference(t *testing.T) {
 				http.Error(w, `{"ok":false,"description":"Bad Request: can't parse entities"}`, http.StatusBadRequest)
 				return
 			}
+			var body struct {
+				Text string `json:"text"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotFallbackText = body.Text
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":9}}`))
 		case "/bottest-token/answerCallbackQuery":
@@ -187,15 +194,18 @@ func TestClientGetUpdatesCallbackHTMLFallbackAndMimeInference(t *testing.T) {
 		t.Fatalf("GetUpdates: updates=%+v err=%v", updates, err)
 	}
 
-	// HTML parse failure retries once as plain text and succeeds.
+	// HTML parse failure strips raw tags cleanly and retries once as plain text.
 	dec, err := cli.SendMessage(context.Background(), policy.TelegramRequest{
 		ChatID:    10001,
 		Kind:      policy.KindDirectReply,
-		Text:      "<b>Unclosed tag",
+		Text:      `<b>Unclosed tag &amp; <a href="https://example.com/a">Link A</a>`,
 		ParseMode: "HTML",
 	}, nil)
 	if err != nil || !dec.Allow || sendCalls.Load() != 2 {
 		t.Fatalf("expected HTML 400 fallback retry to succeed, dec=%+v calls=%d err=%v", dec, sendCalls.Load(), err)
+	}
+	if strings.Contains(gotFallbackText, "<b>") || strings.Contains(gotFallbackText, "<a ") || !strings.Contains(gotFallbackText, "Link A: https://example.com/a") {
+		t.Fatalf("expected stripped plain-text fallback without raw HTML, got %q", gotFallbackText)
 	}
 
 	if err := cli.AnswerCallback(context.Background(), "cb_1", "Saved"); err != nil || gotCallbackText != "acked" {

@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 
@@ -210,9 +212,12 @@ func (c *Client) SendMessage(ctx context.Context, req policy.TelegramRequest, ma
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		// If Telegram rejects HTML formatting, retry once as plain text so replies never drop.
+		// If Telegram rejects HTML formatting, strip tags cleanly and retry once as plain text so raw HTML never leaks.
 		if resp.StatusCode == http.StatusBadRequest && req.ParseMode != "" {
 			delete(payload, "parse_mode")
+			if strings.EqualFold(req.ParseMode, "HTML") {
+				payload["text"] = stripTelegramHTML(req.Text)
+			}
 			if plainBody, mErr := json.Marshal(payload); mErr == nil {
 				if retryReq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(plainBody)); rErr == nil {
 					retryReq.Header.Set("Content-Type", "application/json")
@@ -241,6 +246,29 @@ recordSent:
 		PayloadJSON: string(body),
 	})
 	return dec, nil
+}
+
+var (
+	reAnchorTag = regexp.MustCompile(`(?is)<a\s+[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>`)
+	reAnyTag    = regexp.MustCompile(`(?s)<[^>]*>?`)
+)
+
+// stripTelegramHTML converts Telegram HTML into readable plain text for HTTP 400 fallback retries.
+func stripTelegramHTML(s string) string {
+	out := reAnchorTag.ReplaceAllStringFunc(s, func(match string) string {
+		m := reAnchorTag.FindStringSubmatch(match)
+		if len(m) != 3 {
+			return match
+		}
+		href := strings.TrimSpace(html.UnescapeString(m[1]))
+		label := strings.TrimSpace(html.UnescapeString(reAnyTag.ReplaceAllString(m[2], "")))
+		if label == "" || label == href {
+			return href
+		}
+		return label + ": " + href
+	})
+	out = reAnyTag.ReplaceAllString(out, "")
+	return strings.TrimSpace(html.UnescapeString(out))
 }
 
 func (c *Client) AnswerCallback(ctx context.Context, callbackID, text string) error {
