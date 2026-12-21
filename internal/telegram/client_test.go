@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -396,5 +397,71 @@ func TestClientSendDocumentPolicyAndHTMLFallback(t *testing.T) {
 	}
 	if strings.Contains(gotCaption, "<b>") || !strings.Contains(gotCaption, "Slide Deck: https://example.com/deck") {
 		t.Fatalf("expected stripped plain-text caption without raw HTML, got %q", gotCaption)
+	}
+
+	// 4. never_dm_observer_only user is blocked fail-closed with 0 additional HTTP calls.
+	beforeCalls := docCalls.Load()
+	var observerID int64
+	for _, u := range wl.Users {
+		if u.Tier == config.TierNeverDM {
+			observerID = u.TelegramID
+			break
+		}
+	}
+	if observerID == 0 {
+		t.Fatal("expected never_dm_observer_only user in whitelist.example.json")
+	}
+	if _, err := cli.SendDocument(context.Background(), policy.TelegramRequest{
+		ChatID: observerID,
+		Kind:   policy.KindDirectReply,
+	}, "deck.pdf", pdfBytes); !errors.Is(err, policy.ErrUserNeverDM) {
+		t.Fatalf("expected never_dm block on SendDocument, got %v", err)
+	}
+
+	// 5. Validation guards: empty filename, empty payload, and >50 MiB payload fail before HTTP.
+	if _, err := cli.SendDocument(context.Background(), policy.TelegramRequest{
+		ChatID: -100999888, Kind: policy.KindGroupRecap, AdminPreApprove: true,
+	}, "   ", pdfBytes); err == nil {
+		t.Fatal("expected error for blank filename")
+	}
+	if _, err := cli.SendDocument(context.Background(), policy.TelegramRequest{
+		ChatID: -100999888, Kind: policy.KindGroupRecap, AdminPreApprove: true,
+	}, "deck.pdf", nil); err == nil {
+		t.Fatal("expected error for empty payload")
+	}
+	if _, err := cli.SendDocument(context.Background(), policy.TelegramRequest{
+		ChatID: -100999888, Kind: policy.KindGroupRecap, AdminPreApprove: true,
+	}, "huge.pdf", make([]byte, maxUploadDocumentBytes+1)); err == nil {
+		t.Fatal("expected error for >50 MiB payload")
+	}
+	if docCalls.Load() != beforeCalls {
+		t.Fatalf("expected 0 HTTP calls for policy/validation rejections, got %d extra", docCalls.Load()-beforeCalls)
+	}
+}
+
+func TestBuildValidMinimalPDFHasValidXrefStructure(t *testing.T) {
+	pdf := buildValidMinimalPDF("Smoke Test (v1)")
+	s := string(pdf)
+	for _, token := range []string{"%PDF-1.4\n", "/Type /Catalog", "/Type /Pages", "/Type /Page", "/MediaBox", "xref\n0 6\n", "startxref\n", "%%EOF\n"} {
+		if !strings.Contains(s, token) {
+			t.Fatalf("generated PDF missing required structure token %q", token)
+		}
+	}
+	// Verify every xref byte offset points directly to its corresponding "N 0 obj" header.
+	xrefStart := strings.Index(s, "xref\n0 6\n")
+	if xrefStart < 0 {
+		t.Fatal("missing xref table")
+	}
+	lines := strings.Split(s[xrefStart:], "\n")
+	for objNum := 1; objNum <= 5; objNum++ {
+		entry := lines[2+objNum]
+		var off int
+		if _, err := fmt.Sscanf(entry, "%10d", &off); err != nil {
+			t.Fatalf("parse xref entry %q: %v", entry, err)
+		}
+		wantPrefix := fmt.Sprintf("%d 0 obj", objNum)
+		if off <= 0 || off+len(wantPrefix) > len(s) || s[off:off+len(wantPrefix)] != wantPrefix {
+			t.Fatalf("xref offset %d for obj %d points to %q, want %q", off, objNum, s[off:min(len(s), off+12)], wantPrefix)
+		}
 	}
 }

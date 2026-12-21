@@ -362,4 +362,30 @@ func TestTelegramBotEndToEndRealClientStrictHTML(t *testing.T) {
 	if len(postCalls) != 2 || postCalls[0].Status != http.StatusOK || postCalls[1].Text != "doc:release-slides.pdf" {
 		t.Fatalf("expected HTML announcement + PDF sendDocument on approval, got %+v", postCalls)
 	}
+
+	// 7. notifyAdminsHTML with >limit HTML + trailing link truncates cleanly with zero 400 retries.
+	before = len(mock.snapshot())
+	orch.notifyAdminsHTML(ctx, longBilingualHTML)
+	notifyCalls := mock.snapshot()[before:]
+	if len(notifyCalls) != 1 || notifyCalls[0].Status != http.StatusOK || notifyCalls[0].ParseMode != "HTML" {
+		t.Fatalf("expected notifyAdminsHTML to pass strict HTML validation on Attempt 1, got %+v", notifyCalls)
+	}
+
+	// 8. /goals HTML output passes strict Telegram HTML validation on Attempt 1.
+	before = len(mock.snapshot())
+	if err := orch.HandleTelegramUpdate(ctx, telegram.Update{
+		UpdateID: 5,
+		Message: &telegram.Message{
+			MessageID: 105,
+			Chat:      telegram.Chat{ID: admin.TelegramID, Type: "private"},
+			From:      &telegram.User{ID: admin.TelegramID, FirstName: "Alice"},
+			Text:      "/goals",
+		},
+	}); err != nil {
+		t.Fatalf("HandleTelegramUpdate /goals: %v", err)
+	}
+	goalCalls := mock.snapshot()[before:]
+	if len(goalCalls) != 1 || goalCalls[0].Status != http.StatusOK || goalCalls[0].ParseMode != "HTML" {
+		t.Fatalf("expected /goals to pass strict HTML validation on Attempt 1, got %+v", goalCalls)
+	}
 }

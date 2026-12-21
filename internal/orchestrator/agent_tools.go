@@ -1108,6 +1108,20 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 	return map[string]any{"error": fmt.Sprintf("unknown tool %q", name)}, nil
 }
 
+func formatTeammatePromptLine(user config.User) string {
+	teammateMeta := make([]string, 0, 2)
+	if h := strings.TrimSpace(user.Honorific); h != "" && h != strings.TrimSpace(user.DisplayName) {
+		teammateMeta = append(teammateMeta, h)
+	}
+	if r := strings.TrimSpace(user.Role); r != "" {
+		teammateMeta = append(teammateMeta, "role: "+r)
+	}
+	if len(teammateMeta) > 0 {
+		return fmt.Sprintf("Teammate: %s (%s)", user.DisplayName, strings.Join(teammateMeta, ", "))
+	}
+	return fmt.Sprintf("Teammate: %s", user.DisplayName)
+}
+
 func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.User, text, meetingsSummary string) (string, bool) {
 	if o.agentLoop == nil {
 		return "", false
@@ -1125,18 +1139,8 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 		strings.TrimRight(o.wl.GhostbookURL, "/"), maxChars,
 	)
 	var prompt strings.Builder
-	teammateMeta := make([]string, 0, 2)
-	if h := strings.TrimSpace(user.Honorific); h != "" && h != strings.TrimSpace(user.DisplayName) {
-		teammateMeta = append(teammateMeta, h)
-	}
-	if r := strings.TrimSpace(user.Role); r != "" {
-		teammateMeta = append(teammateMeta, "role: "+r)
-	}
-	if len(teammateMeta) > 0 {
-		fmt.Fprintf(&prompt, "Teammate: %s (%s)\n", user.DisplayName, strings.Join(teammateMeta, ", "))
-	} else {
-		fmt.Fprintf(&prompt, "Teammate: %s\n", user.DisplayName)
-	}
+	prompt.WriteString(formatTeammatePromptLine(user))
+	prompt.WriteByte('\n')
 	fmt.Fprintf(&prompt, "Current UTC time: %s\n", time.Now().UTC().Format(time.RFC3339))
 	if strings.TrimSpace(meetingsSummary) != "" {
 		fmt.Fprintf(&prompt, "\nUpcoming calendar snapshot:\n%s\n", truncateRunes(meetingsSummary, 1000))
