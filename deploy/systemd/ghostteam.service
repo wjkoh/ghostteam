@@ -14,12 +14,20 @@ ExecStart=/usr/local/bin/ghostteam serve \
   --listen 127.0.0.1:8090
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=95s
 MemoryMax=512M
 Environment=GOMEMLIMIT=384MiB
 CPUQuota=50%
+UMask=0027
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictNamespaces=true
 ReadWritePaths=/var/lib/ghostteam
 PrivateTmp=true
 

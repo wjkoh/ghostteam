@@ -130,7 +130,7 @@ func (r *Runner) Evaluate(ctx context.Context, specs []Spec, sharedEvidence stri
 	var healthyVotes []Vote
 	for i, err := range errs {
 		if err != nil {
-			if !policy.AllowPartialVotes {
+			if !policy.AllowPartialVotes || specs[i].Blocking {
 				return Outcome{}, err
 			}
 			continue

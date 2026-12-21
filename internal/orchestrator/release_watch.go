@@ -857,7 +857,7 @@ func (o *Orchestrator) executePromoteReleaseApproval(ctx context.Context, apr st
 	repoSlug := normalizeRepoSlug(meta.Repo)
 	allowed := false
 	for _, w := range o.wl.ReleaseWatches {
-		if strings.EqualFold(normalizeRepoSlug(w.Repo), repoSlug) && w.AllowApprovalPromote {
+		if strings.EqualFold(normalizeRepoSlug(w.Repo), repoSlug) && (w.AllowApprovalPromote || w.AutoPromote) {
 			allowed = true
 			break
 		}

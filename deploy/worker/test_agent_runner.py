@@ -213,6 +213,52 @@ class TestPrePushLeakGuard(unittest.TestCase):
         res = agent_runner.run_playwright_inspect("http://127.0.0.1:8090/graph", "shot.png", "", [], viewport="tablet")
         self.assertIn("viewport must be", res["error"])
 
+    def test_security_audit_worker_guards(self):
+        # 1. Spoofed localhost hostnames and metadata internal hosts rejected by playwright_inspect.
+        for bad_url in (
+            "http://localhost.evil.com/steal",
+            "http://127.0.0.1.nip.io/steal",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "http://169.254.169.254/latest/meta-data/",
+        ):
+            res = agent_runner.run_playwright_inspect(bad_url, "shot.png", "", [])
+            self.assertIn("error", res, f"expected error for unsafe URL {bad_url}")
+
+        # 2. Path traversal in repo slug rejected by run_github_pr.
+        orig_tok = os.environ.get("GITHUB_TOKEN")
+        os.environ["GITHUB_TOKEN"] = "ghs_dummy"
+        try:
+            res = agent_runner.run_github_pr({"action": "comment", "repo": "acme/demo/../../orgs/x", "body": "hi"})
+            self.assertIn("invalid repo slug", res.get("error", ""))
+        finally:
+            if orig_tok is None:
+                os.environ.pop("GITHUB_TOKEN", None)
+            else:
+                os.environ["GITHUB_TOKEN"] = orig_tok
+
+        # 3. init_github_app_token always scrubs GITHUB_APP_PRIVATE_KEY from os.environ even on error.
+        os.environ["GITHUB_APP_ID"] = "123"
+        os.environ["GITHUB_APP_INSTALLATION_ID"] = "456"
+        os.environ["GITHUB_APP_PRIVATE_KEY"] = "NOT_A_VALID_PEM"
+        try:
+            self.assertFalse(agent_runner.init_github_app_token())
+            self.assertNotIn("GITHUB_APP_PRIVATE_KEY", os.environ)
+        finally:
+            os.environ.pop("GITHUB_APP_ID", None)
+            os.environ.pop("GITHUB_APP_INSTALLATION_ID", None)
+            os.environ.pop("GITHUB_APP_PRIVATE_KEY", None)
+
+        # 4. Google API keys and Resend webhook secrets caught by scan_diff_for_leaks.
+        diff = (
+            "+++ b/config.go\n"
+            "+key := \"AIza" + ("B" * 35) + "\"\n"
+            "+sec := \"whsec_" + ("C" * 24) + "\"\n"
+        )
+        findings = agent_runner.scan_diff_for_leaks(diff)
+        joined = "\n".join(findings)
+        self.assertIn("google_api_key", joined)
+        self.assertIn("webhook_secret", joined)
+
     def test_compact_history_tool_outputs_preserves_recent_and_part_counts(self):
         big_file = "A" * 1200 + "\nMIDDLE_SECTION\n" + "Z" * 1200
         big_stdout = "OUT_HEAD " * 150 + "OUT_TAIL " * 150

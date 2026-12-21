@@ -335,8 +335,8 @@ func TestGroupRecapCharacterLimitInvariantAndSendRollback(t *testing.T) {
 	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: ftg})
 	ctx := context.Background()
 
-	richHTML := "<b>Acme Singapore SFO Discovery Call Summary</b>\n<i>Dec 16, Team Sync</i>\n\n" +
-		strings.Repeat("Detailed findings covering 50~60% US allocation and 2~3% quarterly credit yield. ", 16) +
+	richHTML := "<b>Acme Engineering Discovery Call Summary</b>\n<i>Dec 16, Team Sync</i>\n\n" +
+		strings.Repeat("Detailed findings covering 50~60% latency reduction and 2~3% p99 tail headroom improvements. ", 16) +
 		"\n\n<b>Master Book Updates</b>\n<blockquote>" +
 		"• <a href=\"https://book.example.com/chapters/briefing-1\">Briefing</a>\n" +
 		"• <a href=\"https://book.example.com/chapters/03-gtm#wedge\">Chapter 3</a>\n" +

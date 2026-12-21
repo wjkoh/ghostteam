@@ -336,16 +336,29 @@ func (o *Orchestrator) RunWeeklyCodebaseAudit(ctx context.Context, now time.Time
 			repoSlug, branch, truncateRunes(headSHA, 10), repoSlug,
 		)
 
+		isPrivate := o.isGitHubRepoPrivate(ctx, owner, repoName)
+		auditTools := o.buildAgentTools(true)
+		auditExec := func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
+			return o.executeAgentTool(tctx, true, adminUser, name, args)
+		}
+		if !isPrivate {
+			auditTools = filterPublicRepoTools(auditTools)
+			auditExec = func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
+				if !isPublicRepoSafeTool(name) {
+					return map[string]any{"error": fmt.Sprintf("tool %q is blocked on public repository audits", name)}, nil
+				}
+				return o.executeAgentTool(tctx, true, adminUser, name, args)
+			}
+		}
+
 		res, aErr := o.agentLoop.RunAgentLoop(ctx, AgentLoopRequest{
 			Operation:     llmOpCodebaseAudit,
 			ThinkingLevel: "HIGH",
 			SystemPrompt:  systemPrompt,
 			UserPrompt:    fmt.Sprintf("Audit `%s` starting from the repository root and key source files.", repoSlug),
 			MaxTurns:      12,
-			Tools:         o.buildAgentTools(true),
-			Execute: func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
-				return o.executeAgentTool(tctx, true, adminUser, name, args)
-			},
+			Tools:         auditTools,
+			Execute:       auditExec,
 		})
 		if aErr != nil {
 			o.log.Warn("weekly codebase audit agent loop failed; applying 1h retry backoff", "repo", repoSlug, "sha", truncateRunes(headSHA, 10), "err", aErr)

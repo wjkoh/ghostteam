@@ -169,10 +169,15 @@ func (c *PRReviewClient) GetPullRequest(ctx context.Context, owner, repo string,
 		snap.URL = fmt.Sprintf("https://github.com/%s/%s/pull/%d", owner, repo, number)
 	}
 
-	// Fetch unified diff (capped at 60 KiB).
-	if dStatus, dRaw, dErr := c.do(ctx, http.MethodGet, prURL, "application/vnd.github.v3.diff", nil, 60<<10); dErr == nil && dStatus >= 200 && dStatus < 300 {
-		snap.Diff = string(dRaw)
+	// Fetch unified diff (capped at 256 KiB before generated-file filtering; fail closed on fetch error).
+	dStatus, dRaw, dErr := c.do(ctx, http.MethodGet, prURL, "application/vnd.github.v3.diff", nil, 256<<10)
+	if dErr != nil {
+		return PRSnapshot{}, fmt.Errorf("builder: fetch PR diff: %w", dErr)
 	}
+	if dStatus < 200 || dStatus >= 300 {
+		return PRSnapshot{}, fmt.Errorf("builder: fetch PR diff HTTP %d", dStatus)
+	}
+	snap.Diff = string(dRaw)
 
 	// Fetch GitHub Actions check runs for HeadSHA.
 	snap.CIStatus, snap.CISummary = c.fetchCIStatus(ctx, owner, repo, snap.HeadSHA)

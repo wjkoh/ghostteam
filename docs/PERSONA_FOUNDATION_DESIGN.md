@@ -126,7 +126,7 @@ type QuorumPolicy struct {
 	MinAvgScore       float64 // Optional average floor, e.g. 0.85 for dev proposals
 	MildDissentMin    float64 // Default 0.65; non-blocking dissent >= threshold passes on majority
 	MaxFixRounds      int     // Default 2 for PRs, 1 for book chapters, 0 for proposals
-	RequireAllHealthy bool    // Default true: any persona transport or parse error fails closed
+	AllowPartialVotes bool    // Default false (fail-closed): any persona transport or parse error aborts the panel
 	ExternalBlocker   bool    // True when deterministic check failed, e.g. CI failure
 	ExternalBlockName string  // Label when ExternalBlocker is true, e.g. "CI Failed"
 }
@@ -154,7 +154,7 @@ type Outcome struct {
 
 1. **Zero Peer Leakage:** `Runner.Evaluate` spawns one goroutine per `Spec`, builds that persona's prompt solely from its own `SystemPrompt` and `BuildEvidence(spec.ID)`, and never passes another persona's output into any request.
 2. **Per-Call Timeout and Transient Retry:** Each goroutine derives a bounded 90-second child context and performs up to two attempts with brief jittered backoff on transient transport or HTTP 5xx errors so brief upstream blips do not stall ingestion.
-3. **Fail-Closed Error Policy:** When `RequireAllHealthy` is true, any persistent upstream error, timeout, or unparseable JSON from any persona aborts the panel and returns an error rather than approving on a reduced quorum. Async PR queue callers retain the item for the next 60-second tick. Synchronous book compilation callers in `"enforce"` mode never silently drop or blindly auto-write the chapter; they save the draft as a pending `book_patch` approval card noting that the editorial audit was unavailable.
+3. **Fail-Closed Error Policy:** When `AllowPartialVotes` is false (the default), any persistent upstream error, timeout, or unparseable JSON from any persona aborts the panel and returns an error rather than approving on a reduced quorum. Async PR queue callers retain the item for the next 60-second tick. Synchronous book compilation callers in `"enforce"` mode never silently drop or blindly auto-write the chapter; they save the draft as a pending `book_patch` approval card noting that the editorial audit was unavailable.
 4. **Score Overrides Label and Average Floor:** If a model emits `verdict: "approve"` with `score < MinPassScore`, `quorum.go` deterministically downgrades the verdict to `request_changes`. When `MinAvgScore` is positive and `AvgScore < MinAvgScore`, quorum blocks approval even if individual scores barely pass.
 5. **Human Escalation Precedence:** If any persona emits `needs_human_decision: true` with a non-empty `decision_question` and no hard veto occurred, `quorum.go` returns `DecisionEscalate` so the caller routes to a human decision card instead of coding.
 6. **Strict Blocking Role Enforcement:** A persona with `Blocking: true` can never be outvoted by a 2-of-3 or 3-of-4 majority.
@@ -374,7 +374,7 @@ Build from a clean committed revision so local uncommitted work never leaks into
 
 Every section of this design was audited line by line before implementation. Seven concrete edge cases surfaced during review and were resolved directly in the specification above:
 
-1. **Single-Persona Timeout Handling:** Early drafts allowed a 2-of-3 quorum to pass if one persona timed out on HTTP 503. That violates fail-closed security if the timed-out persona is `architect_security` or `fact_confidentiality`. Fixed by setting `RequireAllHealthy: true` as the default with a 2-attempt transient retry so upstream blips recover cleanly without downgrading security.
+1. **Single-Persona Timeout Handling:** Early drafts allowed a 2-of-3 quorum to pass if one persona timed out on HTTP 503. That violates fail-closed security if the timed-out persona is `architect_security` or `fact_confidentiality`. Fixed by setting `AllowPartialVotes: false` as the default (and always failing closed on `Blocking: true` personas) with a 2-attempt transient retry so upstream blips recover cleanly without downgrading security.
 2. **Synchronous Book Compilation Failure Recovery:** Unlike the async 60-second PR review queue, book compilation runs synchronously during meeting ingestion. If an editorial audit still errors after retry under `"enforce"` mode, dropping the draft loses meeting knowledge while auto-writing bypasses the gate. Fixed by escalating unavailable-audit drafts into the Approval Inbox as pending `book_patch` cards.
 3. **Missing Revision Feedback Plumbing:** `EditorialDraftRequest` currently has no field to feed Round 1 auditor critiques back to the Writer. Fixed by adding `RevisionFeedback string` to `EditorialDraftRequest` and defining the narrow `EditorialReviewPanel` interface in `internal/orchestrator/interfaces.go`.
 4. **Proposal Average Floor and Escalation Parity:** `EvaluateProposal` requires `AvgScore ≥ 0.85` plus `DecisionEscalate` routing for product trade-offs. Fixed by adding `MinAvgScore` and `DecisionEscalate` precedence directly into `persona.QuorumPolicy` so all three tracks share one clean quorum engine without special cases.

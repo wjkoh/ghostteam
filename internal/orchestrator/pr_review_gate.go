@@ -332,6 +332,12 @@ func (o *Orchestrator) prReviewPanel() PRReviewPanel {
 // EnqueuePRForReview registers a newly opened Ready-for-Review PR into the 1-round multi-persona GitHub PR review gate,
 // requests configured human reviewers (skipping self-author safely), and records the handoff trajectory.
 func (o *Orchestrator) EnqueuePRForReview(ctx context.Context, repo, title, branch, prURL, taskID, summary string, now time.Time, linkedIssues ...int) bool {
+	o.prGateMu.Lock()
+	defer o.prGateMu.Unlock()
+	return o.enqueuePRForReviewLocked(ctx, repo, title, branch, prURL, taskID, summary, now, linkedIssues...)
+}
+
+func (o *Orchestrator) enqueuePRForReviewLocked(ctx context.Context, repo, title, branch, prURL, taskID, summary string, now time.Time, linkedIssues ...int) bool {
 	owner, repoName, number, ok := builder.ParsePRURL(prURL)
 	if !ok {
 		return false
@@ -462,6 +468,9 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 	processed := func() int {
 		o.prGateMu.Lock()
 		defer o.prGateMu.Unlock()
+		if paused, _ := o.store.IsPaused(ctx); paused {
+			return 0
+		}
 		panel := o.prReviewPanel()
 		if o.prGitHub == nil || panel == nil {
 			return 0
@@ -1279,6 +1288,10 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 			o.log.Warn("failed closing stale autonomous PR", "repo", item.Repo, "pr", item.PRNumber, "err", cErr)
 			return true, false
 		}
+		o.releaseLinkedIssuesOnPRClosedWithoutMerge(ctx, item.Owner, item.RepoName, snap.URL, item.LinkedIssues, snap.Body, "Auto-closed after 7 days with no merge or reviewer activity.", false)
+		reviewTicket := fmt.Sprintf("pr:%s:%d", strings.ToLower(item.Repo), item.PRNumber)
+		_ = o.store.CancelPendingApprovalsForTicket(ctx, reviewTicket, "auto-closed: PR stale after 7 days")
+		o.cleanupPRPreviewIfConfigured(ctx, item.Repo, item.PRNumber)
 		_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 			ActorID:    primaryAdminID,
 			EventType:  "pr_stale_closed",
@@ -1298,12 +1311,12 @@ func (o *Orchestrator) notifyPRSpendCapOnce(ctx context.Context, item *trackedPR
 	}
 	item.SpendCapNotified = true
 	_ = o.prGitHub.PostIssueComment(ctx, item.Owner, item.RepoName, item.PRNumber,
-		fmt.Sprintf("### 💰 Per-PR Automation Cap Reached\n\nThis autonomous PR reached its per-PR automation cap (\\$%.2f / %d human fix rounds). Pausing automatic pushes so a human reviewer can take over cleanly.", prReviewMaxSpendUSD, prReviewMaxHumanFixRounds))
+		fmt.Sprintf("### 💰 Per-PR Automation Cap Reached\n\nThis autonomous PR reached its per-PR automation cap ($%.2f / %d human fix rounds). Pausing automatic pushes so a human reviewer can take over cleanly.", prReviewMaxSpendUSD, prReviewMaxHumanFixRounds))
 	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
 		ActorID:    primaryAdminID,
 		EventType:  "pr_spend_cap_reached",
 		BeforeText: fmt.Sprintf("%s #%d", item.Repo, item.PRNumber),
-		AfterText:  fmt.Sprintf("Paused further auto-fixes at est \\$%.2f on %s", item.EstimatedSpendUSD, snap.URL),
+		AfterText:  fmt.Sprintf("Paused further auto-fixes at est $%.2f on %s", item.EstimatedSpendUSD, snap.URL),
 		Decision:   "spend_cap_paused",
 	})
 }

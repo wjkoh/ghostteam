@@ -129,7 +129,8 @@ func (s *Store) HasActiveUserAPITokenWithScope(ctx context.Context, scope string
 			return false, err
 		}
 		for _, sc := range strings.Split(raw, ",") {
-			if strings.ToLower(strings.TrimSpace(sc)) == req {
+			norm := strings.ToLower(strings.TrimSpace(sc))
+			if norm == "*" || norm == req {
 				return true, nil
 			}
 		}
@@ -139,8 +140,13 @@ func (s *Store) HasActiveUserAPITokenWithScope(ctx context.Context, scope string
 
 func (s *Store) RevokeUserAPIToken(ctx context.Context, hashPrefix string) (int64, error) {
 	prefix := strings.ToLower(strings.TrimSpace(hashPrefix))
-	if len(prefix) < 8 {
-		return 0, errors.New("store: token hash prefix must be at least 8 hex characters")
+	if len(prefix) < 8 || len(prefix) > 64 {
+		return 0, errors.New("store: token hash prefix must be 8 to 64 hex characters")
+	}
+	for _, r := range prefix {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return 0, errors.New("store: token hash prefix must contain only hex characters")
+		}
 	}
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	res, err := s.db.ExecContext(ctx, `

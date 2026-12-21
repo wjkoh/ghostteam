@@ -111,6 +111,12 @@ func ExtractIssueNumbers(targetRepo, text string) []int {
 	return out
 }
 
+var (
+	closingURLRE   = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)`)
+	closingRepoRE  = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)\b`)
+	closingLocalRE = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#([1-9][0-9]*)\b`)
+)
+
 // ExtractClosingIssueNumbers extracts only explicit closing references (Closes/Fixes/Resolves #N)
 // or full GitHub issue URLs paired with closing keywords from a pull request body.
 func ExtractClosingIssueNumbers(targetRepo, text string) []int {
@@ -123,19 +129,16 @@ func ExtractClosingIssueNumbers(targetRepo, text string) []int {
 		}
 	}
 
-	closingURLRE := regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]*)`)
 	for _, m := range closingURLRE.FindAllStringSubmatch(text, -1) {
 		if len(m) == 4 && (targetNorm == "" || strings.EqualFold(m[1]+"/"+m[2], targetNorm)) {
 			add(m[3])
 		}
 	}
-	closingRepoRE := regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)\b`)
 	for _, m := range closingRepoRE.FindAllStringSubmatch(text, -1) {
 		if len(m) == 3 && (targetNorm == "" || strings.EqualFold(m[1], targetNorm)) {
 			add(m[2])
 		}
 	}
-	closingLocalRE := regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#([1-9][0-9]*)\b`)
 	for _, m := range closingLocalRE.FindAllStringSubmatch(text, -1) {
 		if len(m) == 2 {
 			add(m[1])

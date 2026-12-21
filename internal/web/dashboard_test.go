@@ -209,7 +209,7 @@ func TestRenderTelegramPreviewHTMLSanitizesAndFormats(t *testing.T) {
 		"<blockquote>",
 		`<a href="https://book.example.com/chapters/briefing" target="_blank" rel="noopener">Briefing</a>`,
 		"&lt;script&gt;alert(1)&lt;/script&gt;",
-		"&lt;a href=&#34;javascript:evil()&#34;&gt;bad</a>",
+		"&lt;a href=&#34;javascript:evil()&#34;&gt;bad",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expected preview to contain %q, got %q", want, got)
@@ -341,7 +341,7 @@ func TestDashboardOpsSummaryZeroStateAndPopulatedMetrics(t *testing.T) {
 		"Autonomous Pipeline &amp; Spend",
 		"$0.00",
 		"0 active",
-		"Peak $0.00 / $2.00 cap",
+		"Peak $0.00 / $25.00 cap",
 		"0 / 2",
 		"Golden Eval Tasks",
 	} {
@@ -393,7 +393,7 @@ func TestDashboardOpsSummaryZeroStateAndPopulatedMetrics(t *testing.T) {
 		"$0.41",
 		"1 today · 2 7d calls",
 		"2 active",
-		"Peak $1.35 / $2.00 cap",
+		"Peak $1.35 / $25.00 cap",
 		"2 / 3",
 		`<div class="ops-v">2</div>`,
 	} {

@@ -100,12 +100,14 @@ case "$TASK_KIND" in
     mkdir -p "$TMPDIR/slices"
     ffmpeg -hide_banner -loglevel error -i "$TMPDIR/input.mp3" -f segment -segment_time "$SEG_SECS" -c copy "$TMPDIR/slices/part_%03d.mp3"
     SLICES_JSON="[]"
+    shopt -s nullglob
     for f in "$TMPDIR"/slices/part_*.mp3; do
       base=$(basename "$f")
       dst="${OUT_PREFIX%/}/${base}"
       upload_gcs "$f" "$dst" "audio/mpeg"
       SLICES_JSON=$(echo "$SLICES_JSON" | jq --arg u "$dst" '. + [$u]')
     done
+    shopt -u nullglob
     jq -n --arg task_id "$TASK_ID" --arg kind "$TASK_KIND" --argjson slices "$SLICES_JSON" \
       '{status:"ok", task_id:$task_id, kind:$kind, slices:$slices}' > "$RESULT_FILE"
     ;;
@@ -147,6 +149,10 @@ NODEEOF
 esac
 
 cat "$RESULT_FILE"
+if [[ -n "${LOCAL_RESULT_FILE:-}" ]]; then
+  mkdir -p "$(dirname "$LOCAL_RESULT_FILE")"
+  cp "$RESULT_FILE" "$LOCAL_RESULT_FILE"
+fi
 if [[ -n "$RESULT_GCS_URI" ]]; then
   upload_gcs "$RESULT_FILE" "$RESULT_GCS_URI" "application/json"
 fi

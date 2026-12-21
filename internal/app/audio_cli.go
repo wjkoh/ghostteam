@@ -29,7 +29,7 @@ func RunWatchAudioCLI(args []string) error {
 	fs := flag.NewFlagSet("watch-audio", flag.ContinueOnError)
 	var (
 		dir          = fs.String("dir", "", "Read-only directory containing recorded audio files")
-		statePath    = fs.String("state", defaultWatchStatePath(), "Path to local state JSON (kept outside Syncthing)")
+		statePath    = fs.String("state", defaultWatchStatePath(), "Path to local state JSON (kept outside file-sync directories)")
 		device       = fs.String("device", "", "Optional device label override")
 		interval     = fs.Duration("interval", 60*time.Second, "Polling interval")
 		sinceStr     = fs.String("since", "", "Optional RFC3339 lower bound on file mtime")

@@ -295,7 +295,7 @@ func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.Use
 	for _, m := range resolveVisibleUpcomingMeetings(meetings, now, 14*24*time.Hour) {
 		fmt.Fprintf(&mb, "- %s at %s (%s)\n", m.Summary, m.StartUTC.In(loc).Format("2006-01-02 3:04 PM MST"), m.MeetingURL)
 	}
-	if artifacts, err := o.store.ListRecentMeetingArtifacts(ctx, 3); err == nil && len(artifacts) > 0 {
+	if artifacts, err := o.store.ListAccessibleMeetingArtifacts(ctx, user.TelegramID, user.Emails, 3); err == nil && len(artifacts) > 0 {
 		mb.WriteString("\nRecently captured meeting notes:\n")
 		for _, a := range artifacts {
 			title := strings.TrimSpace(a.Title)

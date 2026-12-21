@@ -84,7 +84,7 @@ func TestGoldenEvalPRCapturePreTruncationScrubAndRoleBookRouting(t *testing.T) {
 	}
 
 	// 2. Per-role GhostBook routing: Scout read tools hit scoutBook; Compiler patches hit compilerBook.
-	if _, err := orch.executeAgentTool(ctx, true, config.User{TelegramID: 10001, Tier: config.TierPilotAdmin}, "search_book", map[string]any{"query": "barbell"}); err != nil {
+	if _, err := orch.executeAgentTool(ctx, true, config.User{TelegramID: 10001, Tier: config.TierPilotAdmin}, "search_book", map[string]any{"query": "acme"}); err != nil {
 		t.Fatalf("search_book: %v", err)
 	}
 	if _, err := orch.executeAgentTool(ctx, true, config.User{TelegramID: 10001, Tier: config.TierPilotAdmin}, "read_chapter", map[string]any{"slug": "01-overview"}); err != nil {

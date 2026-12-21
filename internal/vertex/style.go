@@ -32,7 +32,7 @@ func SanitizeTelegramStyle(text string) string {
 	i := 0
 	for i < len(text) {
 		if text[i] == '<' {
-			if end := strings.IndexByte(text[i:], '>'); end > 0 {
+			if end := strings.IndexByte(text[i:], '>'); end > 0 && isTelegramStyleTag(text[i:i+end+1]) {
 				out.WriteString(text[i : i+end+1])
 				i += end + 1
 				continue
@@ -62,6 +62,29 @@ func SanitizeTelegramStyle(text string) string {
 		lines[idx] = strings.TrimRight(line, " \t")
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func isTelegramStyleTag(tok string) bool {
+	if len(tok) < 3 || tok[0] != '<' || tok[len(tok)-1] != '>' {
+		return false
+	}
+	inner := strings.TrimSpace(tok[1 : len(tok)-1])
+	if inner == "" {
+		return false
+	}
+	if strings.HasPrefix(inner, "/") {
+		inner = strings.TrimSpace(inner[1:])
+	}
+	fields := strings.Fields(inner)
+	if len(fields) == 0 {
+		return false
+	}
+	switch strings.ToLower(fields[0]) {
+	case "b", "strong", "i", "em", "u", "s", "del", "code", "pre", "blockquote", "a", "tg-spoiler":
+		return true
+	default:
+		return false
+	}
 }
 
 func cleanTelegramProseChunk(s string) string {

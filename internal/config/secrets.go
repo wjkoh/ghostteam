@@ -25,7 +25,7 @@ func SecretEnv(key string) string {
 			}
 		}
 	}
-	if credDir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); credDir != "" {
+	if credDir := strings.TrimSpace(os.Getenv("CREDENTIALS_DIRECTORY")); credDir != "" && isSafeSecretKey(key) {
 		if raw, err := os.ReadFile(filepath.Join(credDir, key)); err == nil {
 			if v := strings.TrimSpace(string(raw)); v != "" {
 				return v
@@ -33,4 +33,16 @@ func SecretEnv(key string) string {
 		}
 	}
 	return ""
+}
+
+func isSafeSecretKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for _, r := range key {
+		if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_') {
+			return false
+		}
+	}
+	return true
 }

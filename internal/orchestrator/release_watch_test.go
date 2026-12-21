@@ -23,7 +23,7 @@ func (s stubTokenSource) Token(context.Context) (string, error) { return s.tok, 
 func TestReleaseReadinessWatcherPromotionAndAnomalyAlerts(t *testing.T) {
 	ctx := context.Background()
 	var shadowPayload shadowTelemetryPayload
-	shadowPayload.App = "aftershock"
+	shadowPayload.App = "service-alpha"
 	shadowPayload.Channel = "shadow"
 	shadowPayload.Service = "acme-shadow.service"
 	shadowPayload.CollectedAtUTC = "2026-12-19T07:00:00Z"
@@ -67,9 +67,9 @@ func TestReleaseReadinessWatcherPromotionAndAnomalyAlerts(t *testing.T) {
 	}
 	wl.ReleaseWatches = []config.ReleaseWatchConfig{
 		{
-			Name:            "Aftershock",
-			Repo:            "acme/aftershock",
-			TelemetryGCSURI: "gs://test-bucket/aftershock/telemetry/shadow-latest.json",
+			Name:            "Service Alpha",
+			Repo:            "acme/service-alpha",
+			TelemetryGCSURI: "gs://test-bucket/service-alpha/telemetry/shadow-latest.json",
 			ProdHealthURL:   srv.URL + "/prod/healthz",
 			MinSoakHours:    24,
 			MaxRecentErrors: 0,
@@ -130,13 +130,22 @@ func TestReleaseReadinessWatcherPromotionAndAnomalyAlerts(t *testing.T) {
 		t.Fatalf("expected Shadow Soak Alert, got %q", tg.sent[len(tg.sent)-1].Text)
 	}
 
-	// 4. Read-only agent tool check_release_readiness returns structured status + optional log_tail.
-	toolRes, err := orch.executeAgentTool(ctx, true, config.User{TelegramID: 10001, Role: "admin"}, "check_release_readiness", map[string]any{
-		"repo":         "aftershock",
+	// 4. Read-only agent tool check_release_readiness returns structured status + optional log_tail for admin, and denies non-admin.
+	toolRes, err := orch.executeAgentTool(ctx, true, config.User{TelegramID: 10001, Tier: config.TierPilotAdmin, Role: "admin"}, "check_release_readiness", map[string]any{
+		"repo":         "service-alpha",
 		"include_logs": true,
 	})
 	if err != nil {
 		t.Fatalf("check_release_readiness tool error: %v", err)
+	}
+	nonAdminRes, err := orch.executeAgentTool(ctx, true, config.User{TelegramID: 10002, Tier: config.TierProactivePilot}, "check_release_readiness", map[string]any{
+		"repo": "service-alpha",
+	})
+	if err != nil {
+		t.Fatalf("non-admin check_release_readiness unexpected err: %v", err)
+	}
+	if _, hasErr := nonAdminRes["error"]; !hasErr {
+		t.Fatalf("expected non-admin check_release_readiness to be denied, got %+v", nonAdminRes)
 	}
 	reports, ok := toolRes["reports"].([]ReleaseReadinessReport)
 	if !ok || len(reports) != 1 {

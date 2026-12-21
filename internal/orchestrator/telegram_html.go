@@ -71,7 +71,12 @@ func truncateTelegramHTML(s string, maxRunes int) string {
 
 			// Opening tag (ignore self-closing tags if any).
 			selfClosing := strings.HasSuffix(inner, "/")
-			tagName := strings.ToLower(strings.Fields(strings.TrimSuffix(inner, "/"))[0])
+			fields := strings.Fields(strings.TrimSuffix(inner, "/"))
+			if len(fields) == 0 {
+				i += end + 1
+				continue
+			}
+			tagName := strings.ToLower(fields[0])
 			if tagName == "" {
 				i += end + 1
 				continue

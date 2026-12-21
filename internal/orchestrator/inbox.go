@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -38,6 +39,10 @@ func isInboxGoal(g store.Goal) bool {
 
 // validateWaitCondition checks that every comma-separated readiness predicate uses a supported scheme.
 func validateWaitCondition(raw string) error {
+	return validateWaitConditionWithAllowedBase(raw, "")
+}
+
+func validateWaitConditionWithAllowedBase(raw, allowedBaseURL string) error {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil
@@ -50,14 +55,8 @@ func validateWaitCondition(raw string) error {
 		switch {
 		case strings.HasPrefix(clause, "http_200:"), strings.HasPrefix(clause, "http_ok:"):
 			target := strings.TrimSpace(clause[strings.IndexByte(clause, ':')+1:])
-			u, err := url.Parse(target)
-			if err != nil || u.Host == "" {
-				return fmt.Errorf("invalid http wait_condition %q", clause)
-			}
-			host := strings.ToLower(u.Hostname())
-			isLoopback := host == "127.0.0.1" || host == "localhost"
-			if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback) {
-				return fmt.Errorf("http wait_condition must use https:// (got %q)", target)
+			if !isSafeProbeURL(target, allowedBaseURL) {
+				return fmt.Errorf("http wait_condition must use public https:// URL (got %q)", target)
 			}
 		case strings.HasPrefix(clause, "mcp_tool:"):
 			if strings.TrimSpace(strings.TrimPrefix(clause, "mcp_tool:")) == "" {
@@ -102,7 +101,11 @@ func (o *Orchestrator) ScheduleInboxTask(ctx context.Context, req InboxTaskReque
 	if title == "" {
 		return store.Goal{}, false, fmt.Errorf("inbox task title is required")
 	}
-	if err := validateWaitCondition(req.WaitCondition); err != nil {
+	allowedBase := ""
+	if o.wl != nil {
+		allowedBase = o.wl.GhostbookURL
+	}
+	if err := validateWaitConditionWithAllowedBase(req.WaitCondition, allowedBase); err != nil {
 		return store.Goal{}, false, err
 	}
 	sourceRef := strings.TrimSpace(req.SourceRef)
@@ -222,14 +225,11 @@ func (o *Orchestrator) probeHTTP200(ctx context.Context, rawURL string, cache *i
 	} else {
 		cache.httpOK = make(map[string]bool)
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Host == "" {
-		cache.httpOK[rawURL] = false
-		return false
+	allowedBase := ""
+	if o.wl != nil {
+		allowedBase = o.wl.GhostbookURL
 	}
-	host := strings.ToLower(u.Hostname())
-	isLoopback := host == "127.0.0.1" || host == "localhost"
-	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback) {
+	if !isSafeProbeURL(rawURL, allowedBase) {
 		cache.httpOK[rawURL] = false
 		return false
 	}
@@ -240,7 +240,18 @@ func (o *Orchestrator) probeHTTP200(ctx context.Context, rawURL string, cache *i
 		cache.httpOK[rawURL] = false
 		return false
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if !isSafeProbeURL(req.URL.String(), allowedBase) {
+				return fmt.Errorf("unsafe redirect target")
+			}
+			return nil
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		cache.httpOK[rawURL] = false
@@ -251,6 +262,31 @@ func (o *Orchestrator) probeHTTP200(ctx context.Context, rawURL string, cache *i
 	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
 	cache.httpOK[rawURL] = ok
 	return ok
+}
+
+func isSafeProbeURL(rawURL, allowedBaseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if base, bErr := url.Parse(strings.TrimSpace(allowedBaseURL)); bErr == nil && base.Host != "" {
+		if strings.EqualFold(u.Scheme, base.Scheme) && strings.EqualFold(u.Host, base.Host) {
+			return true
+		}
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return false
+		}
+	}
+	return true
 }
 
 func (o *Orchestrator) probeMCPTool(ctx context.Context, wantTool string, cache *inboxReadinessCache) bool {

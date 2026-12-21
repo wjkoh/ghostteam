@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,6 +44,18 @@ func (o *Orchestrator) handleUnlistedDM(ctx context.Context, msg *telegram.Messa
 		if existing, found := o.wl.LookupEmail(addr); found && existing.Tier == config.TierNeverDM {
 			o.log.Warn("blocked onboarding for never_dm_observer_only email", "user_id", userID)
 			return nil
+		}
+		// Rate-limit OTP email issuance per Telegram user (60s cooldown) to prevent email bombing.
+		cooldownKey := fmt.Sprintf("onboarding_otp_sent_at:%d", userID)
+		if prevRaw, exists, _ := o.store.GetRuntimeValue(ctx, cooldownKey); exists {
+			if prevAt, pErr := time.Parse(time.RFC3339, strings.TrimSpace(prevRaw)); pErr == nil && time.Since(prevAt) < time.Minute {
+				_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+					ChatID: userID,
+					Kind:   policy.KindOnboardingOTP,
+					Text:   "Please wait 60 seconds before requesting another verification code.",
+				}, nil)
+				return err
+			}
 		}
 		code, err := o.otpGen()
 		if err != nil {
@@ -84,6 +97,7 @@ func (o *Orchestrator) handleUnlistedDM(ctx context.Context, msg *telegram.Messa
 		if !dec.Allow {
 			return nil
 		}
+		_ = o.store.SetRuntimeValue(ctx, cooldownKey, time.Now().UTC().Format(time.RFC3339))
 		_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
 			ChatID: userID,
 			Kind:   policy.KindOnboardingOTP,
@@ -109,12 +123,32 @@ func (o *Orchestrator) handleUnlistedDM(ctx context.Context, msg *telegram.Messa
 			}, nil)
 			return err
 		}
-		providedHash := hashOTP(code)
-		if subtle.ConstantTimeCompare([]byte(providedHash), []byte(req.OTPHash)) != 1 {
+		attemptsKey := fmt.Sprintf("onboarding_otp_fails:%s", req.ID)
+		fails := 0
+		if rawFails, exists, _ := o.store.GetRuntimeValue(ctx, attemptsKey); exists {
+			fails, _ = strconv.Atoi(strings.TrimSpace(rawFails))
+		}
+		const maxOTPAttempts = 5
+		if fails >= maxOTPAttempts {
 			_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 				ChatID: userID,
 				Kind:   policy.KindOnboardingOTP,
-				Text:   "Invalid 6-digit code. Please check your corporate email and retry.",
+				Text:   "Too many invalid attempts. Send your corporate email again for a new code.",
+			}, nil)
+			return err
+		}
+		providedHash := hashOTP(code)
+		if subtle.ConstantTimeCompare([]byte(providedHash), []byte(req.OTPHash)) != 1 {
+			fails++
+			_ = o.store.SetRuntimeValue(ctx, attemptsKey, strconv.Itoa(fails))
+			msgText := "Invalid 6-digit code. Please check your corporate email and retry."
+			if fails >= maxOTPAttempts {
+				msgText = "Too many invalid attempts. Send your corporate email again for a new code."
+			}
+			_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
+				ChatID: userID,
+				Kind:   policy.KindOnboardingOTP,
+				Text:   msgText,
 			}, nil)
 			return err
 		}

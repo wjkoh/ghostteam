@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -744,6 +745,14 @@ func (o *Orchestrator) proposeGitHubIssue(
 		triggerLabel,
 		githubIssueBotStatusMarker,
 	)
+
+	if !o.isGitHubRepoPrivate(ctx, owner, repoName) {
+		if leakCat, safe := scanPublicGitHubComment(strings.TrimSpace(prop.Title)+"\n"+body, owner, o.wl, os.Getenv("PUBLIC_REPO_DENY_PATTERNS")); !safe {
+			o.log.Warn("blocked public github issue proposal due to privacy leak guard",
+				"repo", repo, "title", prop.Title, "category", leakCat)
+			return zero, false, nil
+		}
+	}
 
 	created, err := gh.CreateIssue(ctx, owner, repoName, strings.TrimSpace(prop.Title), body, []string{proposalLabel})
 	if err != nil {

@@ -467,6 +467,9 @@ func (o *Orchestrator) recentSelfImproveHistory(ctx context.Context) string {
 }
 
 func (o *Orchestrator) isAllowedSelfImproveRepo(repo string) bool {
+	if o.wl == nil {
+		return false
+	}
 	for _, allowed := range o.wl.SelfImproveRepos {
 		if strings.EqualFold(strings.TrimSpace(allowed), strings.TrimSpace(repo)) {
 			return true
@@ -757,6 +760,8 @@ func (o *Orchestrator) trackCloudRunPRJobWithDevTask(ctx context.Context, exec c
 	if strings.TrimSpace(exec.ResultGCSURI) == "" || strings.TrimSpace(exec.TaskID) == "" {
 		return
 	}
+	o.prGateMu.Lock()
+	defer o.prGateMu.Unlock()
 	var jobs []trackedWorkerJob
 	if raw, ok, _ := o.store.GetRuntimeValue(ctx, selfImprovePendingJobsKey); ok && strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &jobs)
@@ -786,6 +791,9 @@ func (o *Orchestrator) trackCloudRunPRJobWithDevTask(ctx context.Context, exec c
 func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Time) int {
 	o.prGateMu.Lock()
 	defer o.prGateMu.Unlock()
+	if paused, _ := o.store.IsPaused(ctx); paused {
+		return 0
+	}
 	if o.cloudrun == nil {
 		return 0
 	}
@@ -901,7 +909,7 @@ func (o *Orchestrator) ReconcileCloudRunPRJobs(ctx context.Context, now time.Tim
 		if prURL != "" {
 			linkedIssues := mergeUniqueInts(job.LinkedIssues, builder.ExtractClosingIssueNumbers(job.Repo, summary))
 			o.notifyIssuesPROpened(ctx, job.Repo, linkedIssues, prURL)
-			if o.prGitHub != nil && o.prReviewPanel() != nil && o.EnqueuePRForReview(ctx, job.Repo, job.Title, job.Branch, prURL, job.TaskID, summary, now, linkedIssues...) {
+			if o.prGitHub != nil && o.prReviewPanel() != nil && o.enqueuePRForReviewLocked(ctx, job.Repo, job.Title, job.Branch, prURL, job.TaskID, summary, now, linkedIssues...) {
 				fmt.Fprintf(&msg, "\n• Entered Draft PR review gate; waiting for CI and 3-persona blind review before promoting to Ready for Merge")
 				fmt.Fprintf(&msg, "\n\n<a href=\"%s\">View Pull Request on GitHub</a>", html.EscapeString(prURL))
 			} else {

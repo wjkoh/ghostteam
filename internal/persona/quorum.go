@@ -205,10 +205,16 @@ func EvaluateQuorum(specs []Spec, votes []Vote, policy QuorumPolicy) Outcome {
 			out.Summary = fmt.Sprintf("%s: %s", out.QuorumLabel, truncateRunes(out.DissentSummary, 220))
 			return out
 		}
-		if minDissentScore < mildMin && policy.PriorFixRounds < policy.MaxFixRounds {
-			out.Decision = DecisionRequestFix
-			out.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Severe Dissent, Auto-Fix", approveCount, total)
-			out.Summary = fmt.Sprintf("%d-of-%d approved, but dissenting reviewer raised a severe concern at %.2f: %s", approveCount, total, minDissentScore, truncateRunes(out.DissentSummary, 200))
+		if minDissentScore < mildMin {
+			if policy.PriorFixRounds < policy.MaxFixRounds {
+				out.Decision = DecisionRequestFix
+				out.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Severe Dissent, Auto-Fix", approveCount, total)
+				out.Summary = fmt.Sprintf("%d-of-%d approved, but dissenting reviewer raised a severe concern at %.2f: %s", approveCount, total, minDissentScore, truncateRunes(out.DissentSummary, 200))
+			} else {
+				out.Decision = DecisionReject
+				out.QuorumLabel = fmt.Sprintf("%d-of-%d Approved: Severe Dissent Unresolved", approveCount, total)
+				out.Summary = fmt.Sprintf("%d-of-%d approved, but severe dissenting concern at %.2f remained unresolved after %d fix rounds: %s", approveCount, total, minDissentScore, policy.PriorFixRounds, truncateRunes(out.DissentSummary, 200))
+			}
 			return out
 		}
 		if avgTooLow {

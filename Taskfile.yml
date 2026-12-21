@@ -14,7 +14,7 @@ tasks:
   lint:
     desc: Run gofmt check and go vet
     cmds:
-      - test -z "$(gofmt -l .)"
+      - test -z "$(gofmt -s -l .)"
       - go vet ./...
 
   test:
@@ -30,6 +30,7 @@ tasks:
       - go test -fuzz=FuzzTruncateTelegramHTML -fuzztime=3s ./internal/vertex
       - go test -fuzz=FuzzExtractOOXMLText -fuzztime=3s ./internal/orchestrator
       - go test -fuzz=FuzzParseICS -fuzztime=3s ./internal/calendar
+      - go test -fuzz=FuzzParseVoteJSON -fuzztime=3s ./internal/persona
 
   test:visual:
     desc: Run headless Chrome desktop and mobile visual QA audit for the Approval Inbox

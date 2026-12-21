@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -182,11 +184,13 @@ func (c *ResendClient) WebhookHandler(onInbound InboundHandler) http.Handler {
 			http.Error(w, "read error", http.StatusBadRequest)
 			return
 		}
-		if c.webhookSecret != "" {
-			if err := c.verifyInboundRequest(r.Header, raw); err != nil {
-				http.Error(w, "invalid signature", http.StatusUnauthorized)
-				return
-			}
+		if c.webhookSecret == "" {
+			http.Error(w, "webhook secret not configured", http.StatusUnauthorized)
+			return
+		}
+		if err := c.verifyInboundRequest(r.Header, raw); err != nil {
+			http.Error(w, "invalid signature", http.StatusUnauthorized)
+			return
 		}
 
 		msg, ignored, err := c.parseInboundPayload(r.Context(), raw)
@@ -398,12 +402,25 @@ func (c *ResendClient) fetchReceivedAttachment(ctx context.Context, emailID, att
 	var meta struct {
 		DownloadURL string `json:"download_url"`
 	}
-	if json.Unmarshal(raw, &meta) == nil && strings.HasPrefix(meta.DownloadURL, "http") {
+	if json.Unmarshal(raw, &meta) == nil && strings.TrimSpace(meta.DownloadURL) != "" {
+		if !isSafeResendDownloadURL(meta.DownloadURL, c.apiBase) {
+			return nil, errors.New("resend: unsafe attachment download url")
+		}
 		dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, meta.DownloadURL, nil)
 		if err != nil {
 			return nil, err
 		}
-		dlResp, err := c.http.Do(dlReq)
+		dlClient := *c.http
+		dlClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("resend: too many redirects")
+			}
+			if !isSafeResendDownloadURL(req.URL.String(), c.apiBase) {
+				return errors.New("resend: unsafe redirect target")
+			}
+			return nil
+		}
+		dlResp, err := dlClient.Do(dlReq)
 		if err != nil {
 			return nil, err
 		}
@@ -417,6 +434,31 @@ func (c *ResendClient) fetchReceivedAttachment(ctx context.Context, emailID, att
 		return io.ReadAll(io.LimitReader(dlResp.Body, 2<<20))
 	}
 	return raw, nil
+}
+
+func isSafeResendDownloadURL(rawURL, apiBase string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if base, bErr := url.Parse(strings.TrimSpace(apiBase)); bErr == nil && base.Host != "" {
+		if strings.EqualFold(u.Scheme, base.Scheme) && strings.EqualFold(u.Host, base.Host) {
+			return true
+		}
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return false
+		}
+	}
+	return true
 }
 
 // PollReceivedOnce fetches recent Resend received emails, filters strictly for this client's configured

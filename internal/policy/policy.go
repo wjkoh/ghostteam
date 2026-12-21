@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -78,6 +79,9 @@ func New(wl *config.Whitelist, st *store.Store) *Engine {
 }
 
 func (e *Engine) CheckTelegramSend(ctx context.Context, req TelegramRequest) (Decision, error) {
+	if req.ChatID == 0 {
+		return Decision{Reason: "invalid_chat_id"}, ErrUnknownRecipient
+	}
 	if e.wl.IsSilentGroup(req.ChatID) {
 		return Decision{Reason: "silent_group_locked"}, ErrSilentGroupWriteBlocked
 	}
@@ -210,6 +214,9 @@ func (e *Engine) CheckTelegramSend(ctx context.Context, req TelegramRequest) (De
 }
 
 func (e *Engine) CheckEmailSend(ctx context.Context, req EmailRequest) (Decision, error) {
+	if strings.TrimSpace(req.To) == "" {
+		return Decision{Reason: "empty_recipient"}, ErrUnknownRecipient
+	}
 	paused, err := e.store.IsPaused(ctx)
 	if err != nil {
 		return Decision{}, err
@@ -219,17 +226,6 @@ func (e *Engine) CheckEmailSend(ctx context.Context, req EmailRequest) (Decision
 	}
 	if req.Summary && utf8.RuneCountInString(req.Body) > e.wl.MaxEmailSummaryChars {
 		return Decision{Reason: "email_summary_limit"}, ErrMessageTooLong
-	}
-	if !e.wl.IsAllowedEmailDomain(req.To) {
-		if req.CalendarRSVP {
-			return Decision{Allow: true, Reason: "calendar_rsvp_reply"}, nil
-		}
-		return Decision{
-			Allow:           false,
-			RequireApproval: true,
-			DraftOnly:       true,
-			Reason:          "external_recipient_draft_only",
-		}, nil
 	}
 	user, ok := e.wl.LookupEmail(req.To)
 	if !ok && e.store != nil {
@@ -245,6 +241,20 @@ func (e *Engine) CheckEmailSend(ctx context.Context, req EmailRequest) (Decision
 			ok = true
 		}
 	}
+	if ok && user.Tier == config.TierNeverDM {
+		return Decision{Reason: "never_dm_tier"}, ErrUserNeverDM
+	}
+	if !e.wl.IsAllowedEmailDomain(req.To) {
+		if req.CalendarRSVP {
+			return Decision{Allow: true, Reason: "calendar_rsvp_reply"}, nil
+		}
+		return Decision{
+			Allow:           false,
+			RequireApproval: true,
+			DraftOnly:       true,
+			Reason:          "external_recipient_draft_only",
+		}, nil
+	}
 	if !ok {
 		if req.OnboardingOTP || req.CalendarRSVP {
 			return Decision{Allow: true, Reason: "allowlisted_domain_protocol_reply"}, nil
@@ -258,9 +268,6 @@ func (e *Engine) CheckEmailSend(ctx context.Context, req EmailRequest) (Decision
 			DraftOnly:       true,
 			Reason:          "unlisted_internal_recipient",
 		}, nil
-	}
-	if user.Tier == config.TierNeverDM {
-		return Decision{Reason: "never_dm_tier"}, ErrUserNeverDM
 	}
 	return Decision{Allow: true, Reason: "ok"}, nil
 }

@@ -403,9 +403,12 @@ func (o *Orchestrator) ValidateLocalAudioUpload(ctx context.Context, sha256Hex, 
 
 // ValidateLocalAudioUploadForUser re-verifies authorization and immutable uploader ownership before accepting MP3 bytes.
 func (o *Orchestrator) ValidateLocalAudioUploadForUser(ctx context.Context, ownerUserID int64, sha256Hex, mode, meetingUID string, manual bool) (string, string, error) {
+	if paused, _ := o.store.IsPaused(ctx); paused {
+		return "", "", policy.ErrSystemPaused
+	}
 	sha := strings.ToLower(strings.TrimSpace(sha256Hex))
-	if sha == "" || len(sha) < 16 {
-		return "", "", errors.New("valid sha256 is required")
+	if !isValidHexSHA(sha) {
+		return "", "", errors.New("valid hex sha256 is required")
 	}
 	if manual {
 		if mode != audiowatch.ModeMeeting && mode != audiowatch.ModeQuarantine {
@@ -435,6 +438,18 @@ func (o *Orchestrator) ValidateLocalAudioUploadForUser(ctx context.Context, owne
 		resolvedUID = strings.TrimSpace(meetingUID)
 	}
 	return resolvedMode, resolvedUID, nil
+}
+
+func isValidHexSHA(s string) bool {
+	if len(s) < 16 || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // IngestLocalAudio processes a streamed local MP3 recording in either scheduled meeting mode or

@@ -14,6 +14,6 @@ Tracks emerging tools evaluated for the GhostBook, GhostTeam, and companion stac
   2. **Early Maturity:** Single-core only (`#27`), 4 GiB Wasm32 memory ceiling (`#31`), version-locked snapshot formats, and zero third-party security audits of the Wasm-translated kernel or custom JIT.
   3. **Compute Speed on `amd64`:** Emulated `arm64` execution runs roughly 7× to 38× slower than native, and the opt-in JIT supports `arm64` hosts only. Unsuitable for heavy Cloud Run coding workers (`go test -race`, `tailwindcss`, Playwright Chromium).
 - **Best Future Fit Once Mature:**
-  - Daemonless `postgres:17-alpine` snapshot restores at 46 ms inside `go test` on macOS and Linux CI when `barbell-v0` adds multi-tenant PostgreSQL.
+  - Daemonless `postgres:17-alpine` snapshot restores at 46 ms inside `go test` on macOS and Linux CI when downstream services add multi-tenant PostgreSQL.
   - Lightweight 23 ms zero-network micro-sandboxes invoked out-of-process via `golinux` CLI for short untrusted math or file-conversion scripts.
 - **Revisit Criteria:** Stable `v0.5+` or `v1.0` release, SMP multi-core support, `wasm64` memory support, stable snapshot format, and independent security review.

@@ -155,7 +155,13 @@ func (s *Store) ListRecurringMeetings(ctx context.Context) ([]Meeting, error) {
 // UpsertMeetingArtifact merges newly arrived meeting media artifacts (transcript, chat, participants, audio)
 // into SQLite without erasing previously captured non-empty fields.
 func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (MeetingArtifact, error) {
-	existing, err := s.GetMeetingArtifact(ctx, in.BotID)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return MeetingArtifact{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	existing, err := getMeetingArtifactTx(ctx, tx, in.BotID)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return MeetingArtifact{}, err
 	}
@@ -249,7 +255,7 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 	if merged.ConflictChecked {
 		ccInt = 1
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO meeting_artifacts(bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(bot_id) DO UPDATE SET
@@ -279,11 +285,37 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 	if err != nil {
 		return MeetingArtifact{}, err
 	}
+	if err := tx.Commit(); err != nil {
+		return MeetingArtifact{}, err
+	}
 	if merged.CreatedAt.IsZero() {
 		merged.CreatedAt = now
 	}
 	merged.UpdatedAt = now
 	return merged, nil
+}
+
+func getMeetingArtifactTx(ctx context.Context, tx *sql.Tx, botID string) (MeetingArtifact, error) {
+	var a MeetingArtifact
+	var chatRaw, partRaw, attRaw, createdRaw, updatedRaw string
+	var ccInt int
+	err := tx.QueryRowContext(ctx, `
+		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at
+		FROM meeting_artifacts WHERE bot_id=?
+	`, botID).Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &a.SourceKind, &a.OwnerUserID, &attRaw, &a.Visibility, &a.RawExpiresAt, &a.RawPurgedAt, &a.ExportedAt, &createdRaw, &updatedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MeetingArtifact{}, ErrNotFound
+	}
+	if err != nil {
+		return MeetingArtifact{}, err
+	}
+	a.ConflictChecked = ccInt == 1
+	_ = json.Unmarshal([]byte(chatRaw), &a.ChatMessages)
+	_ = json.Unmarshal([]byte(partRaw), &a.Participants)
+	_ = json.Unmarshal([]byte(attRaw), &a.AttendeeEmails)
+	a.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
+	a.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
+	return a, nil
 }
 
 func (s *Store) GetMeetingArtifact(ctx context.Context, botID string) (MeetingArtifact, error) {

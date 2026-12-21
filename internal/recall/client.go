@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -455,8 +456,7 @@ func (c *Client) DownloadMedia(ctx context.Context, mediaURL string, maxBytes in
 	if mediaURL == "" {
 		return nil, errors.New("recall: empty media url")
 	}
-	dlURL, err := url.Parse(mediaURL)
-	if err != nil || (dlURL.Scheme != "https" && !strings.HasPrefix(mediaURL, c.cfg.BaseURL)) {
+	if !isSafeMediaURL(mediaURL, c.cfg.BaseURL) {
 		return nil, errors.New("recall: unsafe media download url")
 	}
 	if maxBytes <= 0 {
@@ -466,7 +466,17 @@ func (c *Client) DownloadMedia(ctx context.Context, mediaURL string, maxBytes in
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.http.Do(req)
+	dlClient := *c.http
+	dlClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("recall: too many redirects")
+		}
+		if !isSafeMediaURL(req.URL.String(), c.cfg.BaseURL) {
+			return errors.New("recall: unsafe media redirect target")
+		}
+		return nil
+	}
+	resp, err := dlClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -485,6 +495,31 @@ func (c *Client) DownloadMedia(ctx context.Context, mediaURL string, maxBytes in
 		return nil, fmt.Errorf("recall: media payload exceeds %d byte cap", maxBytes)
 	}
 	return data, nil
+}
+
+func isSafeMediaURL(rawURL, baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if base, bErr := url.Parse(strings.TrimSpace(baseURL)); bErr == nil && base.Host != "" {
+		if strings.EqualFold(u.Scheme, base.Scheme) && strings.EqualFold(u.Host, base.Host) {
+			return true
+		}
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return false
+		}
+	}
+	return true
 }
 
 // FetchArtifacts performs a single GetBot lookup and hydrates all available recording artifacts
@@ -616,7 +651,7 @@ func (c *Client) FetchParticipantArtifacts(ctx context.Context, eventsURL, parti
 // VerifyWebhook validates Recall workspace verification headers (webhook-*) or legacy Svix headers (svix-*).
 func (c *Client) VerifyWebhook(headers http.Header, body []byte) error {
 	if len(c.secret) == 0 {
-		return nil
+		return ErrInvalidSignature
 	}
 	msgID := firstHeader(headers, "webhook-id", "svix-id")
 	msgTS := firstHeader(headers, "webhook-timestamp", "svix-timestamp")

@@ -136,8 +136,8 @@ func TestModelRadarBaselineDetectionSmokeTestAndInboxQueue(t *testing.T) {
 		t.Fatalf("expected untrusted feed host to be blocked, got %q", excerpt)
 	}
 
-	// 6. Agent tool check_official_models works read-only for explicit live verification.
-	toolRes, err := orch.executeAgentTool(ctx, true, config.User{TelegramID: 10001, Role: "admin"}, "check_official_models", map[string]any{
+	// 6. Agent tool check_official_models works read-only for pilot_admin and denies non-admin callers.
+	toolRes, err := orch.executeAgentTool(ctx, true, config.User{TelegramID: 10001, Tier: config.TierPilotAdmin, Role: "admin"}, "check_official_models", map[string]any{
 		"model_id": "gemini-helium",
 	})
 	if err != nil {
@@ -145,5 +145,14 @@ func TestModelRadarBaselineDetectionSmokeTestAndInboxQueue(t *testing.T) {
 	}
 	if listed, _ := toolRes["listed"].(bool); !listed {
 		t.Fatalf("expected listed=true from check_official_models, got %+v", toolRes)
+	}
+	deniedRes, err := orch.executeAgentTool(ctx, true, config.User{TelegramID: 10002, Tier: config.TierProactivePilot}, "check_official_models", map[string]any{
+		"model_id": "gemini-helium",
+	})
+	if err != nil {
+		t.Fatalf("non-admin check_official_models unexpected err: %v", err)
+	}
+	if _, hasErr := deniedRes["error"]; !hasErr {
+		t.Fatalf("expected non-admin check_official_models to be denied, got %+v", deniedRes)
 	}
 }

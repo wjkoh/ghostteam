@@ -105,12 +105,12 @@ func (o *Orchestrator) handleSelfImproveCommand(ctx context.Context, admin confi
 		}, nil)
 		return err
 	}
-	repo := strings.TrimSpace(parts[1])
-	if !strings.Contains(repo, "/") || strings.Contains(repo, "..") || strings.Contains(repo, " ") {
+	repo := normalizeRepoSlug(parts[1])
+	if repo == "" || (!o.isAllowedSelfImproveRepo(repo) && !o.isAllowedGitHubIssueRepo(repo)) {
 		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 			ChatID: admin.TelegramID,
 			Kind:   policy.KindAdminControl,
-			Text:   "Specify repo as owner/name (for example: acme/ghostbook or acme/ghostteam).",
+			Text:   fmt.Sprintf("Repository %q is not allowlisted in self_improve_repos or github_issue_repos.", strings.TrimSpace(parts[1])),
 		}, nil)
 		return err
 	}

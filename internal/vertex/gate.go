@@ -167,9 +167,8 @@ func (g *DecisionGate) ScoreInterestRelevance(ctx context.Context, userName, rol
 			return 0, err
 		}
 		rel := answers["high_relevance"].Noul
-		worth := answers["worth_interrupting"].Noul
-		if worth > 0 && worth < rel {
-			return worth, nil
+		if worthAns, ok := answers["worth_interrupting"]; ok && worthAns.Noul < rel {
+			return worthAns.Noul, nil
 		}
 		return rel, nil
 	}

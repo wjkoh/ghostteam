@@ -205,31 +205,41 @@ func TestSearchHistoryKoreanEnglishAndPrivacyIsolation(t *testing.T) {
 		PayloadJSON: `{"text":"Private 1:1 note zebra999 about salary band","from":{"first_name":"Alice"}}`,
 	})
 
-	// Seed shared team working_draft note, shared telegram_group event, and meeting transcript.
+	// Seed shared team working_draft note, shared telegram_group event, and meeting transcripts with ACLs.
 	_, _ = st.CreatePrivateNote(ctx, PrivateNote{
 		OwnerUserID: 10001,
 		SourceKind:  "tgread_backfill",
-		SourceRef:   "tf1_room",
+		SourceRef:   "platform_room",
 		Sensitivity: "working_draft",
-		Content:     "토큰화 TF에서는 RWA 커스터디 분리 구조를 검토 중입니다.",
+		Content:     "플랫폼 팀에서는 분산 캐시 분리 구조를 검토 중입니다.",
 	})
 	_, _ = st.RecordEvent(ctx, Event{
 		Channel:     "telegram_group",
 		Direction:   "inbound",
 		ChatID:      -99010,
 		UserID:      10002,
-		PayloadJSON: `{"chat":{"title":"Tokenization TF"},"from":{"first_name":"Bob"},"text":"MAS 13O 세제 요건과 토큰화 일정을 공유합니다."}`,
+		PayloadJSON: `{"chat":{"title":"Platform Engineering"},"from":{"first_name":"Bob"},"text":"분산 캐시 설계 요건과 배포 일정을 공유합니다."}`,
 	})
 	_, _ = st.UpsertMeetingArtifact(ctx, MeetingArtifact{
-		BotID:      "bot-search-1",
-		Title:      "Singapore SFO Discovery Call",
-		Transcript: "Alice: Quarterly 2.5% distribution credit funds and GPU financing are top demand.",
+		BotID:          "bot-search-1",
+		Title:          "Acme Architecture Review",
+		Transcript:     "Alice: Quarterly latency targets and read replica failover are top priority.",
+		AttendeeEmails: []string{"alice@example.com", "bob@example.com"},
+		Visibility:     "attendees_only",
+	})
+	_, _ = st.UpsertMeetingArtifact(ctx, MeetingArtifact{
+		BotID:       "bot-search-private",
+		Title:       "Alice Personal Recording",
+		Transcript:  "Alice: Strictly private voice memo secretmeeting777 for Alice only.",
+		OwnerUserID: 10001,
+		Visibility:  "uploader_only",
 	})
 
-	// 1. Privacy check: User 10002 searching for "zebra999" gets ZERO hits.
+	// 1. Privacy check: User 10002 searching for "zebra999" or Alice's uploader_only meeting gets ZERO hits.
 	leaked, err := st.SearchHistory(ctx, HistorySearchRequest{
 		Query:             "zebra999",
 		ViewerUserID:      10002,
+		ViewerEmails:      []string{"bob@example.com"},
 		IncludeTeamDrafts: true,
 		Limit:             10,
 	})
@@ -239,22 +249,44 @@ func TestSearchHistoryKoreanEnglishAndPrivacyIsolation(t *testing.T) {
 	if len(leaked) != 0 {
 		t.Fatalf("privacy violation: User 10002 saw User 10001 private_only/DM hits: %+v", leaked)
 	}
+	leakedMtg, err := st.SearchHistory(ctx, HistorySearchRequest{
+		Query:             "secretmeeting777",
+		ViewerUserID:      10002,
+		ViewerEmails:      []string{"bob@example.com"},
+		IncludeTeamDrafts: true,
+		Limit:             10,
+	})
+	if err != nil || len(leakedMtg) != 0 {
+		t.Fatalf("privacy violation: User 10002 saw Alice uploader_only meeting: %+v err=%v", leakedMtg, err)
+	}
 
-	// 2. Owner check: User 10001 finds both their own private_only note and DM.
+	// 2. Owner check: User 10001 finds their own private_only note, DM, and uploader_only meeting.
 	ownHits, err := st.SearchHistory(ctx, HistorySearchRequest{
 		Query:             "zebra999",
 		ViewerUserID:      10001,
+		ViewerEmails:      []string{"alice@example.com"},
 		IncludeTeamDrafts: true,
 		Limit:             10,
 	})
 	if err != nil || len(ownHits) != 2 {
 		t.Fatalf("expected User 10001 to find 2 own private hits, got %+v err=%v", ownHits, err)
 	}
+	ownMtg, err := st.SearchHistory(ctx, HistorySearchRequest{
+		Query:             "secretmeeting777",
+		ViewerUserID:      10001,
+		ViewerEmails:      []string{"alice@example.com"},
+		IncludeTeamDrafts: true,
+		Limit:             10,
+	})
+	if err != nil || len(ownMtg) != 1 {
+		t.Fatalf("expected User 10001 to find own uploader_only meeting, got %+v err=%v", ownMtg, err)
+	}
 
 	// 3. Korean substring search across group events + team working_draft notes works for User 10002.
 	koHits, err := st.SearchHistory(ctx, HistorySearchRequest{
-		Query:             "토큰화",
+		Query:             "분산 캐시",
 		ViewerUserID:      10002,
+		ViewerEmails:      []string{"bob@example.com"},
 		IncludeTeamDrafts: true,
 		Limit:             10,
 	})
@@ -262,15 +294,26 @@ func TestSearchHistoryKoreanEnglishAndPrivacyIsolation(t *testing.T) {
 		t.Fatalf("expected >=2 Korean hits across group + working_draft note, got %+v err=%v", koHits, err)
 	}
 
-	// 4. Meeting transcript search finds GPU financing excerpt.
+	// 4. Meeting transcript search finds failover excerpt for attendee Bob, not for non-attendee Carol.
 	mtgHits, err := st.SearchHistory(ctx, HistorySearchRequest{
-		Query:             "GPU financing",
+		Query:             "read replica failover",
 		ViewerUserID:      10002,
+		ViewerEmails:      []string{"bob@example.com"},
 		IncludeTeamDrafts: true,
 		Limit:             10,
 	})
-	if err != nil || len(mtgHits) != 1 || !strings.Contains(mtgHits[0].Snippet, "GPU financing") {
-		t.Fatalf("expected 1 meeting transcript hit, got %+v err=%v", mtgHits, err)
+	if err != nil || len(mtgHits) != 1 || !strings.Contains(mtgHits[0].Snippet, "read replica failover") {
+		t.Fatalf("expected 1 meeting transcript hit for attendee Bob, got %+v err=%v", mtgHits, err)
+	}
+	nonAttendeeHits, err := st.SearchHistory(ctx, HistorySearchRequest{
+		Query:             "read replica failover",
+		ViewerUserID:      10003,
+		ViewerEmails:      []string{"carol@example.com"},
+		IncludeTeamDrafts: true,
+		Limit:             10,
+	})
+	if err != nil || len(nonAttendeeHits) != 0 {
+		t.Fatalf("expected 0 hits for non-attendee Carol, got %+v err=%v", nonAttendeeHits, err)
 	}
 }
 

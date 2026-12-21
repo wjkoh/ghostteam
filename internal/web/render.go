@@ -38,7 +38,19 @@ func renderTelegramPreviewHTML(raw string) template.HTML {
 		escaped = strings.ReplaceAll(escaped, "\n", "<br>")
 		b.WriteString(escaped)
 	}
-	inMention := false
+	var stack []string
+	popTag := func(want string) bool {
+		for k := len(stack) - 1; k >= 0; k-- {
+			if stack[k] == want {
+				for j := len(stack) - 1; j >= k; j-- {
+					b.WriteString("</" + stack[j] + ">")
+				}
+				stack = stack[:k]
+				return true
+			}
+		}
+		return false
+	}
 	for _, m := range matches {
 		if m[0] > last {
 			writeText(normalized[last:m[0]])
@@ -48,33 +60,43 @@ func renderTelegramPreviewHTML(raw string) template.HTML {
 		if m[2] >= 0 && m[3] >= 0 {
 			href := normalized[m[2]:m[3]]
 			if strings.HasPrefix(strings.ToLower(href), "tg://user?id=") {
-				inMention = true
+				stack = append(stack, "span")
 				b.WriteString(`<span class="tg-mention">`)
 			} else {
-				inMention = false
+				stack = append(stack, "a")
 				b.WriteString(`<a href="` + html.EscapeString(href) + `" target="_blank" rel="noopener">`)
 			}
-		} else if lowTag == "</a>" && inMention {
-			inMention = false
-			b.WriteString(`</span>`)
-		} else {
-			switch lowTag {
-			case "<strong>":
-				b.WriteString("<b>")
-			case "</strong>":
-				b.WriteString("</b>")
-			case "<em>":
-				b.WriteString("<i>")
-			case "</em>":
-				b.WriteString("</i>")
-			default:
-				b.WriteString(lowTag)
+		} else if lowTag == "</a>" {
+			if !popTag("span") {
+				popTag("a")
 			}
+		} else if strings.HasPrefix(lowTag, "</") {
+			closeName := strings.TrimSuffix(strings.TrimPrefix(lowTag, "</"), ">")
+			switch closeName {
+			case "strong":
+				closeName = "b"
+			case "em":
+				closeName = "i"
+			}
+			popTag(closeName)
+		} else {
+			openName := strings.TrimSuffix(strings.TrimPrefix(lowTag, "<"), ">")
+			switch openName {
+			case "strong":
+				openName = "b"
+			case "em":
+				openName = "i"
+			}
+			stack = append(stack, openName)
+			b.WriteString("<" + openName + ">")
 		}
 		last = m[1]
 	}
 	if last < len(normalized) {
 		writeText(normalized[last:])
+	}
+	for j := len(stack) - 1; j >= 0; j-- {
+		b.WriteString("</" + stack[j] + ">")
 	}
 	out := b.String()
 	out = strings.ReplaceAll(out, "<br><blockquote>", "<blockquote>")
@@ -368,9 +390,9 @@ func renderMarkdownInline(text, bookBase string) string {
 	work = mdBoldRe.ReplaceAllString(work, "<strong>$1</strong>")
 	work = mdItalicRe.ReplaceAllString(work, "<em>$1</em>")
 
-	// 6. Restore stashed safe HTML tokens.
-	for i, safe := range tokens {
-		work = strings.ReplaceAll(work, fmt.Sprintf("\x00MDTOK%d\x00", i), safe)
+	// 6. Restore stashed safe HTML tokens in reverse order so nested tokens (e.g. code inside link labels) resolve cleanly.
+	for i := len(tokens) - 1; i >= 0; i-- {
+		work = strings.ReplaceAll(work, fmt.Sprintf("\x00MDTOK%d\x00", i), tokens[i])
 	}
 	return work
 }

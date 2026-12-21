@@ -29,7 +29,7 @@ import (
 const (
 	cookieName                       = "ghostteam_admin"
 	prReviewGateQueueRuntimeKey      = "pr_review_gate_queue"
-	prReviewSpendCapUSD              = 2.00
+	prReviewSpendCapUSD              = 25.00
 	githubIssueExternalDayPrefix     = "github_issue_external_day:"
 	defaultGitHubIssueExternalMaxDay = 2
 )
@@ -82,6 +82,7 @@ func NewDashboard(token string, wl *config.Whitelist, st *store.Store, orch *orc
 // "/api/telemetry", "/preview/telegram", "/partials/activity", and vendored "/static/*".
 func (d *Dashboard) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/", d.handleIndex)
+	mux.HandleFunc("/login", d.handleLogin)
 	mux.HandleFunc("/approvals/decide", d.handleDecide)
 	mux.HandleFunc("/dev-tasks/submit", d.handleSubmitDevTask)
 	mux.HandleFunc("/runtime/pause", d.handlePause)
@@ -198,6 +199,10 @@ func (d *Dashboard) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 	if !ok || redirected {
 		return
 	}
+	if d.telemetry == nil {
+		http.Error(w, "telemetry collector unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	snap := d.telemetry.Snapshot()
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(snap)
@@ -211,6 +216,17 @@ func (d *Dashboard) handleMeetingDebrief(w http.ResponseWriter, r *http.Request)
 	ok, redirected := d.authenticate(w, r)
 	if !ok || redirected {
 		return
+	}
+	// Require CSRF token when authenticated via session cookie (Bearer header is CSRF-immune).
+	if !strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ") {
+		csrfVal := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+		if csrfVal == "" {
+			csrfVal = strings.TrimSpace(r.URL.Query().Get("csrf"))
+		}
+		if subtle.ConstantTimeCompare([]byte(csrfVal), []byte(d.csrfToken())) != 1 {
+			http.Error(w, "invalid csrf token", http.StatusForbidden)
+			return
+		}
 	}
 	var req struct {
 		BotID     string   `json:"bot_id"`
@@ -241,23 +257,63 @@ func (d *Dashboard) csrfToken() string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+func (d *Dashboard) sessionCookieValue() string {
+	mac := hmac.New(sha256.New, []byte(d.token))
+	_, _ = mac.Write([]byte("ghostteam-session-v1"))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func setDashboardSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+}
+
+func (d *Dashboard) setSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    d.sessionCookieValue(),
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   30 * 24 * 3600,
+	})
+}
+
+func (d *Dashboard) handleLogin(w http.ResponseWriter, r *http.Request) {
+	setDashboardSecurityHeaders(w)
+	if d.token == "" {
+		http.Error(w, "dashboard disabled", http.StatusNotFound)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+	provided := strings.TrimSpace(r.FormValue("token"))
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(d.token)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	d.setSessionCookie(w, r)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
 func (d *Dashboard) authenticate(w http.ResponseWriter, r *http.Request) (ok bool, redirected bool) {
+	setDashboardSecurityHeaders(w)
 	if d.token == "" {
 		http.Error(w, "dashboard disabled", http.StatusNotFound)
 		return false, false
 	}
-	// Magic link login: ?token=<DASHBOARD_TOKEN> sets an HttpOnly Secure cookie and strips the token from URL.
+	// Magic link login: ?token=<DASHBOARD_TOKEN> sets an HttpOnly derived session cookie and strips the token from URL.
 	if qTok := strings.TrimSpace(r.URL.Query().Get("token")); qTok != "" {
 		if subtle.ConstantTimeCompare([]byte(qTok), []byte(d.token)) == 1 {
-			http.SetCookie(w, &http.Cookie{
-				Name:     cookieName,
-				Value:    d.token,
-				Path:     "/",
-				HttpOnly: true,
-				Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
-				SameSite: http.SameSiteLaxMode,
-				MaxAge:   30 * 24 * 3600,
-			})
+			d.setSessionCookie(w, r)
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return true, true
 		}
@@ -271,13 +327,15 @@ func (d *Dashboard) authenticate(w http.ResponseWriter, r *http.Request) (ok boo
 		}
 	}
 	if c, err := r.Cookie(cookieName); err == nil {
-		if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(c.Value)), []byte(d.token)) == 1 {
+		val := strings.TrimSpace(c.Value)
+		if subtle.ConstantTimeCompare([]byte(val), []byte(d.sessionCookieValue())) == 1 {
 			return true, false
 		}
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusUnauthorized)
-	_, _ = w.Write([]byte(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GhostTeam Login</title><link rel="stylesheet" href="/static/dashboard.css"></head><body style="display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px"><form method="GET" action="/" class="card" style="width:100%;max-width:400px;margin:0;padding:28px"><div style="display:flex;align-items:center;gap:10px;margin-bottom:14px"><span class="brand-mark">GT</span><div><h2 style="margin:0;font-size:18px">GhostTeam</h2><div style="font-size:12px;color:var(--muted)">Admin Control Plane</div></div></div><p style="margin:0 0 14px;color:var(--muted);font-size:13.5px">Enter your admin dashboard token to review agent drafts, PR scorecards, and live activity.</p><input type="password" name="token" placeholder="Dashboard token" required autofocus style="margin-bottom:14px"><button type="submit" class="btn-approve" style="width:100%;background:#0f172a">Unlock Control Plane</button></form></body></html>`))
+	_, _ = w.Write([]byte(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GhostTeam Login</title><link rel="stylesheet" href="/static/dashboard.css"></head><body style="display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px"><form method="POST" action="/login" class="card" style="width:100%;max-width:400px;margin:0;padding:28px"><div style="display:flex;align-items:center;gap:10px;margin-bottom:14px"><span class="brand-mark">GT</span><div><h2 style="margin:0;font-size:18px">GhostTeam</h2><div style="font-size:12px;color:var(--muted)">Admin Control Plane</div></div></div><p style="margin:0 0 14px;color:var(--muted);font-size:13.5px">Enter your admin dashboard token to review agent drafts, PR scorecards, and live activity.</p><input type="password" name="token" placeholder="Dashboard token" required autofocus style="margin-bottom:14px"><button type="submit" class="btn-approve" style="width:100%;background:#0f172a">Unlock Control Plane</button></form></body></html>`))
 	return false, false
 }
 
@@ -634,7 +692,7 @@ func (d *Dashboard) handleDecide(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/?err="+url.QueryEscape(fmt.Sprintf("Redraft %s failed: %v", aprID, err)), http.StatusSeeOther)
 			return
 		}
-		http.Redirect(w, r, "/?msg="+url.QueryEscape(fmt.Sprintf("Regenerated draft for %s with Gemini 4 Neon.", updated.ID)), http.StatusSeeOther)
+		http.Redirect(w, r, "/?msg="+url.QueryEscape(fmt.Sprintf("Regenerated draft for %s.", updated.ID)), http.StatusSeeOther)
 		return
 	}
 

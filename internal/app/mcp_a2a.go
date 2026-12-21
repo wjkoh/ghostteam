@@ -352,7 +352,7 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 					},
 					map[string]any{
 						"name":        "redraft_approval",
-						"description": "Regenerate a pending proactive_dm or group_post approval draft using Gemini 4 Neon with optional guidance (pilot_admin only).",
+						"description": "Regenerate a pending proactive_dm or group_post approval draft using the configured LLM with optional guidance (pilot_admin only).",
 						"inputSchema": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
@@ -396,6 +396,15 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 				}
 				return ""
 			}
+			hasWriteScope := func() bool {
+				for _, sc := range tokRec.Scopes {
+					switch strings.ToLower(strings.TrimSpace(sc)) {
+					case "*", "mcp_write", "admin_write", "dev_task":
+						return true
+					}
+				}
+				return false
+			}
 			callerEmails := lookupCallerEmails(tokRec.UserID)
 			switch p.Name {
 			case "list_my_meetings":
@@ -409,6 +418,10 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 				replyTool(notes, nErr)
 			case "ack_private_export":
 				purge, _ := p.Arguments["purge_raw"].(bool)
+				if purge && !hasWriteScope() {
+					replyTool(nil, errors.New("forbidden: mcp_write or dev_task scope required for purge_raw"))
+					return
+				}
 				art, aErr := st.AckAndScrubMeetingArtifact(r.Context(), strArg("bot_id"), tokRec.UserID, callerEmails, purge)
 				replyTool(art, aErr)
 			case "list_pending_approvals":
@@ -461,6 +474,10 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 					replyTool(nil, errors.New("forbidden: pilot_admin required"))
 					return
 				}
+				if !hasWriteScope() {
+					replyTool(nil, errors.New("forbidden: write scope required for review_approval"))
+					return
+				}
 				reviewer, ok := peer.(mcpApprovalReviewer)
 				if !ok || reviewer == nil {
 					replyTool(nil, errors.New("approval reviewer not configured"))
@@ -503,6 +520,10 @@ func registerMCPAndA2A(mux *http.ServeMux, wl *config.Whitelist, st *store.Store
 				u, ok := wl.LookupUser(tokRec.UserID)
 				if !ok || u.Tier != config.TierPilotAdmin {
 					replyTool(nil, errors.New("forbidden: pilot_admin required"))
+					return
+				}
+				if !hasWriteScope() {
+					replyTool(nil, errors.New("forbidden: write scope required for redraft_approval"))
 					return
 				}
 				reviewer, ok := peer.(mcpApprovalReviewer)

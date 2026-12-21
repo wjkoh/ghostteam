@@ -680,7 +680,7 @@ func TestDecisionGateThirdPartyCustodyScopingPrompt(t *testing.T) {
 		},
 	})
 
-	partnerCheck, err := decGate.CheckContradiction(ctx, "briefing-2026-12-17-partner-bank", "Acme Bank runs a licensed digital asset platform where Fireblocks provides custody for Acme Bank retail accounts.")
+	partnerCheck, err := decGate.CheckContradiction(ctx, "briefing-2026-12-17-partner-bank", "Acme Bank runs a licensed digital asset platform where Acme Custody provides custody for Acme Bank retail accounts.")
 	if err != nil || partnerCheck.Conflict || !seenDecisionScope {
 		t.Fatalf("third-party partner bank briefing must not trip zero-custody conflict: seen=%v check=%+v err=%v", seenDecisionScope, partnerCheck, err)
 	}

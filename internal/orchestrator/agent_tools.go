@@ -173,11 +173,15 @@ func (o *Orchestrator) buildAgentToolsForCaller(readOnly bool, caller config.Use
 			Description: "Inspect GhostTeam's own runtime health, LLM token/error counters, recent warnings/errors, and recent slow tool calls for self-debugging (admin or supervisor only).",
 			Parameters:  map[string]any{"type": "OBJECT", "properties": map[string]any{}},
 		},
-		{
+	}
+
+	isAdminOrSupervisor := caller.Tier == config.TierPilotAdmin || (!readOnly && caller.TelegramID == 0)
+	if isAdminOrSupervisor {
+		tools = append(tools, AgentToolSpec{
 			Name:        "get_service_observability",
-			Description: "Inspect live health, /api/telemetry errors, Cloud Logging errors, and failed GitHub Actions CI runs across all monitored services and repositories.",
+			Description: "Inspect live health, /api/telemetry errors, Cloud Logging errors, and failed GitHub Actions CI runs across all monitored services and repositories (admin or supervisor only).",
 			Parameters:  map[string]any{"type": "OBJECT", "properties": map[string]any{}},
-		},
+		})
 	}
 
 	if o.scout != nil {
@@ -286,7 +290,7 @@ func (o *Orchestrator) buildAgentToolsForCaller(readOnly bool, caller config.Use
 				"properties": map[string]any{
 					"title":          map[string]any{"type": "STRING", "description": "Short release headline"},
 					"summary":        map[string]any{"type": "STRING", "description": "2-3 concise plain-language bullets of what shipped"},
-					"product_slug":   map[string]any{"type": "STRING", "description": "Product slug for deep link payload (default barbell-v0)"},
+					"product_slug":   map[string]any{"type": "STRING", "description": "Product slug for deep link payload (defaults to the primary product intake repository)"},
 					"preview_url":    map[string]any{"type": "STRING", "description": "Optional live preview URL override"},
 					"target_chat_id": map[string]any{"type": "INTEGER", "description": "Optional negative approval-gated group chat_id override"},
 				},
@@ -404,7 +408,7 @@ func (o *Orchestrator) buildAgentToolsForCaller(readOnly bool, caller config.Use
 		})
 	}
 
-	if o.modelCatalog != nil {
+	if o.modelCatalog != nil && isAdminOrSupervisor {
 		tools = append(tools, AgentToolSpec{
 			Name:        "check_official_models",
 			Description: "Query the authenticated Tier-1 Vertex AI / Gemini provider model catalog directly to verify official model availability without relying on untrusted announcements. Pass optional model_id to run a 1-token live smoke test and check thinkingConfig compatibility.",
@@ -416,14 +420,14 @@ func (o *Orchestrator) buildAgentToolsForCaller(readOnly bool, caller config.Use
 			},
 		})
 	}
-	if o.wl != nil && len(o.wl.ReleaseWatches) > 0 {
+	if o.wl != nil && len(o.wl.ReleaseWatches) > 0 && isAdminOrSupervisor {
 		tools = append(tools, AgentToolSpec{
 			Name:        "check_release_readiness",
 			Description: "Inspect read-only shadow VM telemetry, scrubbed shadow application logs, soak uptime, and production /healthz status for two-channel release repositories to check whether a shadow build is ready to promote to production.",
 			Parameters: map[string]any{
 				"type": "OBJECT",
 				"properties": map[string]any{
-					"repo":         map[string]any{"type": "STRING", "description": "Optional repo slug or short name (for example wjkoh/aftershock or arrow) to filter results"},
+					"repo":         map[string]any{"type": "STRING", "description": "Optional repo slug or short name (for example acme/service-alpha or service-alpha) to filter results"},
 					"include_logs": map[string]any{"type": "BOOLEAN", "description": "Optional: set true to include the most recent 60 scrubbed shadow log lines for debugging"},
 				},
 			},
@@ -678,7 +682,23 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		if lim > 6 {
 			lim = 6
 		}
-		arts, err := o.store.ListRecentMeetingArtifacts(ctx, lim)
+		var arts []store.MeetingArtifact
+		var err error
+		if caller.TelegramID > 0 {
+			arts, err = o.store.ListAccessibleMeetingArtifacts(ctx, caller.TelegramID, caller.Emails, lim)
+		} else {
+			allArts, lErr := o.store.ListRecentMeetingArtifacts(ctx, lim*2)
+			err = lErr
+			for _, a := range allArts {
+				if strings.EqualFold(strings.TrimSpace(a.Visibility), "uploader_only") {
+					continue
+				}
+				arts = append(arts, a)
+				if len(arts) >= lim {
+					break
+				}
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -721,6 +741,7 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			Query:             q,
 			Room:              room,
 			ViewerUserID:      caller.TelegramID,
+			ViewerEmails:      caller.Emails,
 			IncludeTeamDrafts: true,
 			Limit:             lim,
 		})
@@ -879,6 +900,12 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		}
 		repoURL := strArg("repo_url")
 		branch := strArg("branch")
+		if repoURL != "" {
+			slug := normalizeRepoSlug(repoURL)
+			if slug == "" || (!o.isAllowedSelfImproveRepo(slug) && !o.isAllowedGitHubIssueRepo(slug)) {
+				return map[string]any{"error": fmt.Sprintf("repository %q is not allowlisted for sandbox execution", repoURL)}, nil
+			}
+		}
 		payloadMap := map[string]any{"objective": obj, "max_turns": 20}
 		if repoURL != "" {
 			payloadMap["repo_url"] = repoURL
@@ -1012,6 +1039,10 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		}, nil
 
 	case "get_service_observability":
+		isAdmin := caller.Tier == config.TierPilotAdmin || (!readOnly && caller.TelegramID == 0)
+		if !isAdmin {
+			return map[string]any{"error": "get_service_observability is restricted to pilot_admin or autonomous supervisor"}, nil
+		}
 		reps := o.latestObservabilityReports(ctx)
 		if len(reps) == 0 && o.observer != nil {
 			now := time.Now().UTC()
@@ -1069,9 +1100,17 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 		return o.execDraftReleaseAnnouncementTool(ctx, caller, args)
 
 	case "check_release_readiness":
+		isAdmin := caller.Tier == config.TierPilotAdmin || (!readOnly && caller.TelegramID == 0)
+		if !isAdmin {
+			return map[string]any{"error": "check_release_readiness is restricted to pilot_admin or autonomous supervisor"}, nil
+		}
 		return o.execCheckReleaseReadinessTool(ctx, strArg("repo"), boolArg("include_logs"))
 
 	case "check_official_models":
+		isAdmin := caller.Tier == config.TierPilotAdmin || (!readOnly && caller.TelegramID == 0)
+		if !isAdmin {
+			return map[string]any{"error": "check_official_models is restricted to pilot_admin or autonomous supervisor"}, nil
+		}
 		if o.modelCatalog == nil {
 			return map[string]any{"error": "model catalog client not configured"}, nil
 		}
@@ -1144,10 +1183,10 @@ func (o *Orchestrator) answerDMWithAgentLoop(ctx context.Context, user config.Us
 	isAdmin := user.Tier == config.TierPilotAdmin
 	roleGuidance := "Address teammates using only their name plus 님 in Korean or their first name in English; NEVER use Korean job titles or ranks (such as 부사장님, 소장님, 상무님, 전무님, 부장님, 차장님, 과장님, 책임님, or 매니저님). "
 	if !isAdmin {
-		roleGuidance += "Never expose internal GitHub owner/repo slugs (refer to the product by friendly name such as Barbell Prototype or 바벨 프로토타입), never reveal source code, and never use internal SRE or ops phrasing such as GhostTeam Ready or inspect system health. "
+		roleGuidance += "Never expose internal GitHub owner/repo slugs (refer to the product by its friendly product name), never reveal source code, and never use internal SRE or ops phrasing such as GhostTeam Ready or inspect system health. "
 	}
 	sysPrompt := fmt.Sprintf(
-		"You are Barbell AI Assistant, an internal AI team assistant replying to a teammate in Telegram DM. "+
+		"You are an internal AI team assistant replying to a teammate in Telegram DM. "+
 			"%s"+
 			"Use your tools (search_book, read_chapter, get_table_of_contents, query_graph, list_recent_book_changes, list_open_gaps, list_pending_approvals, list_recent_meetings, list_private_notes, search_chat_history, search_web_brightdata, propose_product_issue, check_my_requests, and any MCP tools) across turns whenever needed to verify exact facts, compare chapters, check pending approvals, submit product feature or bug requests into admin review, or inspect past group chats and recent meetings before answering. "+
 			"Reply in the exact same language as the user's message. "+

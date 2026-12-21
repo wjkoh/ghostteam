@@ -26,11 +26,15 @@ import urllib.request
 BUILTIN_SECRET_PATTERNS = [
     ("private_key_pem", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("webhook_secret", re.compile(r"\bwhsec_[A-Za-z0-9+/=_-]{20,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
     ("resend_api_key", re.compile(r"\bre_[A-Za-z0-9_]{20,}\b")),
     ("telegram_bot_token", re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{35}\b")),
     ("age_secret_key", re.compile(r"\bAGE-SECRET-KEY-1[A-Z0-9]{20,}\b")),
 ]
+SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 
 
 def scan_diff_for_leaks(diff_text: str, extra_deny_csv: str = "") -> list:
@@ -418,7 +422,7 @@ def run_github_pr(args: dict, api_base: str = "https://api.github.com", web_base
     action = str(args.get("action", "")).strip().lower()
     repo = str(args.get("repo", "")).strip().strip("/")
     body = str(args.get("body", ""))
-    if "/" not in repo:
+    if not SAFE_REPO_RE.match(repo) or ".." in repo:
         return {"error": f"invalid repo slug: {repo}"}
 
     headers = {
@@ -487,7 +491,7 @@ def call_vertex_vision_qa(shot_file: pathlib.Path, url: str, viewport: str, dark
         return "skipped: screenshot exceeds 4 MiB vision cap"
     project = get_project_id()
     location = os.environ.get("VERTEX_LOCATION", "global")
-    model = os.environ.get("VERTEX_NEON_MODEL", "gemini-4-neon")
+    model = os.environ.get("GEMINI_NEON_MODEL") or os.environ.get("VERTEX_NEON_MODEL") or "gemini-4-neon"
     origin = "https://aiplatform.googleapis.com" if location == "global" else f"https://{location}-aiplatform.googleapis.com"
     endpoint = f"{origin}/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:generateContent"
     prompt = (
@@ -531,8 +535,14 @@ def run_playwright_inspect(
     dark_mode: bool = False,
     vision_check: bool = False,
 ) -> dict:
-    if not (url.startswith("https://") or url.startswith("http://127.0.0.1") or url.startswith("http://localhost")):
-        return {"error": "url must be https:// or http://localhost"}
+    parsed_url = urllib.parse.urlparse(url)
+    host = (parsed_url.hostname or "").lower()
+    if parsed_url.scheme == "https" and host and host not in ("localhost", "127.0.0.1") and not host.endswith(".internal"):
+        pass
+    elif parsed_url.scheme == "http" and host in ("localhost", "127.0.0.1"):
+        pass
+    else:
+        return {"error": "url must be public https:// or http://localhost"}
     vp_norm = (viewport or "desktop").strip().lower()
     if vp_norm not in ("desktop", "mobile"):
         return {"error": "viewport must be 'desktop' or 'mobile'"}
@@ -652,15 +662,23 @@ def preclone_workspace(payload: dict) -> str:
     mode = str(payload.get("mode", "")).strip()
     token = os.environ.get("GITHUB_TOKEN", "").strip()
 
-    if not repo_url and "/" in repo_slug and token:
-        repo_url = f"https://x-access-token:{token}@github.com/{repo_slug}.git"
+    if branch and (not SAFE_BRANCH_RE.match(branch) or branch.startswith("-") or ".." in branch):
+        return ""
+    if repo_slug and (not SAFE_REPO_RE.match(repo_slug) or ".." in repo_slug):
+        return ""
+    if not repo_url and repo_slug:
+        repo_url = f"https://github.com/{repo_slug}.git"
     if not repo_url.startswith("https://"):
         return ""
 
-    clone_cmd = ["git", "clone", "--depth", "1"]
+    clone_cmd = ["git"]
+    if token:
+        auth_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+        clone_cmd += ["-c", f"http.extraHeader=Authorization: Basic {auth_b64}"]
+    clone_cmd += ["clone", "--depth", "1"]
     if branch and mode == "self_improve_pr_fix":
         clone_cmd += ["--branch", branch]
-    clone_cmd += [repo_url, str(repo_dir)]
+    clone_cmd += ["--", repo_url, str(repo_dir)]
     try:
         subprocess.run(clone_cmd, check=True, timeout=120, capture_output=True, text=True)
         if branch and mode != "self_improve_pr_fix":
@@ -678,7 +696,10 @@ def preclone_workspace(payload: dict) -> str:
         notes.append("Do NOT run git clone or git checkout -b again; start inspecting and editing directly.")
         return " ".join(notes)
     except Exception as exc:
-        print(f"preclone warning (agent can still clone manually): {exc}", file=sys.stderr, flush=True)
+        err_str = str(exc)
+        if token:
+            err_str = err_str.replace(token, "[REDACTED]")
+        print(f"preclone warning (agent can still clone manually): {err_str}", file=sys.stderr, flush=True)
         return ""
 
 
@@ -754,6 +775,8 @@ def init_github_app_token() -> bool:
     try:
         key_file = pem_path
         if not key_file:
+            if "\\n" in pem_raw and "\n" not in pem_raw:
+                pem_raw = pem_raw.replace("\\n", "\n")
             fd, tmp_pem = tempfile.mkstemp(prefix="ghapp-", suffix=".pem")
             os.chmod(tmp_pem, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -793,6 +816,8 @@ def init_github_app_token() -> bool:
     except Exception as exc:
         print(f"github app token mint warning (falling back to static GITHUB_TOKEN): {exc}", file=sys.stderr, flush=True)
     finally:
+        # Always scrub the long-lived private key PEM from os.environ before LLM run_shell executes.
+        os.environ.pop("GITHUB_APP_PRIVATE_KEY", None)
         if tmp_pem and os.path.exists(tmp_pem):
             try:
                 os.remove(tmp_pem)
@@ -879,7 +904,7 @@ def main() -> int:
     if not objective:
         raise SystemExit("agent_task requires payload.objective")
     max_turns = min(max(int(payload.get("max_turns") or 40), 1), 90)
-    model = os.environ.get("VERTEX_NEON_MODEL", "gemini-4-neon")
+    model = os.environ.get("GEMINI_NEON_MODEL") or os.environ.get("VERTEX_NEON_MODEL") or "gemini-4-neon"
     location = os.environ.get("VERTEX_LOCATION", "global")
     project = get_project_id()
 
@@ -931,9 +956,8 @@ def main() -> int:
                 final_text = "\n".join(texts).strip()
                 break
 
-            # Execute independent batched tool calls concurrently (preserving deterministic order) unless
-            # multiple calls mutate the same file path.
-            can_parallel = len(fn_calls) > 1 and all(fc.get("name") in ("read_file", "run_shell", "github_pr") for fc in fn_calls)
+            # Execute independent read_file calls concurrently; serialize mutating tools (run_shell, write_file, edit_file, github_pr).
+            can_parallel = len(fn_calls) > 1 and all(fc.get("name") == "read_file" for fc in fn_calls)
             if can_parallel:
                 with ThreadPoolExecutor(max_workers=min(8, len(fn_calls))) as pool:
                     futures = [pool.submit(execute_tool, fc.get("name", ""), fc.get("args") or {}, state) for fc in fn_calls]

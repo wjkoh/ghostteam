@@ -161,6 +161,12 @@ func (c *Client) CallTool(ctx context.Context, toolName string, args map[string]
 	if c.cfg.URL == "" {
 		return "", fmt.Errorf("mcp %s: url not configured", c.cfg.Name)
 	}
+	name := strings.TrimSpace(toolName)
+	if len(c.allowed) > 0 {
+		if _, ok := c.allowed[name]; !ok {
+			return "", fmt.Errorf("mcp %s: tool %q is not allowlisted", c.cfg.Name, name)
+		}
+	}
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -169,7 +175,7 @@ func (c *Client) CallTool(ctx context.Context, toolName string, args map[string]
 		"id":      2,
 		"method":  "tools/call",
 		"params": map[string]any{
-			"name":      strings.TrimSpace(toolName),
+			"name":      name,
 			"arguments": args,
 		},
 	})
@@ -208,22 +214,30 @@ func (r *Registry) DiscoverAll(ctx context.Context) ([]Tool, map[string]error) {
 	if r == nil {
 		return nil, nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.byTool = make(map[string]Tool)
+	r.mu.RLock()
+	clients := make(map[string]*Client, len(r.clients))
+	for name, cli := range r.clients {
+		clients[name] = cli
+	}
+	r.mu.RUnlock()
+
+	nextByTool := make(map[string]Tool)
 	var all []Tool
 	errs := make(map[string]error)
-	for name, cli := range r.clients {
+	for name, cli := range clients {
 		tools, err := cli.DiscoverTools(ctx)
 		if err != nil {
 			errs[name] = err
 			continue
 		}
 		for _, t := range tools {
-			r.byTool[t.FullName] = t
+			nextByTool[t.FullName] = t
 			all = append(all, t)
 		}
 	}
+	r.mu.Lock()
+	r.byTool = nextByTool
+	r.mu.Unlock()
 	return all, errs
 }
 
@@ -289,11 +303,11 @@ func (c *Client) ensureInitialized(ctx context.Context) {
 				"method":  "notifications/initialized",
 			})
 			_, _ = c.postRPC(ctx, notifyPayload)
+			c.mu.Lock()
+			c.initialized = true
+			c.mu.Unlock()
 		}
 	}
-	c.mu.Lock()
-	c.initialized = true
-	c.mu.Unlock()
 }
 
 func (c *Client) postRPC(ctx context.Context, body []byte) (string, error) {

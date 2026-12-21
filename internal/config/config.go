@@ -297,7 +297,8 @@ func (w *Whitelist) Validate() error {
 	w.usersByTelegramID = make(map[int64]User, len(w.Users))
 	w.usersByEmail = make(map[string]User)
 	adminCount := 0
-	for _, u := range w.Users {
+	for i := range w.Users {
+		u := w.Users[i]
 		if u.TelegramID <= 0 {
 			return fmt.Errorf("whitelist: user %q must have positive telegram_id", u.DisplayName)
 		}
@@ -319,10 +320,14 @@ func (w *Whitelist) Validate() error {
 			return fmt.Errorf("whitelist: user %d invalid timezone %q: %w", u.TelegramID, tz, err)
 		}
 		u.Timezone = tz
+		w.Users[i].Timezone = tz
 		w.usersByTelegramID[u.TelegramID] = u
 		for _, em := range u.Emails {
 			norm := strings.ToLower(strings.TrimSpace(em))
 			if norm != "" {
+				if prev, dup := w.usersByEmail[norm]; dup && prev.TelegramID != u.TelegramID {
+					return fmt.Errorf("whitelist: duplicate email %q across users %d and %d", norm, prev.TelegramID, u.TelegramID)
+				}
 				w.usersByEmail[norm] = u
 			}
 		}

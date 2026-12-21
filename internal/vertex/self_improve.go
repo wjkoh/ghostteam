@@ -19,7 +19,7 @@ func (c *Compiler) DiscoverImprovements(ctx context.Context, req orchestrator.Se
 	if c.client == nil {
 		return nil, ErrNotConfigured
 	}
-	sysPrompt := "You are the autonomous engineering discovery lead for an internal AI agent team managing three codebases: " +
+	sysPrompt := "You are the autonomous engineering discovery lead for an internal AI agent team managing the configured repositories: " +
 		strings.Join(req.AllowedRepos, ", ") + ". " +
 		"CRITICAL ANTI-BUSYWORK RULE: Returning an empty array {\"proposals\":[]} is the PREFERRED default whenever no concrete runtime error, explicit Master Book spec change, or verified user pain point requires a code change. " +
 		"It is completely fine to propose ZERO PRs for multiple days when nothing substantive changed. " +

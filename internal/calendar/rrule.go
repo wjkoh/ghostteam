@@ -70,6 +70,10 @@ func (e Event) ExpandOccurrences(from, to time.Time) []Event {
 
 	// Cap iteration safely at 5 years from series start or until window end.
 	limitEnd := to
+	fiveYears := e.StartUTC.AddDate(5, 0, 0)
+	if limitEnd.After(fiveYears) {
+		limitEnd = fiveYears
+	}
 	if !until.IsZero() && until.Before(limitEnd) {
 		limitEnd = until
 	}
@@ -81,7 +85,10 @@ func (e Event) ExpandOccurrences(from, to time.Time) []Event {
 	// Align weekly intervals to the start week's Sunday.
 	startWeekAnchor := startDay.AddDate(0, 0, -int(startDay.Weekday()))
 
-	for day := startDay; !day.After(limitEnd.In(loc).AddDate(0, 0, 1)); day = day.AddDate(0, 0, 1) {
+	const maxDaysIter = 366 * 6
+	iter := 0
+	for day := startDay; !day.After(limitEnd.In(loc).AddDate(0, 0, 1)) && iter < maxDaysIter; day = day.AddDate(0, 0, 1) {
+		iter++
 		if freq == "DAILY" {
 			daysDiff := int(day.Sub(startDay).Hours()/24 + 0.5)
 			if daysDiff < 0 || daysDiff%interval != 0 {

@@ -1033,6 +1033,9 @@ func (o *Orchestrator) ReconcileCompletedBots(ctx context.Context, now time.Time
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	if paused, _ := o.store.IsPaused(ctx); paused {
+		return 0, nil
+	}
 	meetings, err := o.store.ListMeetings(ctx, "scheduled")
 	if err != nil {
 		return 0, err

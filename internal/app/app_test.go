@@ -145,9 +145,16 @@ func TestHermeticEndToEndServerWebhookApprovalAndGracefulDrain(t *testing.T) {
 			t.Fatalf("GET %s: status=%d body=%q", path, resp.StatusCode, string(raw))
 		}
 	}
-	mResp, err := hc.Get(baseURL + "/internal/metrics")
+	mUnauth, err := hc.Get(baseURL + "/internal/metrics")
+	if err != nil || mUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated GET /internal/metrics: err=%v resp=%v", err, mUnauth)
+	}
+	_ = mUnauth.Body.Close()
+	mReq, _ := http.NewRequest(http.MethodGet, baseURL+"/internal/metrics", nil)
+	mReq.Header.Set("Authorization", "Bearer e2e-admin-secret")
+	mResp, err := hc.Do(mReq)
 	if err != nil || mResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /internal/metrics: err=%v", err)
+		t.Fatalf("GET /internal/metrics with admin bearer: err=%v resp=%v", err, mResp)
 	}
 	_ = mResp.Body.Close()
 

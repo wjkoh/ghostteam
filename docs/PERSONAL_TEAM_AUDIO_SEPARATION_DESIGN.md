@@ -49,7 +49,7 @@ flowchart LR
 
 ## 3. Identity and Per-User Token Authentication
 
-Today `requireAudioAuth` in `internal/app/app.go` checks one shared `AUDIO_INGEST_TOKEN`, so `/api/audio/check` and `/api/audio/upload` cannot distinguish User A from User B.
+Today `requireAudioAuth` in `internal/app/app.go` checks one shared `GHOSTTEAM_AUDIO_INGEST_TOKEN`, so `/api/audio/check` and `/api/audio/upload` cannot distinguish User A from User B.
 
 ### 3.1 Scoped User API Tokens
 
@@ -71,8 +71,8 @@ CREATE INDEX IF NOT EXISTS idx_user_api_tokens_user ON user_api_tokens(user_id, 
 ### 3.2 Token Resolution Rules
 
 - **Primary Path:** `POST /api/audio/check`, `POST /api/audio/upload`, and `POST /mcp` extract `Authorization: Bearer <token>`, compute `SHA-256`, and look up an unrevoked row in `user_api_tokens` matching the required scope, either `audio_upload` or `mcp_read`.
-- **Token Provisioning CLI:** Add `ghostteam token mint --user-id <telegram_id> --scopes audio_upload,mcp_read --label mac-mini` and `ghostteam token revoke --hash <prefix>` writing directly to SQLite.
-- **Scoped Backward Compatibility:** If the bearer token matches legacy `AUDIO_INGEST_TOKEN` and no active `audio_upload` token exists in `user_api_tokens`, map `owner_user_id` deterministically to the first `pilot_admin` in `whitelist.json` and log a deprecation warning. Minting an `mcp_read`-only token never breaks an existing `watch-audio` setup. Once any active `audio_upload` token exists or `require_user_audio_tokens` is enabled, require user-bound tokens on `/api/audio/*`.
+- **Token Provisioning CLI:** Add `ghostteam token mint --user-id <telegram_id> --scopes audio_upload,mcp_read --label workstation` and `ghostteam token revoke --hash <prefix>` writing directly to SQLite.
+- **Scoped Backward Compatibility:** If the bearer token matches legacy `GHOSTTEAM_AUDIO_INGEST_TOKEN` and no active `audio_upload` token exists in `user_api_tokens`, map `owner_user_id` deterministically to the first `pilot_admin` in `whitelist.json` and log a deprecation warning. Minting an `mcp_read`-only token never breaks an existing `watch-audio` setup. Once any active `audio_upload` token exists or `require_user_audio_tokens` is enabled, require user-bound tokens on `/api/audio/*`.
 - **Fail-Closed Verification:** Revoked, missing, scope-mismatched, or unknown tokens always fail with HTTP `401 Unauthorized` or `403 Forbidden`.
 
 ## 4. Additive SQLite Schema and Ownership Rules
@@ -116,7 +116,7 @@ Update `audio_ingest.go` and `internal/web/` so personal unscheduled recordings 
 
 1. **DM-Only Notification to Uploader:** Every `audio_upload` and `quarantine_brief` approval card sets `TargetUserID = owner_user_id` and dispatches via targeted DM strictly to `owner_user_id` instead of calling broadcast `notifyAdminsApproval`.
 2. **Strict Decision Authority:** `HandleApprovalDecision` rejects any decision on `audio_upload` or `quarantine_brief` if `deciderID != apr.TargetUserID`. Even another `pilot_admin` cannot approve or inspect User A's personal quarantined recording.
-3. **Shared Dashboard Isolation:** Because `GET /` authenticates via a shared `WEB_ADMIN_TOKEN`, hide all `audio_upload` and `quarantine_brief` personal approvals from the shared web UI completely. Deliver and decide personal quarantine cards strictly inside the uploader's private 1:1 Telegram DM until per-user web auth exists.
+3. **Shared Dashboard Isolation:** Because `GET /` authenticates via a shared `DASHBOARD_TOKEN`, hide all `audio_upload` and `quarantine_brief` personal approvals from the shared web UI completely. Deliver and decide personal quarantine cards strictly inside the uploader's private 1:1 Telegram DM until per-user web auth exists.
 4. **Safe Multi-User Default:** Keep `unscheduled_audio_mode` configurable per instance with values `ignore`, `ask_admin`, or `quarantine`. Document `ignore` or `ask_admin` as the recommended setting whenever more than one user runs `watch-audio`, ensuring zero unscheduled personal audio bytes leave a user's Mac without explicit action.
 
 ### 5.2 Ephemeral Raw Media TTL Purge
@@ -179,7 +179,7 @@ Every package under `internal/` must pass `go test -race -count=1 ./...` complet
 | Test Name | Assertion |
 | :--- | :--- |
 | `TestAudioEndpointsPerUserTokenBinding` | Verifies `/api/audio/check` and `/api/audio/upload` reject missing, revoked, or wrong-scope tokens and bind `owner_user_id` strictly from verified user tokens |
-| `TestLegacyAudioTokenUnaffectedByMCPOnlyToken` | Mints an `mcp_read`-only token for User A and verifies legacy `AUDIO_INGEST_TOKEN` still functions on `/api/audio/*` until an active `audio_upload` token exists or `require_user_audio_tokens` is enabled |
+| `TestLegacyAudioTokenUnaffectedByMCPOnlyToken` | Mints an `mcp_read`-only token for User A and verifies legacy `GHOSTTEAM_AUDIO_INGEST_TOKEN` still functions on `/api/audio/*` until an active `audio_upload` token exists or `require_user_audio_tokens` is enabled |
 | `TestDashboardHidesAllPersonalQuarantineApprovals` | Seeds `quarantine_brief` and `audio_upload` pending approvals alongside normal team approvals and verifies shared-token `GET /` renders zero personal quarantine cards |
 | `TestMCPEndpointCrossUserIsolationAndExportAck` | Issues JSON-RPC 2.0 `tools/list` and `tools/call` against `POST /mcp` for User A and User B tokens; asserts zero cross-user leakage across all four tools and verifies `ack_private_export` scrubbing |
 | `TestMCPAuthScopeAndMethodFailClosed` | Verifies `audio_upload`-only tokens fail with HTTP `403 Forbidden` on `POST /mcp`, non-POST methods fail with `405`, and unknown tool names return clean JSON-RPC error codes |
@@ -205,7 +205,7 @@ Plus zero-PII audit confirming zero real names, emails, tokens, or private organ
 2. **Smoke Test `agy` CLI MCP Pull:** Register User A's `mcp_read` token in `~/.gemini/config/mcp_config.json`, call `list_my_meetings` and `get_my_meeting_bundle`, verify sanitized Master Book links plus full transcript arrive cleanly, and commit locally.
 3. **Verify Zero Cross-User Leak:** Mint a second token for a non-attendee test user, call `list_my_meetings` and `get_my_meeting_bundle` on User A's quarantined upload and unattended meetings, and confirm zero results and explicit access denial.
 4. **48-Hour Live Soak Criteria:**
-   - Zero `watch-audio` upload failures or broken dedupe retries across Mac mini and laptop uploads.
+   - Zero `watch-audio` upload failures or broken dedupe retries across desktop and laptop uploads.
    - Zero raw MP3 files left in `/tmp/ghostteam-quarantine` after transcription completes.
    - Zero expired raw MP3s or GCS slices left older than 24 hours after `ReconcileRawMediaPurge` runs.
    - Zero `quarantine_brief` or `audio_upload` cards rendered on shared `GET /`.
@@ -219,7 +219,7 @@ Plus zero-PII audit confirming zero real names, emails, tokens, or private organ
 | **Phase 1** | Additive SQLite columns, `user_api_tokens` table, `ghostteam token mint` CLI, `owner_user_id` binding with scoped legacy fallback, and `TimeoutStopSec=95s` systemd hardening | Low; fully backward compatible | All offline race tests green; existing `watch-audio` continues uninterrupted |
 | **Phase 2** | Roster-verified calendar matching, uploader-only quarantine DM plus shared dashboard hiding, and `ReconcileRawMediaPurge` TTL sweep | Low; strictly tightens privacy | Cross-admin isolation tests green; live dry-run verifies disk and GCS cleanup |
 | **Phase 3** | Deploy read-only `POST /mcp` endpoint, mint per-user `audio_upload,mcp_read` tokens, switch `watch-audio` clients off legacy shared token, and connect `agy` CLI | Low; additive endpoint | Live `agy` CLI pull, cross-user negative `403` test, and 48-hour soak pass |
-| **Phase 4** | Enable `require_user_audio_tokens: true` and remove legacy shared `AUDIO_INGEST_TOKEN` from VM env | Low once all clients migrated | Confirm zero legacy deprecation warnings in `journalctl` for 48 hours |
+| **Phase 4** | Enable `require_user_audio_tokens: true` and remove legacy shared `GHOSTTEAM_AUDIO_INGEST_TOKEN` from VM env | Low once all clients migrated | Confirm zero legacy deprecation warnings in `journalctl` for 48 hours |
 
 ### 8.2 Exact Production Deployment Steps
 
@@ -234,7 +234,7 @@ Plus zero-PII audit confirming zero real names, emails, tokens, or private organ
 5. **Post-Deploy Health and Migration Verification:**
    Confirm `systemctl is-active ghostteam.service` equals `active`, verify loopback `http://127.0.0.1:8090/healthz` returns `ok` and `/readyz` returns `ready`, and inspect `sudo journalctl -u ghostteam.service -n 25 --no-pager` for clean shutdown drain logs and zero schema migration errors.
 6. **Client Token Rollout in Phase 3:**
-   Run `ghostteam token mint --user-id <telegram_id> --scopes audio_upload,mcp_read --label mac-mini` on the VM, update the user's local `watch-audio` token and `~/.gemini/config/mcp_config.json`, and run the live MCP smoke test.
+   Run `ghostteam token mint --user-id <telegram_id> --scopes audio_upload,mcp_read --label workstation` on the VM, update the user's local `watch-audio` token and `~/.gemini/config/mcp_config.json`, and run the live MCP smoke test.
 
 ### 8.3 Instant Multi-Layer Rollback Plan
 
@@ -249,10 +249,10 @@ Plus zero-PII audit confirming zero real names, emails, tokens, or private organ
 
 Auditing every section of this proposal line by line surfaced five subtle edge cases, all folded directly into Sections 3 through 6 above:
 
-1. **Legacy Token Cutoff Hazard:** Blocking legacy `AUDIO_INGEST_TOKEN` as soon as any token exists in `user_api_tokens` would break an active `watch-audio` setup the moment a user mints an `mcp_read` token. Fixed in Section 3.2 by scoping legacy fallback strictly to active `audio_upload` tokens.
+1. **Legacy Token Cutoff Hazard:** Blocking legacy `GHOSTTEAM_AUDIO_INGEST_TOKEN` as soon as any token exists in `user_api_tokens` would break an active `watch-audio` setup the moment a user mints an `mcp_read` token. Fixed in Section 3.2 by scoping legacy fallback strictly to active `audio_upload` tokens.
 2. **Attendee Email Case and Alias Drift:** Calendar invites can list mixed-case emails or secondary aliases while `participants_json` often stores display names. Fixed in Sections 4.2 and 6.1 by storing normalized lowercase `attendee_emails_json` copied from calendar `attendees` plus `organizer_email` and matching all emails in `user.Emails`.
 3. **Cross-User SHA-256 Collision:** Because `audio_ingests` keys on `sha256`, an `ON CONFLICT` upsert could overwrite `owner_user_id` if another user submitted the same digest. Fixed in Section 4.1 by making non-zero `owner_user_id` immutable and returning HTTP `403 Forbidden` on cross-user upload attempts.
-4. **Shared Web Token Exposure:** Because `GET /` currently uses a shared `WEB_ADMIN_TOKEN`, the web server cannot distinguish User A from User B. Fixed in Section 5.1 by hiding all `quarantine_brief` and `audio_upload` cards from the shared web UI and routing them strictly via private 1:1 Telegram DM to `owner_user_id`.
+4. **Shared Web Token Exposure:** Because `GET /` currently uses a shared `DASHBOARD_TOKEN`, the web server cannot distinguish User A from User B. Fixed in Section 5.1 by hiding all `quarantine_brief` and `audio_upload` cards from the shared web UI and routing them strictly via private 1:1 Telegram DM to `owner_user_id`.
 5. **Purge-Before-Pull Race Condition:** Scrubbing a quarantined transcript immediately after transcription would block User A's local `agy` CLI from pulling it. Fixed in Section 5.2 by deleting raw MP3 audio bytes immediately while keeping the text-only `uploader_only` transcript for a 7-day pull window or until `ack_private_export` runs with `purge_raw: true`.
 
 ### Evaluation Scorecard

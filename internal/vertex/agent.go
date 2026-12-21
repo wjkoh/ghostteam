@@ -92,7 +92,26 @@ func (r *AgentRunner) RunAgentLoop(ctx context.Context, req orchestrator.AgentLo
 				tctx, cancel = context.WithTimeout(ctx, req.PerTurnTimeout)
 				defer cancel()
 			}
-			return r.callGenerateRaw(tctx, op, cfg, m, payload)
+			turnPayload := payload
+			if !supportsThinkingLevel(m) {
+				if gc, ok := payload["generationConfig"].(map[string]any); ok {
+					if _, hasThinking := gc["thinkingConfig"]; hasThinking {
+						cloned := make(map[string]any, len(payload))
+						for k, v := range payload {
+							cloned[k] = v
+						}
+						clonedGC := make(map[string]any, len(gc))
+						for k, v := range gc {
+							if k != "thinkingConfig" {
+								clonedGC[k] = v
+							}
+						}
+						cloned["generationConfig"] = clonedGC
+						turnPayload = cloned
+					}
+				}
+			}
+			return r.callGenerateRaw(tctx, op, cfg, m, turnPayload)
 		}
 		raw, parts, err := runOnce(turnModel)
 		if err != nil && fallbackModel != "" && fallbackModel != turnModel && ctx.Err() == nil {

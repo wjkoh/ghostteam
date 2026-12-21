@@ -147,6 +147,12 @@ func (c *Client) DeployPRPreview(ctx context.Context, req PRPreviewRequest) (PRP
 	revName := sanitizeRevisionName(service, req.PRNumber, shortSHA)
 	image := fmt.Sprintf("%s/%s:%s-%s", artifactRepo, service, tag, shortSHA)
 
+	if !isSafeGitHubSlug(repo) {
+		return PRPreviewResult{}, fmt.Errorf("cloudrun: unsafe repo slug %q", repo)
+	}
+	if !isSafeGitBranch(branch) {
+		return PRPreviewResult{}, fmt.Errorf("cloudrun: unsafe git branch %q", branch)
+	}
 	// 1. Trigger Cloud Build to clone the PR branch and build + push the container image.
 	buildEndpoint := fmt.Sprintf("%s/v1/projects/%s/locations/%s/builds",
 		c.cloudBuildBaseURL(), url.PathEscape(project), url.PathEscape(region))
@@ -154,7 +160,7 @@ func (c *Client) DeployPRPreview(ctx context.Context, req PRPreviewRequest) (PRP
 		"steps": []map[string]any{
 			{
 				"name": "gcr.io/cloud-builders/git",
-				"args": []string{"clone", "--depth", "1", "--branch", branch, "https://github.com/" + repo + ".git", "."},
+				"args": []string{"clone", "--depth", "1", "--branch", branch, "--", "https://github.com/" + repo + ".git", "."},
 			},
 			{
 				"name": "gcr.io/cloud-builders/docker",
@@ -428,7 +434,10 @@ func (c *Client) RemovePRPreviewTag(ctx context.Context, req PRPreviewCleanupReq
 	svcURL := fmt.Sprintf("%s/v2/projects/%s/locations/%s/services/%s",
 		c.cfg.BaseURL, url.PathEscape(project), url.PathEscape(region), url.PathEscape(service))
 	getStatus, getRaw, err := c.doGCPJSON(ctx, http.MethodGet, svcURL, nil)
-	if err != nil || getStatus == http.StatusNotFound {
+	if err != nil {
+		return fmt.Errorf("cloudrun get service for cleanup: %w", err)
+	}
+	if getStatus == http.StatusNotFound {
 		return nil
 	}
 	if getStatus < 200 || getStatus >= 300 {
@@ -463,4 +472,34 @@ func (c *Client) RemovePRPreviewTag(ctx context.Context, req PRPreviewCleanupReq
 		return fmt.Errorf("cloudrun cleanup tag %s HTTP %d: %s", tag, pStatus, strings.TrimSpace(string(pRaw)))
 	}
 	return nil
+}
+
+func isSafeGitHubSlug(slug string) bool {
+	parts := strings.Split(slug, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return false
+	}
+	for _, p := range parts {
+		if strings.HasPrefix(p, "-") || strings.Contains(p, "..") {
+			return false
+		}
+		for _, r := range p {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isSafeGitBranch(branch string) bool {
+	if branch == "" || len(branch) > 200 || strings.HasPrefix(branch, "-") || strings.Contains(branch, "..") {
+		return false
+	}
+	for _, r := range branch {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' || r == '/') {
+			return false
+		}
+	}
+	return true
 }

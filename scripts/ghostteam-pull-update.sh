@@ -29,9 +29,11 @@ cleanup() { rm -rf "${TMP_DIR}"; }
 trap cleanup EXIT
 
 RELEASE_JSON="${TMP_DIR}/release.json"
+CURL_AUTH_CFG="${TMP_DIR}/curl-auth.cfg"
 if [[ -n "${TOKEN}" ]]; then
+  (umask 077 && printf 'header = "Authorization: Bearer %s"\n' "${TOKEN}" > "${CURL_AUTH_CFG}")
   if ! curl -fsSL --max-time 20 \
-    -H "Authorization: Bearer ${TOKEN}" \
+    -K "${CURL_AUTH_CFG}" \
     -H "Accept: application/vnd.github+json" \
     -H "X-GitHub-Api-Version: 2022-11-28" \
     "https://api.github.com/repos/${REPO}/releases/tags/${TAG}" \
@@ -61,7 +63,7 @@ for a in rel.get("assets", []):
       return 1
     fi
     curl -fsSL --max-time "${timeout}" \
-      -H "Authorization: Bearer ${TOKEN}" \
+      -K "${CURL_AUTH_CFG}" \
       -H "Accept: application/octet-stream" \
       -H "X-GitHub-Api-Version: 2022-11-28" \
       "${asset_url}" -o "${dest}"
@@ -99,16 +101,25 @@ if [[ -f "${BAD_SHA_FILE}" ]]; then
   fi
 fi
 
+EXPECTED_BIN_SHA="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("binary_sha256","").strip())' "${TMP_DIR}/release-meta.json")"
 echo "ghostteam-pull-update: pulling ${REPO}@${REMOTE_SHA:0:7} from tag ${TAG}"
 download_asset "ghostteam-linux-amd64" "${TMP_DIR}/ghostteam-linux-amd64" 60
 download_asset "ghostteam-linux-amd64.sha256" "${TMP_DIR}/ghostteam-linux-amd64.sha256" 20
 
 (cd "${TMP_DIR}" && sha256sum -c ghostteam-linux-amd64.sha256)
+if [[ -n "${EXPECTED_BIN_SHA}" ]]; then
+  ACTUAL_BIN_SHA="$(sha256sum "${TMP_DIR}/ghostteam-linux-amd64" | awk '{print $1}')"
+  if [[ "${ACTUAL_BIN_SHA}" != "${EXPECTED_BIN_SHA}" ]]; then
+    echo "ghostteam-pull-update: binary sha256 mismatch against release-meta.json (release upload still in flight); retrying next tick" >&2
+    exit 0
+  fi
+fi
 
 if [[ -x "${BIN_PATH}" ]]; then
   cp -f "${BIN_PATH}" "${PREV_PATH}"
 fi
-install -m 0755 "${TMP_DIR}/ghostteam-linux-amd64" "${BIN_PATH}"
+install -m 0755 "${TMP_DIR}/ghostteam-linux-amd64" "${BIN_PATH}.new"
+mv -f "${BIN_PATH}.new" "${BIN_PATH}"
 
 wait_ready() {
   for _ in $(seq 1 20); do

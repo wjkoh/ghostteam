@@ -607,7 +607,8 @@ func (o *Orchestrator) RunGitHubIssueHygieneSweep(ctx context.Context, now time.
 
 		// Semantic obsolescence check (only when fresh Book commits or PR milestones arrived).
 		if runSemantic && len(semanticCandidates) > 0 {
-			verdicts := o.auditIssuesForObsolescence(ctx, repoSlug, semanticCandidates, signalSummary, adminUser)
+			isPrivate := o.isGitHubRepoPrivate(ctx, owner, repoName)
+			verdicts := o.auditIssuesForObsolescence(ctx, repoSlug, isPrivate, semanticCandidates, signalSummary, adminUser)
 			for _, v := range verdicts {
 				if handled[v.Number] {
 					continue
@@ -616,6 +617,13 @@ func (o *Orchestrator) RunGitHubIssueHygieneSweep(ctx context.Context, now time.
 				reason := strings.TrimSpace(v.Reason)
 				if (st != "obsolete" && st != "superseded") || reason == "" {
 					continue
+				}
+				if !isPrivate {
+					if leakCat, safe := scanPublicGitHubComment(reason, owner, o.wl, os.Getenv("PUBLIC_REPO_DENY_PATTERNS")); !safe {
+						o.log.Warn("blocked public github issue hygiene comment due to privacy leak guard",
+							"repo", repoSlug, "issue", v.Number, "category", leakCat)
+						continue
+					}
 				}
 				var target *builder.IssueSnapshot
 				for i := range semanticCandidates {
@@ -672,6 +680,7 @@ func (o *Orchestrator) RunGitHubIssueHygieneSweep(ctx context.Context, now time.
 func (o *Orchestrator) auditIssuesForObsolescence(
 	ctx context.Context,
 	repoSlug string,
+	isPrivate bool,
 	issues []builder.IssueSnapshot,
 	signalSummary string,
 	caller config.User,
@@ -688,14 +697,42 @@ func (o *Orchestrator) auditIssuesForObsolescence(
 			iss.Number, iss.State, strings.Join(iss.Labels, ","), iss.Title, truncateRunes(iss.Body, 260))
 	}
 
-	systemPrompt := fmt.Sprintf(
-		"You are auditing open GitHub issues on `%s` for obsolescence or superseding decisions.\n"+
-			"Before marking ANY issue as `obsolete` or `superseded`, you MUST verify using your read-only tools (`search_book`, `read_chapter`, `read_github_repo_file`, `search_chat_history`).\n"+
-			"Be conservative: only mark an issue `obsolete` or `superseded` when concrete verified evidence proves it is already implemented in code or explicitly superseded by a newer Master Book decision.\n"+
-			"Return ONLY a JSON array of objects: `[{\"number\": 12, \"status\": \"obsolete\"|\"superseded\"|\"keep\", \"reason\": \"Concrete citation\"}]`. Return `[]` if all issues remain valid.",
-		repoSlug,
+	var (
+		systemPrompt string
+		userPrompt   string
+		tools        []AgentToolSpec
+		execFn       AgentToolExecutor
 	)
-	userPrompt := fmt.Sprintf("Recent signals:\n%s\n\nOpen issues on %s:\n%s", signalSummary, repoSlug, list.String())
+	if isPrivate {
+		systemPrompt = fmt.Sprintf(
+			"You are auditing open GitHub issues on `%s` for obsolescence or superseding decisions.\n"+
+				"Before marking ANY issue as `obsolete` or `superseded`, you MUST verify using your read-only tools (`search_book`, `read_chapter`, `read_github_repo_file`, `search_chat_history`).\n"+
+				"Be conservative: only mark an issue `obsolete` or `superseded` when concrete verified evidence proves it is already implemented in code or explicitly superseded by a newer Master Book decision.\n"+
+				"Return ONLY a JSON array of objects: `[{\"number\": 12, \"status\": \"obsolete\"|\"superseded\"|\"keep\", \"reason\": \"Concrete citation\"}]`. Return `[]` if all issues remain valid.",
+			repoSlug,
+		)
+		userPrompt = fmt.Sprintf("Recent signals:\n%s\n\nOpen issues on %s:\n%s", signalSummary, repoSlug, list.String())
+		tools = o.buildAgentTools(true)
+		execFn = func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
+			return o.executeAgentTool(tctx, true, caller, name, args)
+		}
+	} else {
+		systemPrompt = fmt.Sprintf(
+			"You are auditing open GitHub issues on the PUBLIC repository `%s` for obsolescence.\n"+
+				"Before marking ANY issue as `obsolete` or `superseded`, verify using ONLY public repository code inspection (`read_github_repo_file`, `list_github_issues`, `get_github_issue`).\n"+
+				"NEVER include private org names, emails, user IDs, or internal notes in your reasons.\n"+
+				"Return ONLY a JSON array of objects: `[{\"number\": 12, \"status\": \"obsolete\"|\"superseded\"|\"keep\", \"reason\": \"Concrete code citation\"}]`. Return `[]` if all issues remain valid.",
+			repoSlug,
+		)
+		userPrompt = fmt.Sprintf("Open issues on public repository %s:\n%s", repoSlug, list.String())
+		tools = filterPublicRepoTools(o.buildAgentTools(true))
+		execFn = func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
+			if !isPublicRepoSafeTool(name) {
+				return map[string]any{"error": fmt.Sprintf("tool %q is blocked on public repositories", name)}, nil
+			}
+			return o.executeAgentTool(tctx, true, caller, name, args)
+		}
+	}
 
 	res, err := o.agentLoop.RunAgentLoop(ctx, AgentLoopRequest{
 		Operation:     llmOpGitHubIssueHygiene,
@@ -703,10 +740,8 @@ func (o *Orchestrator) auditIssuesForObsolescence(
 		SystemPrompt:  systemPrompt,
 		UserPrompt:    userPrompt,
 		MaxTurns:      6,
-		Tools:         o.buildAgentTools(true),
-		Execute: func(tctx context.Context, name string, args map[string]any) (map[string]any, error) {
-			return o.executeAgentTool(tctx, true, caller, name, args)
-		},
+		Tools:         tools,
+		Execute:       execFn,
 	})
 	if err != nil || len(res.ToolCalls) == 0 {
 		return nil

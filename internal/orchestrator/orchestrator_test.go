@@ -1469,7 +1469,7 @@ func TestAutoPatchMasterBookWritesHighRiskDirectlyWhileHaltingConflicts(t *testi
 	if !foundDeepLink {
 		t.Fatalf("expected direct /chapters/04-rails link in admin notification, got %+v", tg.sent)
 	}
-	if got := markdownHeadingAnchor("### Discovery Call Takeaways: Acme Group (Singapore SFO)\nbody"); got != "discovery-call-takeaways-acme-group-singapore-sfo" {
+	if got := markdownHeadingAnchor("### Discovery Call Takeaways: Acme Group (Platform Team)\nbody"); got != "discovery-call-takeaways-acme-group-platform-team" {
 		t.Fatalf("unexpected heading anchor: %q", got)
 	}
 	if strings.Contains(book.patches["04-rails"], "custody required") {
@@ -1651,7 +1651,7 @@ func TestOpinionReconciliationAndWorkingLevelAutonomy(t *testing.T) {
 		Handle:               "@exec_carol",
 		DisplayName:          "Carol Exec",
 		Honorific:            "Carol",
-		Emails:               []string{"carol@example.com"},
+		Emails:               []string{"carol.exec@example.com"},
 		Tier:                 config.TierProactivePilot,
 		Timezone:             "America/Los_Angeles",
 		RequireAdminApproval: true,
@@ -1805,6 +1805,7 @@ func TestAudioSliceFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadWhitelist: %v", err)
 	}
+	wl.SelfImproveRepos = []string{"acme/ghostbook"}
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
@@ -2065,6 +2066,7 @@ func TestSelfImproveCommandDispatchesPRSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadWhitelist: %v", err)
 	}
+	wl.SelfImproveRepos = []string{"acme/ghostbook"}
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)

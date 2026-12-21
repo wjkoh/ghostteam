@@ -349,6 +349,9 @@ func (o *Orchestrator) ReviewOutreachApprovalWithMention(ctx context.Context, ap
 }
 
 func (o *Orchestrator) notifyAdminsApproval(ctx context.Context, aprID, subject, preview string) {
+	if o.tg == nil {
+		return
+	}
 	text := fmt.Sprintf("[Approval %s] %s\n%s", aprID, subject, preview)
 	if o.publicBaseURL != "" {
 		text += fmt.Sprintf("\nReview & edit: %s/", o.publicBaseURL)

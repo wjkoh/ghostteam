@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -550,7 +552,18 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ready"))
 	})
+	dashToken := config.SecretEnv("DASHBOARD_TOKEN")
 	mux.HandleFunc("/internal/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if dashToken != "" {
+			provided := extractBearer(r)
+			if subtle.ConstantTimeCompare([]byte(provided), []byte(dashToken)) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+		} else if host, _, hErr := net.SplitHostPort(r.RemoteAddr); hErr != nil || !isLoopbackListenAddr(net.JoinHostPort(host, "0")) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		m, err := st.Metrics(r.Context())
 		if err != nil {
 			http.Error(w, "metrics error", http.StatusInternalServerError)
@@ -606,7 +619,6 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		_, _ = w.Write([]byte(feed))
 	})
 
-	dashToken := config.SecretEnv("DASHBOARD_TOKEN")
 	dash := web.NewDashboard(dashToken, wl, st, orch)
 	dash.SetTelemetry(col)
 	dash.Register(mux)
@@ -713,11 +725,18 @@ func BuildRuntime(cfg ServerConfig, workCtx context.Context, startWorker func(fu
 		_ = tmpFile.Chmod(0o600)
 		tmpPath := tmpFile.Name()
 		r.Body = http.MaxBytesReader(w, r.Body, audiowatch.MaxUploadBytes)
-		written, copyErr := io.Copy(tmpFile, r.Body)
+		hasher := sha256.New()
+		written, copyErr := io.Copy(tmpFile, io.TeeReader(r.Body, hasher))
 		closeErr := tmpFile.Close()
 		if copyErr != nil || closeErr != nil || written == 0 {
 			_ = os.Remove(tmpPath)
 			http.Error(w, "failed reading mp3 body", http.StatusBadRequest)
+			return
+		}
+		actualSHA := hex.EncodeToString(hasher.Sum(nil))
+		if len(sha) == 64 && !strings.EqualFold(actualSHA, sha) {
+			_ = os.Remove(tmpPath)
+			http.Error(w, "sha256 mismatch between X-Audio-SHA256 header and uploaded bytes", http.StatusBadRequest)
 			return
 		}
 
@@ -786,11 +805,17 @@ func RunServe(ctx context.Context, cfg ServerConfig, onReady func(addr string)) 
 	if drainTimeout <= 0 {
 		drainTimeout = 75 * time.Second
 	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	workCtx, cancelWork := context.WithCancel(context.Background())
 	defer cancelWork()
 
 	var wg sync.WaitGroup
+	var stopping atomic.Bool
 	startWorker := func(fn func()) {
+		if stopping.Load() {
+			return
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -804,29 +829,29 @@ func RunServe(ctx context.Context, cfg ServerConfig, onReady func(addr string)) 
 	}
 	defer func() { _ = rt.Store.Close() }()
 
-	if os.Getenv("TELEGRAM_BOT_TOKEN") != "" {
-		startWorker(func() { pollTelegram(ctx, workCtx, rt.Telegram, rt.Orchestrator, rt.Logger) })
+	if config.SecretEnv("TELEGRAM_BOT_TOKEN") != "" {
+		startWorker(func() { pollTelegram(runCtx, workCtx, rt.Telegram, rt.Orchestrator, rt.Logger) })
 	} else {
 		rt.Logger.Info("TELEGRAM_BOT_TOKEN unset; running HTTP/webhook mode only")
 	}
 
-	if os.Getenv("RESEND_API_KEY") != "" && os.Getenv("RESEND_WEBHOOK_SECRET") == "" {
-		startWorker(func() { pollResend(ctx, workCtx, rt.Email, rt.Orchestrator, rt.Logger) })
+	if config.SecretEnv("RESEND_API_KEY") != "" && config.SecretEnv("RESEND_WEBHOOK_SECRET") == "" {
+		startWorker(func() { pollResend(runCtx, workCtx, rt.Email, rt.Orchestrator, rt.Logger) })
 		rt.Logger.Info("resend receiving poller enabled (10s interval; set RESEND_WEBHOOK_SECRET to switch to push webhooks)", "address", rt.Whitelist.EmailAddress)
 	}
 
 	if rt.Recall != nil {
-		startWorker(func() { scheduleRecurringMeetings(ctx, workCtx, rt.Orchestrator, rt.Logger) })
-		startWorker(func() { reconcileRecallMeetings(ctx, workCtx, rt.Orchestrator, rt.Logger) })
+		startWorker(func() { scheduleRecurringMeetings(runCtx, workCtx, rt.Orchestrator, rt.Logger) })
+		startWorker(func() { reconcileRecallMeetings(runCtx, workCtx, rt.Orchestrator, rt.Logger) })
 	}
 
 	supervisorMinutes := envInt("SUPERVISOR_INTERVAL_MINUTES", 15)
 	if supervisorMinutes > 0 {
 		startWorker(func() {
-			runGoalSupervisor(ctx, workCtx, rt.Orchestrator, rt.Telemetry, time.Duration(supervisorMinutes)*time.Minute, rt.Logger)
+			runGoalSupervisor(runCtx, workCtx, rt.Orchestrator, rt.Telemetry, time.Duration(supervisorMinutes)*time.Minute, rt.Logger)
 		})
 		startWorker(func() {
-			runPRReviewGateLoop(ctx, workCtx, rt.Orchestrator, rt.Telemetry, 15*time.Second, rt.Logger)
+			runPRReviewGateLoop(runCtx, workCtx, rt.Orchestrator, rt.Telemetry, 15*time.Second, rt.Logger)
 		})
 		rt.Logger.Info("24/7 autonomous goal supervisor enabled", "interval_minutes", supervisorMinutes)
 	}
@@ -868,6 +893,8 @@ func RunServe(ctx context.Context, cfg ServerConfig, onReady func(addr string)) 
 		if pprofSrv != nil {
 			_ = pprofSrv.Close()
 		}
+		stopping.Store(true)
+		cancelRun()
 		cancelWork()
 		wg.Wait()
 		return err
@@ -878,6 +905,7 @@ func RunServe(ctx context.Context, cfg ServerConfig, onReady func(addr string)) 
 		defer close(shutdownDone)
 		<-ctx.Done()
 		rt.Logger.Info("shutdown signal received; draining in-flight requests and workers", "drain_timeout", drainTimeout.String())
+		cancelRun()
 		shutCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 		defer cancel()
 		if pprofSrv != nil {
@@ -886,6 +914,7 @@ func RunServe(ctx context.Context, cfg ServerConfig, onReady func(addr string)) 
 		if err := srv.Shutdown(shutCtx); err != nil {
 			rt.Logger.Warn("http server graceful shutdown timeout", "err", err)
 		}
+		stopping.Store(true)
 		doneWorkers := make(chan struct{})
 		go func() {
 			wg.Wait()
@@ -907,6 +936,8 @@ func RunServe(ctx context.Context, cfg ServerConfig, onReady func(addr string)) 
 	}
 	err = srv.Serve(ln)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		stopping.Store(true)
+		cancelRun()
 		cancelWork()
 		wg.Wait()
 		return err

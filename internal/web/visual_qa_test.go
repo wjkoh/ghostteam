@@ -86,66 +86,66 @@ func TestDashboardVisualQAHeadlessChrome(t *testing.T) {
 	})
 	ctx := context.Background()
 
-	// Seed realistic Korean + English cards covering group_post with blockquote links, proactive_dm, and opinion_reconciliation.
+	// Seed realistic synthetic cards covering group_post with blockquote links, proactive_dm, and opinion_reconciliation.
 	_, _ = st.CreateApproval(ctx, store.Approval{
 		Kind:         "group_post",
 		TargetUserID: -99010,
-		Body: "<b>Acme Singapore SFO 디스커버리 콜 요약</b>\n" +
-			"<i>12월 16일, 파트너 미팅 및 팀 요약</i>\n\n" +
-			"<b>투자 선호</b>\n" +
-			"분기 2~3% 현금 배분 크레딧과 2~3년 회수 미국 프로젝트 펀드를 선호합니다.\n\n" +
-			"<b>Master Book 업데이트</b>\n" +
-			"<blockquote>• <a href=\"https://book.example.com/chapters/briefing-1\">브리핑 전문</a>\n" +
-			"• <a href=\"https://book.example.com/chapters/04-rails#pb-wires\">Chapter 4: Custody and Rails</a></blockquote>",
-		MetadataJSON: `{"rationale":"Matches Sandbox Test Room for visual verification.","importance_score":0.96}`,
+		Body: "<b>Acme Platform Architecture Sync Summary</b>\n" +
+			"<i>Dec 16, Weekly Engineering Sync</i>\n\n" +
+			"<b>Key Decisions</b>\n" +
+			"Adopted zero-downtime rolling binary upgrades with automatic /readyz rollback and SQLite WAL hot backups.\n\n" +
+			"<b>GhostBook Updates</b>\n" +
+			"<blockquote>• <a href=\"https://book.example.com/chapters/briefing-1\">Architecture Briefing</a>\n" +
+			"• <a href=\"https://book.example.com/chapters/04-reliability#rollouts\">Chapter 4: Reliability and Rollouts</a></blockquote>",
+		MetadataJSON: `{"rationale":"Matches Engineering Team Room for visual verification.","importance_score":0.96}`,
 	})
 	_, _ = st.CreateApproval(ctx, store.Approval{
 		Kind:         "proactive_dm",
 		TargetUserID: 10002,
 		TicketID:     "T1-001",
-		Body:         "Bob 님, PB 직접 송금 규칙 확인 부탁드립니다.\nhttps://book.example.com/chapters/04-rails",
-		MetadataJSON: `{"options":["직접 송금 가능","추가 확인 필요","미팅에서 논의"],"rationale":"Directly tied to custody compliance focus.","relevance_score":0.95}`,
+		Body:         "Bob, can you confirm the read-replica failover timeout for v1.2?\nhttps://book.example.com/chapters/04-reliability",
+		MetadataJSON: `{"options":["Keep 15s timeout","Lower to 5s","Discuss in sync"],"rationale":"Directly tied to Bob's database reliability ownership.","relevance_score":0.95}`,
 	})
 	recMeta, _ := json.Marshal(orchestrator.OpinionReconciliationMeta{
-		Topic:     "Settlement custody scope",
-		Chapter:   "04-rails",
-		PositionA: "Zero custody direct PB wire only in Phase 1.",
+		Topic:     "Read-replica failover mode",
+		Chapter:   "04-reliability",
+		PositionA: "Keep single-writer SQLite WAL with hourly GCS backups in Phase 1.",
 		SourceA:   "Alice Smith",
-		PositionB: "Evaluate omnibus custody account for smaller tickets.",
+		PositionB: "Move to multi-region managed Postgres before public beta.",
 		SourceB:   "Bob Jones",
-		Synthesis: "Keep Phase 1 strictly zero-custody PB wire; defer omnibus custody review to Phase 2.",
+		Synthesis: "Keep SQLite WAL for Phase 1 operational simplicity; revisit Postgres when write QPS exceeds 500/s.",
 	})
 	_, _ = st.CreateApproval(ctx, store.Approval{
 		Kind:         "opinion_reconciliation",
 		TargetUserID: 10001,
-		Body:         "Keep Phase 1 strictly zero-custody PB wire; defer omnibus custody review to Phase 2.",
+		Body:         "Keep SQLite WAL for Phase 1 operational simplicity; revisit Postgres when write QPS exceeds 500/s.",
 		MetadataJSON: string(recMeta),
 	})
 	_, _ = st.CreateApproval(ctx, store.Approval{
 		Kind:         "draft_pr_review",
 		TargetUserID: 10001,
-		TicketID:     "pr:acme/demo-v0:t1",
-		Body:         "Repo: acme/demo-v0\nTitle: Add direct wire banner\nBranch: agent/draft-1\nPR: https://github.com/acme/demo-v0/pull/42\n\nAll tests green.",
-		MetadataJSON: `{"repo":"acme/demo-v0","title":"Add direct wire banner","branch":"agent/draft-1","pr_url":"https://github.com/acme/demo-v0/pull/42","rationale":"Autonomous Draft PR ready for review on GitHub."}`,
+		TicketID:     "pr:acme/demo-app:t1",
+		Body:         "Repo: acme/demo-app\nTitle: Add read-replica health timeout guard\nBranch: agent/draft-1\nPR: https://github.com/acme/demo-app/pull/42\n\nAll tests green.",
+		MetadataJSON: `{"repo":"acme/demo-app","title":"Add read-replica health timeout guard","branch":"agent/draft-1","pr_url":"https://github.com/acme/demo-app/pull/42","rationale":"Autonomous Draft PR ready for review on GitHub."}`,
 	})
 	_, _ = st.CreateApproval(ctx, store.Approval{
 		Kind:         "self_improve_pr",
 		TargetUserID: 10001,
-		TicketID:     "improve:acme/demo-v0",
-		Body:         "Repo: acme/demo-v0\nTitle: Add direct wire validation banner\nTrigger: Master Book commit abc1234\n\nEvidence:\nChapter 4 updated PB wire rules.\n\n4-Persona Scorecard (min 0.88, avg 0.91):\n- product_value: 0.92 — Direct UX improvement\n- architect_security: 0.90 — Zero new auth surface",
-		MetadataJSON: `{"repo":"acme/demo-v0","title":"Add direct wire validation banner","trigger_source":"Master Book commit abc1234","min_score":0.88,"avg_score":0.91,"rationale":"4-persona consensus (min 0.88, avg 0.91) on acme/demo-v0."}`,
+		TicketID:     "improve:acme/demo-app",
+		Body:         "Repo: acme/demo-app\nTitle: Add read-replica failover timeout guard\nTrigger: GhostBook commit abc1234\n\nEvidence:\nChapter 4 updated failover SLA rules.\n\n4-Persona Scorecard (min 0.88, avg 0.91):\n- product_value: 0.92 — Direct reliability improvement\n- architect_security: 0.90 — Zero new auth surface",
+		MetadataJSON: `{"repo":"acme/demo-app","title":"Add read-replica failover timeout guard","trigger_source":"GhostBook commit abc1234","min_score":0.88,"avg_score":0.91,"rationale":"4-persona consensus (min 0.88, avg 0.91) on acme/demo-app."}`,
 	})
 
 	_, _ = st.RecordTrajectory(ctx, store.Trajectory{
 		EventType:  "self_improve_pr_completed",
-		BeforeText: "acme/demo-v0: Add direct wire validation banner",
-		AfterText:  "https://github.com/acme/demo-v0/pull/42 All unit tests green.",
+		BeforeText: "acme/demo-app: Add read-replica failover timeout guard",
+		AfterText:  "https://github.com/acme/demo-app/pull/42 All unit tests green.",
 		Decision:   "ok",
 	})
 	_, _ = st.RecordTrajectory(ctx, store.Trajectory{
 		EventType:  "self_improve_pr_queued",
-		BeforeText: "acme/demo-v0: Add direct wire validation banner",
-		AfterText:  "- product_value: 0.92 — Direct UX gain\n- architect_security: 0.90 — Zero auth surface\n- simplicity_roi: 0.89 — Focused diff\n- strategic_alignment: 0.91 — Matches zero-custody",
+		BeforeText: "acme/demo-app: Add read-replica failover timeout guard",
+		AfterText:  "- product_value: 0.92 — Direct reliability gain\n- architect_security: 0.90 — Zero auth surface\n- simplicity_roi: 0.89 — Focused diff\n- strategic_alignment: 0.91 — Matches reliability SLA",
 		Decision:   "queued:apr_pr1",
 	})
 	_, _ = st.RecordTrajectory(ctx, store.Trajectory{

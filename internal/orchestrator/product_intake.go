@@ -396,7 +396,7 @@ func (o *Orchestrator) executeGitHubIssueIntakeApproval(ctx context.Context, apr
 	))
 
 	// Notify requester in 1:1 DM without leaking private repository URLs (policy-gated).
-	if meta.RequesterID > 0 {
+	if meta.RequesterID > 0 && o.tg != nil {
 		if reqUser, ok := o.lookupUser(ctx, meta.RequesterID); ok && reqUser.Tier != config.TierNeverDM && reqUser.Tier != config.TierPilotAdmin {
 			msg := fmt.Sprintf("Update on your request \"%s\": approved and queued for engineering. Reply here anytime to check progress.", meta.Title)
 			_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
@@ -430,12 +430,21 @@ func (o *Orchestrator) execDraftReleaseAnnouncementTool(ctx context.Context, cal
 	}
 	productSlug := strArg("product_slug")
 	if productSlug == "" {
-		productSlug = "barbell-v0"
+		productSlug = o.defaultProductSlug()
 	}
 	previewURL := strArg("preview_url")
 	var targetChatID int64
-	if rawID, ok := args["target_chat_id"].(float64); ok {
+	switch rawID := args["target_chat_id"].(type) {
+	case float64:
 		targetChatID = int64(rawID)
+	case int:
+		targetChatID = int64(rawID)
+	case int64:
+		targetChatID = rawID
+	case json.Number:
+		if v, err := rawID.Int64(); err == nil {
+			targetChatID = v
+		}
 	}
 	if rw, ok := o.findReleaseWatchForSlug(productSlug); ok {
 		if previewURL == "" {
@@ -444,6 +453,9 @@ func (o *Orchestrator) execDraftReleaseAnnouncementTool(ctx context.Context, cal
 		if targetChatID == 0 {
 			targetChatID = rw.ReleaseAnnounceChatID
 		}
+	}
+	if previewURL != "" && !strings.HasPrefix(strings.ToLower(previewURL), "https://") && !strings.HasPrefix(strings.ToLower(previewURL), "http://") {
+		return map[string]any{"error": "preview_url must use http:// or https://"}, nil
 	}
 	if targetChatID >= 0 {
 		return map[string]any{"error": "target_chat_id must be a negative approval-gated group chat_id"}, nil
@@ -460,7 +472,7 @@ func (o *Orchestrator) execDraftReleaseAnnouncementTool(ctx context.Context, cal
 		fmt.Fprintf(&b, "\n\n• <b>Preview:</b> <a href=\"%s\">%s</a>", html.EscapeString(previewURL), html.EscapeString(previewURL))
 	}
 	if deepLink != "" {
-		fmt.Fprintf(&b, "\n• <b>Questions or feedback:</b> <a href=\"%s\">Chat with Barbell AI Agent Team</a> (tap Start if prompted, then ask anything or share feedback in Korean or English)",
+		fmt.Fprintf(&b, "\n• <b>Questions or feedback:</b> <a href=\"%s\">Chat with the AI Agent Team</a> (tap Start if prompted, then ask anything or share feedback)",
 			html.EscapeString(deepLink))
 	}
 
@@ -489,4 +501,20 @@ func (o *Orchestrator) execDraftReleaseAnnouncementTool(ctx context.Context, cal
 		"chat_id":     grp.ChatID,
 		"deep_link":   deepLink,
 	}, nil
+}
+
+func (o *Orchestrator) defaultProductSlug() string {
+	if o.wl != nil {
+		for _, slug := range o.wl.ProductIntakeRepos {
+			if _, repoName, ok := splitRepoSlug(slug); ok && repoName != "" {
+				return repoName
+			}
+		}
+		for _, rw := range o.wl.ReleaseWatches {
+			if _, repoName, ok := splitRepoSlug(rw.Repo); ok && repoName != "" {
+				return repoName
+			}
+		}
+	}
+	return "app"
 }

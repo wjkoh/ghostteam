@@ -83,6 +83,9 @@ func (d *DockerJobRunner) DispatchJob(_ context.Context, req JobRequest) (Execut
 	if taskID == "" {
 		taskID = fmt.Sprintf("docker-%s-%d", kind, time.Now().UTC().UnixNano())
 	}
+	if !isSafeDockerTaskID(taskID) {
+		return Execution{}, fmt.Errorf("%w: unsafe task_id %q", ErrInvalidTask, taskID)
+	}
 	payload := strings.TrimSpace(req.PayloadJSON)
 	if payload == "" {
 		payload = "{}"
@@ -96,15 +99,7 @@ func (d *DockerJobRunner) DispatchJob(_ context.Context, req JobRequest) (Execut
 
 	resultFile := filepath.Join(d.cfg.ResultsDir, taskID+".json")
 	execName := "docker://local/" + taskID
-	args := []string{
-		"run", "--rm",
-		"--security-opt=no-new-privileges:true",
-		"-v", d.cfg.ResultsDir + ":/out",
-		"-e", "TASK_ID=" + taskID,
-		"-e", "TASK_KIND=" + kind,
-		"-e", "TASK_PAYLOAD_JSON=" + payload,
-		"-e", "LOCAL_RESULT_FILE=/out/" + taskID + ".json",
-	}
+	var envLines []string
 	for _, key := range []string{
 		"GEMINI_API_KEY",
 		"GITHUB_TOKEN",
@@ -115,12 +110,45 @@ func (d *DockerJobRunner) DispatchJob(_ context.Context, req JobRequest) (Execut
 		"PUBLIC_REPO_DENY_PATTERNS",
 	} {
 		if v := config.SecretEnv(key); v != "" {
+			targetKey := key
 			if key == "BUILDER_GITHUB_TOKEN" && config.SecretEnv("GITHUB_TOKEN") == "" {
-				args = append(args, "-e", "GITHUB_TOKEN="+v)
-			} else {
-				args = append(args, "-e", key+"="+v)
+				targetKey = "GITHUB_TOKEN"
 			}
+			// Encode multiline PEM secrets safely so docker --env-file keeps one KEY=VALUE per line.
+			v = strings.ReplaceAll(v, "\r\n", "\n")
+			v = strings.ReplaceAll(v, "\n", `\n`)
+			envLines = append(envLines, targetKey+"="+v)
 		}
+	}
+	var envFilePath string
+	if len(envLines) > 0 {
+		ef, eErr := os.CreateTemp(d.cfg.ResultsDir, ".env-"+taskID+"-*")
+		if eErr != nil {
+			return Execution{}, fmt.Errorf("docker runner create env file: %w", eErr)
+		}
+		_ = ef.Chmod(0o600)
+		envFilePath = ef.Name()
+		_, wErr := ef.WriteString(strings.Join(envLines, "\n") + "\n")
+		cErr := ef.Close()
+		if wErr != nil || cErr != nil {
+			_ = os.Remove(envFilePath)
+			return Execution{}, fmt.Errorf("docker runner write env file: %w", wErr)
+		}
+	}
+
+	args := []string{
+		"run", "--rm",
+		"--security-opt=no-new-privileges:true",
+		"--cap-drop=ALL",
+		"--pids-limit=256",
+		"-v", d.cfg.ResultsDir + ":/out",
+		"-e", "TASK_ID=" + taskID,
+		"-e", "TASK_KIND=" + kind,
+		"-e", "TASK_PAYLOAD_JSON=" + payload,
+		"-e", "LOCAL_RESULT_FILE=/out/" + taskID + ".json",
+	}
+	if envFilePath != "" {
+		args = append(args, "--env-file", envFilePath)
 	}
 	args = append(args, d.cfg.Image)
 
@@ -129,6 +157,9 @@ func (d *DockerJobRunner) DispatchJob(_ context.Context, req JobRequest) (Execut
 	d.mu.Unlock()
 
 	go func() {
+		if envFilePath != "" {
+			defer func() { _ = os.Remove(envFilePath) }()
+		}
 		runCtx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 		defer cancel()
 		err := d.runFunc(runCtx, d.cfg.DockerBin, args)
@@ -167,4 +198,16 @@ func (d *DockerJobRunner) ReadLocalResult(uri string) ([]byte, error) {
 		return nil, errors.New("docker runner: result path escapes results dir")
 	}
 	return os.ReadFile(clean)
+}
+
+func isSafeDockerTaskID(id string) bool {
+	if id == "" || len(id) > 128 || strings.Contains(id, "..") {
+		return false
+	}
+	for _, r := range id {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
 }

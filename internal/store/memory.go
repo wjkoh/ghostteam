@@ -162,6 +162,7 @@ type HistorySearchRequest struct {
 	Query             string
 	Room              string
 	ViewerUserID      int64
+	ViewerEmails      []string
 	IncludeTeamDrafts bool
 	Limit             int
 }
@@ -200,7 +201,8 @@ func (s *Store) SearchHistory(ctx context.Context, req HistorySearchRequest) ([]
 	noteQuery := `
 		SELECT id, owner_user_id, source_kind, source_ref, sensitivity, chapter_hint, content, updated_at
 		FROM private_notes
-		WHERE (
+		WHERE sensitivity NOT IN ('expired', 'promoted')
+		  AND (
 			(owner_user_id = ? AND ? > 0)
 			OR (? = 1 AND sensitivity IN ('working_draft', 'candidate_for_book'))
 		)
@@ -293,17 +295,33 @@ func (s *Store) SearchHistory(ctx context.Context, req HistorySearchRequest) ([]
 		_ = rows.Close()
 	}
 
-	// 3. Search captured meeting transcripts and chat logs.
+	// 3. Search captured meeting transcripts and chat logs with strict ACL isolation.
 	mtgQuery := `
-		SELECT bot_id, title, participants_json, transcript, summary, updated_at
+		SELECT bot_id, title, participants_json, transcript, summary, owner_user_id, attendee_emails_json, visibility, updated_at
 		FROM meeting_artifacts
 		ORDER BY updated_at DESC
 		LIMIT 50
 	`
 	if rows, err := s.db.QueryContext(ctx, mtgQuery); err == nil {
 		for rows.Next() {
-			var botID, title, participantsJSON, transcript, summary, updatedAt string
-			if sErr := rows.Scan(&botID, &title, &participantsJSON, &transcript, &summary, &updatedAt); sErr != nil {
+			var botID, title, participantsJSON, transcript, summary, attendeeEmailsJSON, visibility, updatedAt string
+			var ownerUserID int64
+			if sErr := rows.Scan(&botID, &title, &participantsJSON, &transcript, &summary, &ownerUserID, &attendeeEmailsJSON, &visibility, &updatedAt); sErr != nil {
+				continue
+			}
+			var attendeeEmails []string
+			_ = json.Unmarshal([]byte(attendeeEmailsJSON), &attendeeEmails)
+			art := MeetingArtifact{
+				BotID:          botID,
+				OwnerUserID:    ownerUserID,
+				AttendeeEmails: attendeeEmails,
+				Visibility:     visibility,
+			}
+			if req.ViewerUserID > 0 || len(req.ViewerEmails) > 0 {
+				if !CanAccessMeetingArtifact(art, req.ViewerUserID, req.ViewerEmails) {
+					continue
+				}
+			} else if !req.IncludeTeamDrafts || strings.EqualFold(strings.TrimSpace(visibility), "uploader_only") {
 				continue
 			}
 			if roomFilter != "" && !strings.Contains(strings.ToLower(title), roomFilter) {

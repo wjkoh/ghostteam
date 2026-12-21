@@ -84,6 +84,7 @@ func TestDispatchSandboxAgentTelemetryAndGCSTracking(t *testing.T) {
 	}
 	orch := &Orchestrator{
 		log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		wl:        &config.Whitelist{SelfImproveRepos: []string{"acme/ghostteam"}},
 		store:     st,
 		cloudrun:  cr,
 		telemetry: collector,

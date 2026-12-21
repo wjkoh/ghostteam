@@ -8,9 +8,11 @@ import (
 	"iter"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
@@ -218,7 +220,7 @@ func (e *ghostTeamA2AExecutor) Execute(ctx context.Context, execCtx *a2asrv.Exec
 		}
 
 		// Skill 2: knowledge_query (default grounded Q&A across Master Book, team chats, and accessible notes)
-		if !caller.hasAnyScope("agent_query", "dev_task", "mcp_read") {
+		if !caller.hasAnyScope("agent_query", "dev_task") {
 			failTask("forbidden: missing agent_query scope")
 			return
 		}
@@ -325,7 +327,7 @@ func registerOfficialA2A(
 		peer:          peer,
 		submitDevTask: submitDevTask,
 	}
-	reqHandler := a2asrv.NewHandler(exec)
+	reqHandler := a2asrv.NewHandler(exec, a2asrv.WithTaskStore(newUserIsolatedTaskStore(1000)))
 	rpcHandler := a2asrv.NewJSONRPCHandler(reqHandler)
 
 	_ = runner // runner is captured inside submitDevTask closure
@@ -334,6 +336,7 @@ func registerOfficialA2A(
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		tokRec, err := st.VerifyUserAPIToken(r.Context(), extractBearer(r), "")
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
@@ -351,4 +354,119 @@ func registerOfficialA2A(
 		ctx := context.WithValue(r.Context(), a2aCallerCtxKey{}, caller)
 		rpcHandler.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+type isolatedTaskEntry struct {
+	ownerID int64
+	stored  *taskstore.StoredTask
+}
+
+// userIsolatedTaskStore enforces per-caller ownership on A2A tasks/get, tasks/update, and tasks/list
+// while bounding memory growth with FIFO eviction.
+type userIsolatedTaskStore struct {
+	mu      sync.RWMutex
+	maxSize int
+	order   []a2a.TaskID
+	entries map[a2a.TaskID]*isolatedTaskEntry
+}
+
+func newUserIsolatedTaskStore(maxSize int) *userIsolatedTaskStore {
+	if maxSize <= 0 {
+		maxSize = 1000
+	}
+	return &userIsolatedTaskStore{
+		maxSize: maxSize,
+		entries: make(map[a2a.TaskID]*isolatedTaskEntry),
+	}
+}
+
+func callerUserIDFromCtx(ctx context.Context) (int64, bool) {
+	c, ok := ctx.Value(a2aCallerCtxKey{}).(a2aCaller)
+	return c.UserID, ok && c.UserID > 0
+}
+
+func (s *userIsolatedTaskStore) Create(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
+	ownerID, ok := callerUserIDFromCtx(ctx)
+	if !ok {
+		return taskstore.TaskVersionMissing, errors.New("unauthorized: missing a2a caller")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.entries[task.ID]; exists {
+		return taskstore.TaskVersionMissing, taskstore.ErrTaskAlreadyExists
+	}
+	for len(s.order) >= s.maxSize {
+		oldest := s.order[0]
+		s.order = s.order[1:]
+		delete(s.entries, oldest)
+	}
+	clone := *task
+	ver := taskstore.TaskVersion(1)
+	s.entries[task.ID] = &isolatedTaskEntry{
+		ownerID: ownerID,
+		stored: &taskstore.StoredTask{
+			Task:    &clone,
+			Version: ver,
+		},
+	}
+	s.order = append(s.order, task.ID)
+	return ver, nil
+}
+
+func (s *userIsolatedTaskStore) Update(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+	ownerID, ok := callerUserIDFromCtx(ctx)
+	if !ok {
+		return taskstore.TaskVersionMissing, a2a.ErrTaskNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, exists := s.entries[req.Task.ID]
+	if !exists || entry.ownerID != ownerID {
+		return taskstore.TaskVersionMissing, a2a.ErrTaskNotFound
+	}
+	if req.PrevVersion != taskstore.TaskVersionMissing && entry.stored.Version != req.PrevVersion {
+		return taskstore.TaskVersionMissing, taskstore.ErrConcurrentModification
+	}
+	clone := *req.Task
+	nextVer := entry.stored.Version + 1
+	entry.stored = &taskstore.StoredTask{
+		Task:    &clone,
+		Version: nextVer,
+	}
+	return nextVer, nil
+}
+
+func (s *userIsolatedTaskStore) Get(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
+	ownerID, ok := callerUserIDFromCtx(ctx)
+	if !ok {
+		return nil, a2a.ErrTaskNotFound
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	entry, exists := s.entries[taskID]
+	if !exists || entry.ownerID != ownerID {
+		return nil, a2a.ErrTaskNotFound
+	}
+	clone := *entry.stored.Task
+	return &taskstore.StoredTask{
+		Task:    &clone,
+		Version: entry.stored.Version,
+	}, nil
+}
+
+func (s *userIsolatedTaskStore) List(ctx context.Context, _ *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
+	ownerID, ok := callerUserIDFromCtx(ctx)
+	if !ok {
+		return &a2a.ListTasksResponse{}, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var tasks []*a2a.Task
+	for _, id := range s.order {
+		if entry, exists := s.entries[id]; exists && entry.ownerID == ownerID {
+			clone := *entry.stored.Task
+			tasks = append(tasks, &clone)
+		}
+	}
+	return &a2a.ListTasksResponse{Tasks: tasks, TotalSize: len(tasks)}, nil
 }

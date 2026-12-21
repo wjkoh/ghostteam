@@ -1,6 +1,7 @@
 package builder
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -14,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -116,19 +118,17 @@ func (p *GitHubAppTokenProvider) Token(ctx context.Context) (string, error) {
 	now := p.now().UTC()
 
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.cachedTok != "" && now.Add(5*time.Minute).Before(p.expiresAt) {
-		tok := p.cachedTok
-		p.mu.Unlock()
-		return tok, nil
+		return p.cachedTok, nil
 	}
-	p.mu.Unlock()
 
 	jwtTok, err := p.signJWT(now)
 	if err != nil {
 		return "", err
 	}
 
-	endpoint := fmt.Sprintf("%s/app/installations/%s/access_tokens", p.apiBase, p.installationID)
+	endpoint := fmt.Sprintf("%s/app/installations/%s/access_tokens", p.apiBase, url.PathEscape(p.installationID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
 		return "", err
@@ -171,10 +171,8 @@ func (p *GitHubAppTokenProvider) Token(ctx context.Context) (string, error) {
 		}
 	}
 
-	p.mu.Lock()
 	p.cachedTok = tok
 	p.expiresAt = exp
-	p.mu.Unlock()
 	return tok, nil
 }
 
@@ -201,6 +199,9 @@ func (p *GitHubAppTokenProvider) signJWT(now time.Time) (string, error) {
 }
 
 func parseRSAPrivateKeyPEM(data []byte) (*rsa.PrivateKey, error) {
+	if bytes.Contains(data, []byte(`\n`)) && !bytes.Contains(data, []byte("\n")) {
+		data = bytes.ReplaceAll(data, []byte(`\n`), []byte("\n"))
+	}
 	block, _ := pem.Decode(data)
 	if block == nil {
 		return nil, errors.New("builder: invalid github app private key PEM")
