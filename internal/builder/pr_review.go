@@ -607,3 +607,79 @@ func (c *PRReviewClient) DispatchWorkflow(ctx context.Context, owner, repo, work
 	}
 	return nil
 }
+
+// CommitCompareFile represents one changed file returned by GitHub's commit compare API.
+type CommitCompareFile struct {
+	Filename string
+	Status   string
+	Patch    string
+}
+
+// CommitCompareSnapshot captures the base/head SHAs, commit messages, and changed files between two refs.
+type CommitCompareSnapshot struct {
+	BaseSHA        string
+	HeadSHA        string
+	CommitMessages []string
+	Files          []CommitCompareFile
+}
+
+// CompareCommits fetches changed files, patches, and commit messages between base and head refs.
+func (c *PRReviewClient) CompareCommits(ctx context.Context, owner, repo, base, head string) (CommitCompareSnapshot, error) {
+	var out CommitCompareSnapshot
+	if !c.Enabled() {
+		return out, ErrNotConfigured
+	}
+	owner = strings.TrimSpace(owner)
+	repo = strings.TrimSpace(repo)
+	base = strings.TrimSpace(base)
+	head = strings.TrimSpace(head)
+	if owner == "" || repo == "" || base == "" || head == "" {
+		return out, fmt.Errorf("invalid compare target %s/%s %s...%s", owner, repo, base, head)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/compare/%s...%s", c.apiBase, owner, repo, url.PathEscape(base), url.PathEscape(head))
+	status, raw, err := c.do(ctx, http.MethodGet, endpoint, "application/vnd.github+json", nil, 512<<10)
+	if err != nil {
+		return out, err
+	}
+	if status < 200 || status >= 300 {
+		return out, fmt.Errorf("github compare %s/%s %s...%s HTTP %d: %s", owner, repo, base, head, status, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		BaseCommit struct {
+			SHA string `json:"sha"`
+		} `json:"base_commit"`
+		Commits []struct {
+			SHA    string `json:"sha"`
+			Commit struct {
+				Message string `json:"message"`
+			} `json:"commit"`
+		} `json:"commits"`
+		Files []struct {
+			Filename string `json:"filename"`
+			Status   string `json:"status"`
+			Patch    string `json:"patch"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return out, fmt.Errorf("decode compare response: %w", err)
+	}
+	out.BaseSHA = strings.TrimSpace(parsed.BaseCommit.SHA)
+	if n := len(parsed.Commits); n > 0 {
+		out.HeadSHA = strings.TrimSpace(parsed.Commits[n-1].SHA)
+		out.CommitMessages = make([]string, 0, n)
+		for _, cm := range parsed.Commits {
+			if msg := strings.TrimSpace(cm.Commit.Message); msg != "" {
+				out.CommitMessages = append(out.CommitMessages, msg)
+			}
+		}
+	}
+	out.Files = make([]CommitCompareFile, 0, len(parsed.Files))
+	for _, f := range parsed.Files {
+		out.Files = append(out.Files, CommitCompareFile{
+			Filename: strings.TrimSpace(f.Filename),
+			Status:   strings.TrimSpace(f.Status),
+			Patch:    f.Patch,
+		})
+	}
+	return out, nil
+}

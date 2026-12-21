@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wjkoh/ghostteam/internal/builder"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/policy"
@@ -20,19 +21,51 @@ import (
 )
 
 const (
-	releaseWatchStateKey      = "release_watch_state"
-	releaseWatchInterval      = 30 * time.Minute
-	releaseWatchDefaultSoakH  = 24
-	releaseWatchMaxBytes      = 1 << 20 // 1 MiB cap for telemetry JSON
-	releaseWatchDefaultGCSAPI = "https://storage.googleapis.com"
-	releaseWatchLogToolTail   = 60
+	releaseWatchStateKey         = "release_watch_state"
+	releaseWatchInterval         = 30 * time.Minute
+	releaseWatchdogCheckInterval = 2 * time.Minute
+	releaseWatchdogWindow        = 15 * time.Minute
+	releaseWatchDefaultSoakH     = 24
+	releaseWatchMaxBytes         = 1 << 20 // 1 MiB cap for telemetry JSON
+	releaseWatchDefaultGCSAPI    = "https://storage.googleapis.com"
+	releaseWatchLogToolTail      = 60
 )
 
+type releasePromotionWatchdog struct {
+	Name               string    `json:"name"`
+	Repo               string    `json:"repo"`
+	TargetVersionTag   string    `json:"target_version_tag"`
+	TargetRevision     string    `json:"target_revision"`
+	TargetSHA          string    `json:"target_sha"`
+	PrevProdRevision   string    `json:"prev_prod_revision"`
+	PrevProdSHA        string    `json:"prev_prod_sha,omitempty"`
+	ProdHealthURL      string    `json:"prod_health_url"`
+	PromoteURL         string    `json:"promote_url"`
+	StartedAt          time.Time `json:"started_at"`
+	WatchUntil         time.Time `json:"watch_until"`
+	LastProbedAt       time.Time `json:"last_probed_at,omitempty"`
+	ObservedTargetLive bool      `json:"observed_target_live"`
+	ConsecutiveFails   int       `json:"consecutive_fails"`
+	RollbackTriggered  bool      `json:"rollback_triggered"`
+}
+
 type releaseWatchState struct {
-	LastCheckedAt  time.Time            `json:"last_checked_at"`
-	ReadyAlerted   map[string]time.Time `json:"ready_alerted,omitempty"`
-	AnomalyAlerted map[string]time.Time `json:"anomaly_alerted,omitempty"`
-	LastVersionTag map[string]string    `json:"last_version_tag,omitempty"`
+	LastCheckedAt   time.Time                            `json:"last_checked_at"`
+	ReadyAlerted    map[string]time.Time                 `json:"ready_alerted,omitempty"`
+	AnomalyAlerted  map[string]time.Time                 `json:"anomaly_alerted,omitempty"`
+	LastVersionTag  map[string]string                    `json:"last_version_tag,omitempty"`
+	ActiveWatchdogs map[string]*releasePromotionWatchdog `json:"active_watchdogs,omitempty"`
+}
+
+// RollbackSafetyAssessment reports whether promoting base->head is deterministically rollback-safe.
+type RollbackSafetyAssessment struct {
+	Safe    bool     `json:"safe"`
+	BaseSHA string   `json:"base_sha,omitempty"`
+	Reasons []string `json:"reasons,omitempty"`
+}
+
+type commitComparer interface {
+	CompareCommits(ctx context.Context, owner, repo, base, head string) (builder.CommitCompareSnapshot, error)
 }
 
 type shadowTelemetryPayload struct {
@@ -358,9 +391,6 @@ func (o *Orchestrator) RunReleaseReadinessSweep(ctx context.Context, now time.Ti
 	if raw, exists, err := o.store.GetRuntimeValue(ctx, releaseWatchStateKey); err == nil && exists && strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &st)
 	}
-	if !st.LastCheckedAt.IsZero() && now.Sub(st.LastCheckedAt) < releaseWatchInterval {
-		return 0, nil
-	}
 	if st.ReadyAlerted == nil {
 		st.ReadyAlerted = make(map[string]time.Time)
 	}
@@ -370,8 +400,20 @@ func (o *Orchestrator) RunReleaseReadinessSweep(ctx context.Context, now time.Ti
 	if st.LastVersionTag == nil {
 		st.LastVersionTag = make(map[string]string)
 	}
+	if st.ActiveWatchdogs == nil {
+		st.ActiveWatchdogs = make(map[string]*releasePromotionWatchdog)
+	}
 
-	alerts := 0
+	alerts := o.runPromotionWatchdogs(ctx, &st, now)
+	if !st.LastCheckedAt.IsZero() && now.Sub(st.LastCheckedAt) < releaseWatchInterval {
+		if alerts > 0 || len(st.ActiveWatchdogs) > 0 {
+			if raw, err := json.Marshal(st); err == nil {
+				_ = o.store.SetRuntimeValue(ctx, releaseWatchStateKey, string(raw))
+			}
+		}
+		return alerts, nil
+	}
+
 	for _, w := range o.wl.ReleaseWatches {
 		rep := o.inspectReleaseWatch(ctx, w, false)
 		if rep.Error != "" {
@@ -407,6 +449,16 @@ func (o *Orchestrator) RunReleaseReadinessSweep(ctx context.Context, now time.Ti
 				repoKey := strings.ToLower(rep.Repo)
 				nextTag := nextPromoteVersionTag(rep.ProdBuildVersion, st.LastVersionTag[repoKey])
 				if w.AutoPromote {
+					safety := o.checkRollbackSafetyBeforeAutoPromote(ctx, rep)
+					if !safety.Safe {
+						blockReason := "Auto-promote blocked (rollback safety gate): " + strings.Join(safety.Reasons, "; ")
+						if queued := o.queuePromoteReleaseApprovalWithNote(ctx, rep, prodLine, nextTag, blockReason); queued {
+							st.LastVersionTag[repoKey] = nextTag
+							st.ReadyAlerted[key] = now
+							alerts++
+						}
+						continue
+					}
 					if err := o.dispatchPromoteWorkflow(ctx, rep, nextTag, true); err != nil {
 						o.log.Warn("auto-promote dispatch failed; falling back to alert", "repo", rep.Repo, "err", err)
 						o.notifyAdminsHTML(ctx, fmt.Sprintf(
@@ -421,6 +473,21 @@ func (o *Orchestrator) RunReleaseReadinessSweep(ctx context.Context, now time.Ti
 					}
 					st.LastVersionTag[repoKey] = nextTag
 					st.ReadyAlerted[key] = now
+					if w.ProdHealthURL != "" {
+						st.ActiveWatchdogs[repoKey] = &releasePromotionWatchdog{
+							Name:             rep.Name,
+							Repo:             rep.Repo,
+							TargetVersionTag: nextTag,
+							TargetRevision:   rep.ShadowRevision,
+							TargetSHA:        rep.ShadowSHA,
+							PrevProdRevision: rep.ProdRevision,
+							PrevProdSHA:      safety.BaseSHA,
+							ProdHealthURL:    w.ProdHealthURL,
+							PromoteURL:       rep.PromoteURL,
+							StartedAt:        now,
+							WatchUntil:       now.Add(releaseWatchdogWindow),
+						}
+					}
 					alerts++
 					continue
 				}
@@ -558,6 +625,10 @@ func (o *Orchestrator) dispatchPromoteWorkflow(ctx context.Context, rep ReleaseR
 }
 
 func (o *Orchestrator) queuePromoteReleaseApproval(ctx context.Context, rep ReleaseReadinessReport, prodLine, versionTag string) bool {
+	return o.queuePromoteReleaseApprovalWithNote(ctx, rep, prodLine, versionTag, "")
+}
+
+func (o *Orchestrator) queuePromoteReleaseApprovalWithNote(ctx context.Context, rep ReleaseReadinessReport, prodLine, versionTag, safetyNote string) bool {
 	ticketRef := strings.ToLower(rep.Repo) + "@" + strings.ToLower(rep.ShadowRevision)
 	if hasPending, err := o.store.HasPendingApprovalForTicket(ctx, "promote_release", ticketRef); err == nil && hasPending {
 		return true
@@ -585,6 +656,9 @@ func (o *Orchestrator) queuePromoteReleaseApproval(ctx context.Context, rep Rele
 		"Promote %s (%s) commit %s to production as %s.\nSoaked %.1fh cleanly with 0 errors (current prod: %s).\nWorkflow: %s",
 		rep.Name, rep.Repo, rep.ShadowRevision, versionTag, rep.SoakHours, prodLine, rep.PromoteURL,
 	)
+	if strings.TrimSpace(safetyNote) != "" {
+		body = strings.TrimSpace(safetyNote) + "\n\n" + body
+	}
 	aprID, err := o.store.CreateApproval(ctx, store.Approval{
 		Kind:         "promote_release",
 		TargetUserID: targetAdmin,
@@ -598,6 +672,181 @@ func (o *Orchestrator) queuePromoteReleaseApproval(ctx context.Context, rep Rele
 	}
 	o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Promote %s to Prod (%s)", rep.Name, versionTag), body)
 	return true
+}
+
+// assessRollbackSafety deterministically blocks zero-touch auto-promotion whenever the prod..shadow diff
+// includes database schema/migration changes, SQL DDL/DML, protobuf/API contract edits, runtime/deploy changes,
+// or explicit breaking-change markers.
+func assessRollbackSafety(cmp builder.CommitCompareSnapshot) RollbackSafetyAssessment {
+	out := RollbackSafetyAssessment{
+		Safe:    true,
+		BaseSHA: cmp.BaseSHA,
+	}
+	seen := make(map[string]struct{})
+	addReason := func(msg string) {
+		if _, ok := seen[msg]; ok {
+			return
+		}
+		seen[msg] = struct{}{}
+		out.Reasons = append(out.Reasons, msg)
+		out.Safe = false
+	}
+	for _, msg := range cmp.CommitMessages {
+		up := strings.ToUpper(msg)
+		if strings.Contains(up, "BREAKING CHANGE") || strings.Contains(up, "NO-AUTO-PROMOTE") || strings.Contains(up, "[MANUAL-PROMOTE]") {
+			addReason("commit message carries breaking or manual-promote marker")
+		}
+	}
+	ddlTokens := []string{
+		"DROP TABLE",
+		"DROP COLUMN",
+		"ALTER TABLE",
+		"CREATE TABLE",
+		"RENAME TO",
+		"PRAGMA USER_VERSION",
+		"CREATE UNIQUE INDEX",
+		"DELETE FROM",
+	}
+	for _, f := range cmp.Files {
+		name := strings.TrimSpace(f.Filename)
+		low := strings.ToLower(name)
+		switch {
+		case strings.Contains(low, "migration") || strings.Contains(low, "schema") || strings.HasSuffix(low, ".sql"):
+			addReason("database schema or migration file modified: " + name)
+		case strings.HasPrefix(low, "proto/") || strings.HasPrefix(low, "gen/") || strings.HasSuffix(low, ".proto"):
+			addReason("API or protobuf contract modified: " + name)
+		case strings.HasPrefix(low, "deploy/") || low == "go.mod":
+			addReason("runtime or deploy contract modified: " + name)
+		}
+		if strings.HasSuffix(low, ".go") && !strings.HasSuffix(low, "_test.go") && f.Patch != "" {
+			for _, line := range strings.Split(f.Patch, "\n") {
+				if !strings.HasPrefix(line, "+") || strings.HasPrefix(line, "+++") {
+					continue
+				}
+				up := strings.ToUpper(line)
+				for _, tok := range ddlTokens {
+					if strings.Contains(up, tok) {
+						addReason(fmt.Sprintf("SQL schema change (%s) detected in %s", tok, name))
+						break
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (o *Orchestrator) checkRollbackSafetyBeforeAutoPromote(ctx context.Context, rep ReleaseReadinessReport) RollbackSafetyAssessment {
+	base := strings.TrimSpace(rep.ProdRevision)
+	head := strings.TrimSpace(rep.ShadowSHA)
+	if head == "" {
+		head = strings.TrimSpace(rep.ShadowRevision)
+	}
+	if base == "" || head == "" {
+		return RollbackSafetyAssessment{Safe: false, Reasons: []string{"missing baseline prod or shadow revision for rollback safety diff"}}
+	}
+	comparer, ok := o.prGitHub.(commitComparer)
+	if !ok || comparer == nil {
+		return RollbackSafetyAssessment{Safe: false, Reasons: []string{"github commit comparer unavailable (fail-closed)"}}
+	}
+	owner, repoName, ok := splitRepoSlug(rep.Repo)
+	if !ok {
+		return RollbackSafetyAssessment{Safe: false, Reasons: []string{"invalid repo slug for commit comparison"}}
+	}
+	cmp, err := comparer.CompareCommits(ctx, owner, repoName, base, head)
+	if err != nil {
+		return RollbackSafetyAssessment{Safe: false, Reasons: []string{"commit comparison failed (fail-closed): " + truncateRunes(err.Error(), 140)}}
+	}
+	return assessRollbackSafety(cmp)
+}
+
+func (o *Orchestrator) runPromotionWatchdogs(ctx context.Context, st *releaseWatchState, now time.Time) int {
+	if len(st.ActiveWatchdogs) == 0 {
+		return 0
+	}
+	alerts := 0
+	for repoKey, wd := range st.ActiveWatchdogs {
+		if wd == nil {
+			delete(st.ActiveWatchdogs, repoKey)
+			continue
+		}
+		if !wd.LastProbedAt.IsZero() && now.Sub(wd.LastProbedAt) < releaseWatchdogCheckInterval {
+			continue
+		}
+		wd.LastProbedAt = now
+
+		prod, err := o.fetchProdHealth(ctx, wd.ProdHealthURL)
+		healthy := false
+		prodRev := ""
+		failDetail := ""
+		if err != nil {
+			failDetail = err.Error()
+		} else {
+			prodRev = stringField(prod, "git_revision")
+			pStatus := strings.ToLower(stringField(prod, "status"))
+			sqliteStr := strings.ToLower(stringField(prod, "sqlite"))
+			sqliteOK := sqliteStr == "" || sqliteStr == "ok"
+			healthy = (pStatus == "ok" || pStatus == "ready") && sqliteOK
+			if !healthy {
+				failDetail = fmt.Sprintf("status=%q sqlite=%q", pStatus, sqliteStr)
+			}
+		}
+
+		if healthy {
+			wd.ConsecutiveFails = 0
+			if sameGitRevision(prodRev, wd.TargetRevision) {
+				wd.ObservedTargetLive = true
+			}
+			if now.After(wd.WatchUntil) {
+				if wd.ObservedTargetLive {
+					o.notifyAdminsHTML(ctx, fmt.Sprintf(
+						"<b>Post-Promotion Watchdog Passed: %s</b>\n• Repo: <code>%s</code>\n• Release: <code>%s</code> (commit <code>%s</code>) verified healthy through 15m watchdog",
+						html.EscapeString(wd.Name),
+						html.EscapeString(wd.Repo),
+						html.EscapeString(wd.TargetVersionTag),
+						html.EscapeString(wd.TargetRevision),
+					))
+					alerts++
+				}
+				delete(st.ActiveWatchdogs, repoKey)
+			}
+			continue
+		}
+
+		wd.ConsecutiveFails++
+		if wd.ConsecutiveFails >= 2 || wd.ObservedTargetLive {
+			rollbackSHA := strings.TrimSpace(wd.PrevProdSHA)
+			rollbackRev := strings.TrimSpace(wd.PrevProdRevision)
+			rollbackNote := "manual rollback required (previous SHA unavailable)"
+			if rollbackSHA != "" {
+				rbTag := wd.TargetVersionTag + "-rb"
+				rbRep := ReleaseReadinessReport{
+					Name:           wd.Name,
+					Repo:           wd.Repo,
+					ShadowRevision: rollbackRev,
+					ShadowSHA:      rollbackSHA,
+					PromoteURL:     wd.PromoteURL,
+				}
+				if rbErr := o.dispatchPromoteWorkflow(ctx, rbRep, rbTag, true); rbErr != nil {
+					rollbackNote = "auto-rollback dispatch failed: " + truncateRunes(rbErr.Error(), 160)
+				} else {
+					rollbackNote = fmt.Sprintf("auto-rollback dispatched to previous commit %s as %s", rollbackRev, rbTag)
+				}
+			}
+			o.notifyAdminsHTML(ctx, fmt.Sprintf(
+				"<b>POST-PROMOTION WATCHDOG ALERT: %s</b>\n• Repo: <code>%s</code> (%s)\n• Failure: <code>%s</code>\n• Action: %s",
+				html.EscapeString(wd.Name),
+				html.EscapeString(wd.Repo),
+				html.EscapeString(wd.TargetVersionTag),
+				html.EscapeString(truncateRunes(failDetail, 180)),
+				html.EscapeString(rollbackNote),
+			))
+			wd.RollbackTriggered = true
+			alerts++
+			delete(st.ActiveWatchdogs, repoKey)
+		}
+	}
+	return alerts
 }
 
 func (o *Orchestrator) executePromoteReleaseApproval(ctx context.Context, apr store.Approval) error {

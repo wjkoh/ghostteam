@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wjkoh/ghostteam/internal/builder"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
@@ -151,7 +152,9 @@ func TestReleaseReadinessWatcherPromotionAndAnomalyAlerts(t *testing.T) {
 
 type stubWorkflowDispatcher struct {
 	PRGitHubClient
-	calls []struct {
+	compareResp builder.CommitCompareSnapshot
+	compareErr  error
+	calls       []struct {
 		owner, repo, workflow, ref string
 		inputs                     map[string]string
 	}
@@ -163,6 +166,13 @@ func (s *stubWorkflowDispatcher) DispatchWorkflow(_ context.Context, owner, repo
 		inputs                     map[string]string
 	}{owner, repo, workflowFile, ref, inputs})
 	return nil
+}
+
+func (s *stubWorkflowDispatcher) CompareCommits(_ context.Context, _, _, _, _ string) (builder.CommitCompareSnapshot, error) {
+	if s.compareErr != nil {
+		return builder.CommitCompareSnapshot{}, s.compareErr
+	}
+	return s.compareResp, nil
 }
 
 func TestReleaseWatchApprovalPromoteAndFailClosed(t *testing.T) {
@@ -304,24 +314,82 @@ func TestReleaseWatchApprovalPromoteAndFailClosed(t *testing.T) {
 		t.Fatalf("expected AheadOfProd=false when prod 7-char rev matches shadow 8-char rev")
 	}
 
-	// Zero-touch AutoPromote dispatches promote-prod.yml without creating an Approval Inbox card
-	// and monotonically increments semver even when prod build_version is a rolling main-* string.
+	// Zero-touch AutoPromote:
+	// 1) Schema migration diff MUST fail closed and queue a manual promote_release approval card.
 	wl.ReleaseWatches[0].AutoPromote = true
 	prodHealth["build_version"] = "main-da7c8f13"
 	prodHealth["git_revision"] = "da7c8f13"
+	shadowPayload.GitRevision = "f9999999"
+	shadowPayload.DeployedRelease.SHA = "f999999900000000000000000000000000000000"
+	disp.compareResp = builder.CommitCompareSnapshot{
+		BaseSHA: "da7c8f13658d6e6b08bd7bfabf4fec89fe7b0a4d",
+		HeadSHA: shadowPayload.DeployedRelease.SHA,
+		Files: []builder.CommitCompareFile{
+			{Filename: "internal/store/migrations.go", Status: "modified", Patch: "+ALTER TABLE deals ADD COLUMN tier TEXT;"},
+		},
+	}
+	nBlocked, err := orch.RunReleaseReadinessSweep(ctx, t0.Add(time.Hour))
+	if err != nil || nBlocked != 1 {
+		t.Fatalf("expected 1 manual fallback approval for schema migration, got n=%d err=%v", nBlocked, err)
+	}
+	if len(disp.calls) != 1 {
+		t.Fatalf("expected zero auto-promote dispatch on schema migration, got %d total calls", len(disp.calls))
+	}
+	pendingAfterSchema, _ := st.ListApprovals(ctx, "pending", 10)
+	foundSchemaCard := false
+	for _, a := range pendingAfterSchema {
+		if a.Kind == "promote_release" && strings.Contains(a.Body, "Auto-promote blocked") && strings.Contains(a.Body, "migrations.go") {
+			foundSchemaCard = true
+		}
+	}
+	if !foundSchemaCard {
+		t.Fatalf("expected rollback-risk manual promote_release card, got %+v", pendingAfterSchema)
+	}
+
+	// 2) Clean UI-only diff auto-promotes with monotonic semver v0.1.3 and arms the 15m watchdog.
 	shadowPayload.GitRevision = "e1234567"
 	shadowPayload.DeployedRelease.SHA = "e1234567890abcdef1234567890abcdef1234567"
-	nAuto, err := orch.RunReleaseReadinessSweep(ctx, t0.Add(time.Hour))
+	disp.compareResp = builder.CommitCompareSnapshot{
+		BaseSHA: "da7c8f13658d6e6b08bd7bfabf4fec89fe7b0a4d",
+		HeadSHA: shadowPayload.DeployedRelease.SHA,
+		Files: []builder.CommitCompareFile{
+			{Filename: "internal/web/views/sfo_onboarding.templ", Status: "modified", Patch: "+<p>Updated copy</p>"},
+		},
+	}
+	nAuto, err := orch.RunReleaseReadinessSweep(ctx, t0.Add(2*time.Hour))
 	if err != nil || nAuto != 1 {
 		t.Fatalf("expected 1 auto-promote dispatch, got n=%d err=%v", nAuto, err)
 	}
 	if len(disp.calls) != 2 {
 		t.Fatalf("expected 2 total workflow dispatches, got %d", len(disp.calls))
 	}
-	if disp.calls[1].inputs["version_tag"] != "v0.1.2" {
-		t.Fatalf("expected sequential v0.1.2 after v0.1.1, got %q", disp.calls[1].inputs["version_tag"])
+	if disp.calls[1].inputs["version_tag"] != "v0.1.3" {
+		t.Fatalf("expected sequential v0.1.3, got %q", disp.calls[1].inputs["version_tag"])
 	}
 	if disp.calls[1].inputs["source_sha"] != "e1234567890abcdef1234567890abcdef1234567" {
 		t.Fatalf("expected exact source_sha on auto-promote, got %q", disp.calls[1].inputs["source_sha"])
+	}
+
+	// 3) Post-promotion watchdog observes prod flip to new rev, then fail sqlite -> triggers auto-rollback!
+	prodHealth["git_revision"] = "e1234567"
+	prodHealth["status"] = "ready"
+	prodHealth["sqlite"] = "ok"
+	if _, err := orch.RunReleaseReadinessSweep(ctx, t0.Add(2*time.Hour+3*time.Minute)); err != nil {
+		t.Fatalf("watchdog healthy probe: %v", err)
+	}
+	prodHealth["status"] = "degraded"
+	prodHealth["sqlite"] = "error"
+	nRB, err := orch.RunReleaseReadinessSweep(ctx, t0.Add(2*time.Hour+6*time.Minute))
+	if err != nil || nRB < 1 {
+		t.Fatalf("expected watchdog rollback alert, got n=%d err=%v", nRB, err)
+	}
+	if len(disp.calls) != 3 {
+		t.Fatalf("expected 3rd workflow dispatch for automatic rollback, got %d", len(disp.calls))
+	}
+	if disp.calls[2].inputs["source_sha"] != "da7c8f13658d6e6b08bd7bfabf4fec89fe7b0a4d" {
+		t.Fatalf("expected rollback to previous prod SHA, got %+v", disp.calls[2].inputs)
+	}
+	if disp.calls[2].inputs["version_tag"] != "v0.1.3-rb" {
+		t.Fatalf("expected rollback tag v0.1.3-rb, got %q", disp.calls[2].inputs["version_tag"])
 	}
 }
