@@ -112,6 +112,133 @@ case "$TASK_KIND" in
       '{status:"ok", task_id:$task_id, kind:$kind, slices:$slices}' > "$RESULT_FILE"
     ;;
 
+  video_keyframes)
+    VIDEO_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.video_url // empty')
+    OUT_PREFIX=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.output_gcs_prefix // empty')
+    MAX_KEYFRAMES=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.max_keyframes // 12')
+    SCENE_THRESHOLD=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.scene_threshold // 0.25')
+    if [[ "$VIDEO_URL" != https://* || "$OUT_PREFIX" != gs://* ]]; then
+      echo "video_keyframes requires https:// video_url and gs:// output_gcs_prefix" >&2
+      exit 2
+    fi
+    python3 - "$VIDEO_URL" "$TMPDIR/input.mp4" "$TMPDIR/frames" "$MAX_KEYFRAMES" "$SCENE_THRESHOLD" "$TMPDIR/selected.json" << 'PYEOF'
+import ipaddress, json, math, os, re, socket, subprocess, sys, urllib.parse, urllib.request
+
+video_url, input_mp4, frames_dir, max_kf_raw, thresh_raw, selected_json = sys.argv[1:7]
+max_kf = max(1, min(24, int(float(max_kf_raw))))
+thresh = max(0.05, min(0.95, float(thresh_raw)))
+
+parsed = urllib.parse.urlparse(video_url)
+host = (parsed.hostname or "").lower()
+if parsed.scheme != "https" or not host or host == "localhost" or host.endswith(".local") or host.endswith(".internal"):
+    raise SystemExit("invalid video_url host")
+for info in socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM):
+    ip = ipaddress.ip_address(info[4][0])
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        raise SystemExit(f"blocked private/loopback ip: {ip}")
+
+max_bytes = 2 * 1024 * 1024 * 1024
+req = urllib.request.Request(video_url, headers={"User-Agent": "ghostteam-worker/1.0"})
+written = 0
+with urllib.request.urlopen(req, timeout=300) as resp, open(input_mp4, "wb") as out:
+    while True:
+        chunk = resp.read(1 << 20)
+        if not chunk:
+            break
+        written += len(chunk)
+        if written > max_bytes:
+            raise SystemExit("video exceeds 2 GiB ceiling")
+        out.write(chunk)
+
+os.makedirs(frames_dir, exist_ok=True)
+scene_dir = os.path.join(frames_dir, "scene")
+os.makedirs(scene_dir, exist_ok=True)
+
+vf = f"select='gt(scene,{thresh})',scale='min(1280,iw)':-2,showinfo"
+proc = subprocess.run(
+    ["ffmpeg", "-hide_banner", "-i", input_mp4, "-vf", vf, "-vsync", "vfr", "-q:v", "4", os.path.join(scene_dir, "frame_%04d.jpg")],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    check=False,
+)
+pts_matches = [float(m) for m in re.findall(r"pts_time:([0-9]+(?:\.[0-9]+)?)", proc.stderr)]
+scene_files = sorted(
+    os.path.join(scene_dir, f) for f in os.listdir(scene_dir) if f.endswith(".jpg")
+)
+
+candidates = []
+if len(scene_files) >= 3:
+    for idx, fpath in enumerate(scene_files):
+        ts = pts_matches[idx] if idx < len(pts_matches) else float(idx)
+        candidates.append((fpath, ts))
+else:
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", input_mp4],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    try:
+        duration = float(probe.stdout.strip())
+    except ValueError:
+        duration = 0.0
+    fallback_dir = os.path.join(frames_dir, "fallback")
+    os.makedirs(fallback_dir, exist_ok=True)
+    target_n = min(max_kf, 6)
+    if duration > 1.0:
+        for i in range(target_n):
+            ts = round((i + 0.5) * duration / target_n, 2)
+            out_jpg = os.path.join(fallback_dir, f"frame_{i+1:04d}.jpg")
+            subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(ts), "-i", input_mp4, "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "4", out_jpg],
+                check=False,
+            )
+            if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+                candidates.append((out_jpg, ts))
+    elif scene_files:
+        for idx, fpath in enumerate(scene_files):
+            ts = pts_matches[idx] if idx < len(pts_matches) else float(idx)
+            candidates.append((fpath, ts))
+
+if len(candidates) > max_kf:
+    step = (len(candidates) - 1) / float(max_kf - 1) if max_kf > 1 else 0
+    selected = [candidates[int(round(i * step))] for i in range(max_kf)]
+else:
+    selected = candidates
+
+manifest = []
+for idx, (fpath, ts) in enumerate(selected, start=1):
+    mm = int(ts // 60)
+    ss = int(ts % 60)
+    manifest.append({
+        "local_path": fpath,
+        "filename": f"frame_{idx:03d}.jpg",
+        "timestamp_sec": round(ts, 2),
+        "label": f"keyframe_{idx:03d}_{mm:02d}m{ss:02d}s",
+    })
+with open(selected_json, "w") as f:
+    json.dump(manifest, f)
+PYEOF
+    FRAMES_JSON="[]"
+    while IFS= read -r item; do
+      local_path=$(echo "$item" | jq -r '.local_path')
+      fname=$(echo "$item" | jq -r '.filename')
+      ts_sec=$(echo "$item" | jq -r '.timestamp_sec')
+      label=$(echo "$item" | jq -r '.label')
+      dst="${OUT_PREFIX%/}/${fname}"
+      upload_gcs "$local_path" "$dst" "image/jpeg"
+      FRAMES_JSON=$(echo "$FRAMES_JSON" | jq \
+        --arg u "$dst" \
+        --argjson ts "$ts_sec" \
+        --arg lbl "$label" \
+        '. + [{gcs_uri: $u, timestamp_sec: $ts, label: $lbl}]')
+    done < <(jq -c '.[]' "$TMPDIR/selected.json")
+    jq -n --arg task_id "$TASK_ID" --arg kind "$TASK_KIND" --argjson frames "$FRAMES_JSON" \
+      '{status:"ok", task_id:$task_id, kind:$kind, frames:$frames}' > "$RESULT_FILE"
+    ;;
+
   web_snapshot)
     TARGET_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.url // empty')
     if [[ "$TARGET_URL" != https://* ]]; then

@@ -197,3 +197,98 @@ func TestRecallCreateBotScheduledAndWebhookVerification(t *testing.T) {
 		t.Fatalf("expected 401 on webhook replay, got %d", repRec.Code)
 	}
 }
+
+func TestCreateBotCaptureVideoToggleAndVideoMixedDone(t *testing.T) {
+	var payloads []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/bot":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode create bot: %v", err)
+			}
+			payloads = append(payloads, body)
+			_, _ = w.Write([]byte(`{"id":"bot_vid_1","meeting_url":"https://meet.google.com/abc-defg-hij"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/bot/bot_vid_1":
+			_, _ = w.Write([]byte(`{
+				"id":"bot_vid_1",
+				"recordings":[{
+					"id":"rec_vid_1",
+					"media_shortcuts":{
+						"video_mixed":{"data":{"download_url":"https://media.example.com/mixed.mp4"}}
+					}
+				}]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	secretRaw := []byte("0123456789abcdef0123456789abcdef")
+	cli := NewClient(Config{
+		APIKey:        "recall_key",
+		BaseURL:       srv.URL,
+		WebhookSecret: "whsec_" + base64.StdEncoding.EncodeToString(secretRaw),
+	})
+
+	// Default CaptureVideo=false must keep video_mixed_mp4=null.
+	if _, err := cli.CreateBot(context.Background(), BotRequest{
+		MeetingURL: "https://meet.google.com/abc-defg-hij",
+	}); err != nil {
+		t.Fatalf("CreateBot default: %v", err)
+	}
+	// Opt-in CaptureVideo=true must enable speaker_view + beside layout.
+	if _, err := cli.CreateBot(context.Background(), BotRequest{
+		MeetingURL:   "https://meet.google.com/abc-defg-hij",
+		CaptureVideo: true,
+	}); err != nil {
+		t.Fatalf("CreateBot CaptureVideo=true: %v", err)
+	}
+	if len(payloads) != 2 {
+		t.Fatalf("expected 2 payloads, got %d", len(payloads))
+	}
+	rc0 := payloads[0]["recording_config"].(map[string]any)
+	if v, ok := rc0["video_mixed_mp4"]; !ok || v != nil {
+		t.Fatalf("expected video_mixed_mp4=null by default, got %#v", v)
+	}
+	if _, ok := rc0["video_mixed_layout"]; ok {
+		t.Fatalf("did not expect video_mixed_layout when CaptureVideo=false")
+	}
+
+	rc1 := payloads[1]["recording_config"].(map[string]any)
+	if _, ok := rc1["video_mixed_mp4"].(map[string]any); !ok {
+		t.Fatalf("expected video_mixed_mp4={} when CaptureVideo=true, got %#v", rc1["video_mixed_mp4"])
+	}
+	if rc1["video_mixed_layout"] != "speaker_view" {
+		t.Fatalf("expected video_mixed_layout=speaker_view, got %#v", rc1["video_mixed_layout"])
+	}
+	if rc1["video_mixed_participant_video_when_screenshare"] != "beside" {
+		t.Fatalf("expected video_mixed_participant_video_when_screenshare=beside, got %#v", rc1["video_mixed_participant_video_when_screenshare"])
+	}
+
+	// Verify video_mixed.done webhook hydrates VideoURL from FetchArtifacts.
+	if !isArtifactReadyEvent("video_mixed.done") {
+		t.Fatal("expected video_mixed.done to be an artifact-ready event")
+	}
+	var received WebhookEvent
+	handler := cli.WebhookHandler(func(ctx context.Context, ev WebhookEvent) error {
+		received = ev
+		return nil
+	})
+	whBody := []byte(`{"event":"video_mixed.done","data":{"bot":{"id":"bot_vid_1","metadata":{"team_id":"acme"}}}}`)
+	tsStr := strconv.FormatInt(time.Now().Unix(), 10)
+	sig := "v1," + ComputeWebhookSignature("msg_vid_1", tsStr, whBody, secretRaw)
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/recall", bytes.NewReader(whBody))
+	req.Header.Set("webhook-id", "msg_vid_1")
+	req.Header.Set("webhook-timestamp", tsStr)
+	req.Header.Set("webhook-signature", sig)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("video_mixed.done webhook status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if received.VideoURL != "https://media.example.com/mixed.mp4" {
+		t.Fatalf("expected hydrated VideoURL, got %q", received.VideoURL)
+	}
+}

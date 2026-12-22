@@ -395,6 +395,26 @@ func (c *Client) UploadMediaToGeminiFiles(ctx context.Context, displayName, mime
 	return uri, nil
 }
 
+// MediaFile describes a GCS fileData attachment with an optional text caption (e.g. timestamp).
+type MediaFile struct {
+	MIMEType string
+	FileURI  string
+	Caption  string
+}
+
+// GenerateWithMediaFiles invokes the specified model with one or more GCS fileData attachments.
+func (c *Client) GenerateWithMediaFiles(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	userPrompt string,
+	files []MediaFile,
+	jsonMode bool,
+) (string, error) {
+	return c.generateWithMediaAndFiles(ctx, model, thinkingLevel, systemPrompt, userPrompt, "", nil, "", files, jsonMode)
+}
+
 func (c *Client) generateWithMedia(
 	ctx context.Context,
 	model string,
@@ -404,6 +424,21 @@ func (c *Client) generateWithMedia(
 	mediaMime string,
 	inlineBytes []byte,
 	fileURI string,
+	jsonMode bool,
+) (string, error) {
+	return c.generateWithMediaAndFiles(ctx, model, thinkingLevel, systemPrompt, userPrompt, mediaMime, inlineBytes, fileURI, nil, jsonMode)
+}
+
+func (c *Client) generateWithMediaAndFiles(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	userPrompt string,
+	mediaMime string,
+	inlineBytes []byte,
+	fileURI string,
+	files []MediaFile,
 	jsonMode bool,
 ) (string, error) {
 	cfg := c.cfg.Normalized()
@@ -432,6 +467,22 @@ func (c *Client) generateWithMedia(
 				},
 			})
 		}
+	}
+	for _, f := range files {
+		uri := strings.TrimSpace(f.FileURI)
+		mime := strings.TrimSpace(f.MIMEType)
+		if uri == "" || mime == "" {
+			continue
+		}
+		if capText := strings.TrimSpace(f.Caption); capText != "" {
+			parts = append(parts, map[string]any{"text": capText})
+		}
+		parts = append(parts, map[string]any{
+			"fileData": map[string]any{
+				"mimeType": mime,
+				"fileUri":  uri,
+			},
+		})
 	}
 
 	genCfg := map[string]any{}

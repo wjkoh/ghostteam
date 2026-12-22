@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -85,9 +86,28 @@ func (c Config) Enabled() bool {
 // JobRequest describes an isolated ephemeral worker execution.
 type JobRequest struct {
 	TaskID       string
-	Kind         string // "ping" | "audio_slice" | "web_snapshot" | "agent_task"
+	Kind         string // "ping" | "audio_slice" | "video_keyframes" | "web_snapshot" | "agent_task"
 	PayloadJSON  string
 	ResultGCSURI string
+}
+
+// ValidateVideoURL ensures a remote video URL is strictly HTTPS and does not target
+// localhost, internal hostnames, or private/loopback/link-local IP literals.
+func ValidateVideoURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" {
+		return "", fmt.Errorf("%w: video_url must be https", ErrInvalidTask)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return "", fmt.Errorf("%w: video_url host %q is not allowed", ErrInvalidTask, host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return "", fmt.Errorf("%w: video_url ip %q is not allowed", ErrInvalidTask, host)
+		}
+	}
+	return u.String(), nil
 }
 
 // Execution represents a dispatched Cloud Run Job execution.
@@ -151,9 +171,24 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	switch kind {
-	case "ping", "audio_slice", "web_snapshot", "agent_task":
+	case "ping", "audio_slice", "video_keyframes", "web_snapshot", "agent_task":
 	default:
 		return Execution{}, fmt.Errorf("%w: unsupported kind %q", ErrInvalidTask, req.Kind)
+	}
+	if kind == "video_keyframes" {
+		var payload struct {
+			VideoURL        string `json:"video_url"`
+			OutputGCSPrefix string `json:"output_gcs_prefix"`
+		}
+		if err := json.Unmarshal([]byte(req.PayloadJSON), &payload); err != nil {
+			return Execution{}, fmt.Errorf("%w: invalid video_keyframes payload: %v", ErrInvalidTask, err)
+		}
+		if _, err := ValidateVideoURL(payload.VideoURL); err != nil {
+			return Execution{}, err
+		}
+		if !strings.HasPrefix(strings.TrimSpace(payload.OutputGCSPrefix), "gs://") {
+			return Execution{}, fmt.Errorf("%w: video_keyframes requires gs:// output_gcs_prefix", ErrInvalidTask)
+		}
 	}
 	taskID := strings.TrimSpace(req.TaskID)
 	if taskID == "" {

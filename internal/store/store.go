@@ -129,6 +129,7 @@ type MeetingArtifact struct {
 	RawExpiresAt       string
 	RawPurgedAt        string
 	ExportedAt         string
+	KeyframesJSON      string
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 }
@@ -556,6 +557,7 @@ func runMigrations(db *sql.DB) error {
 		{18, "goals", "wait_condition", `ALTER TABLE goals ADD COLUMN wait_condition TEXT NOT NULL DEFAULT ''`},
 		{19, "goals", "source_ref", `ALTER TABLE goals ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''`},
 		{20, "trajectories", "agent_role", `ALTER TABLE trajectories ADD COLUMN agent_role TEXT NOT NULL DEFAULT ''`},
+		{21, "meeting_artifacts", "keyframes_json", `ALTER TABLE meeting_artifacts ADD COLUMN keyframes_json TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, m := range migrations {
 		if version >= m.version {

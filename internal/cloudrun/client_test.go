@@ -180,3 +180,60 @@ func TestCloudRunUploadGCSObject(t *testing.T) {
 		t.Fatal("expected error when ResultBucket empty")
 	}
 }
+
+func TestDispatchJobVideoKeyframesValidation(t *testing.T) {
+	var dispatchedKind string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		overrides := body["overrides"].(map[string]any)
+		co := overrides["containerOverrides"].([]any)[0].(map[string]any)
+		for _, rawEnv := range co["env"].([]any) {
+			env := rawEnv.(map[string]any)
+			if env["name"] == "TASK_KIND" {
+				dispatchedKind = env["value"].(string)
+			}
+		}
+		_, _ = w.Write([]byte(`{"metadata":{"name":"exec_vkf_1"}}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{
+		Project: "acme-proj",
+		JobName: "ghostteam-worker",
+		BaseURL: srv.URL,
+	})
+	cli.SetHTTPClient(srv.Client())
+	cli.SetTokenSource(staticToken("tok_vkf"))
+
+	// Reject non-HTTPS, localhost, private/loopback IPs, and non-gs:// output prefix.
+	badPayloads := []string{
+		`{"video_url":"http://media.example.com/v.mp4","output_gcs_prefix":"gs://bucket/kf"}`,
+		`{"video_url":"https://localhost/v.mp4","output_gcs_prefix":"gs://bucket/kf"}`,
+		`{"video_url":"https://127.0.0.1/v.mp4","output_gcs_prefix":"gs://bucket/kf"}`,
+		`{"video_url":"https://10.0.0.5/v.mp4","output_gcs_prefix":"gs://bucket/kf"}`,
+		`{"video_url":"https://media.example.com/v.mp4","output_gcs_prefix":"/tmp/kf"}`,
+	}
+	for _, p := range badPayloads {
+		if _, err := cli.DispatchJob(context.Background(), JobRequest{
+			TaskID:      "vkf_bad",
+			Kind:        "video_keyframes",
+			PayloadJSON: p,
+		}); !errors.Is(err, ErrInvalidTask) {
+			t.Fatalf("expected ErrInvalidTask for payload %s, got %v", p, err)
+		}
+	}
+
+	exec, err := cli.DispatchJob(context.Background(), JobRequest{
+		TaskID:       "vkf_ok",
+		Kind:         "video_keyframes",
+		PayloadJSON:  `{"video_url":"https://media.example.com/v.mp4","output_gcs_prefix":"gs://bucket/media/keyframes/bot_1","max_keyframes":12,"scene_threshold":0.25}`,
+		ResultGCSURI: "gs://bucket/results/vkf_ok.json",
+	})
+	if err != nil {
+		t.Fatalf("DispatchJob video_keyframes failed: %v", err)
+	}
+	if dispatchedKind != "video_keyframes" || exec.Name != "exec_vkf_1" {
+		t.Fatalf("unexpected dispatch result: kind=%q exec=%+v", dispatchedKind, exec)
+	}
+}

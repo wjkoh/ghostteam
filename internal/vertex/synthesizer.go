@@ -268,7 +268,40 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		}
 	}
 
-	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	var mediaFiles []MediaFile
+	for _, kf := range req.Keyframes {
+		uri := strings.TrimSpace(kf.GCSURI)
+		if uri == "" {
+			continue
+		}
+		mm := int(kf.TimestampSec) / 60
+		ss := int(kf.TimestampSec) % 60
+		capText := fmt.Sprintf("Meeting video keyframe at %02d:%02d", mm, ss)
+		if lbl := strings.TrimSpace(kf.Label); lbl != "" {
+			capText = fmt.Sprintf("%s (%s)", capText, lbl)
+		}
+		mediaFiles = append(mediaFiles, MediaFile{
+			MIMEType: "image/jpeg",
+			FileURI:  uri,
+			Caption:  capText,
+		})
+	}
+	if len(mediaFiles) > 0 {
+		sysPrompt += " Deduplicated scene-change keyframes from the meeting video are attached. " +
+			"Extract concrete details visible on shared screens (UI architecture, slide figures, URLs, product screens) " +
+			"and cross-check participant camera views for speaker attribution, without hallucinating unreadable pixels."
+		fmt.Fprintf(&b, "\nAttached video keyframes: %d scene-change JPEG frames.\n", len(mediaFiles))
+	}
+
+	var (
+		out string
+		err error
+	)
+	if len(mediaFiles) > 0 {
+		out, err = s.client.GenerateWithMediaFiles(ctx, s.client.cfg.NeonModel, "", sysPrompt, b.String(), mediaFiles, false)
+	} else {
+		out, err = s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	}
 	if err != nil {
 		return "", err
 	}

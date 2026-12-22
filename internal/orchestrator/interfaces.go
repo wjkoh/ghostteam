@@ -67,6 +67,12 @@ type DMReplyRequest struct {
 	GhostbookURL     string
 }
 
+type VideoKeyframe struct {
+	GCSURI       string  `json:"gcs_uri"`
+	TimestampSec float64 `json:"timestamp_sec"`
+	Label        string  `json:"label,omitempty"`
+}
+
 type MeetingSummaryRequest struct {
 	Title        string
 	BotID        string
@@ -76,6 +82,7 @@ type MeetingSummaryRequest struct {
 	AudioSaved   bool
 	AudioBytes   int64
 	GhostbookURL string
+	Keyframes    []VideoKeyframe
 }
 
 type MeetingAudioRequest struct {

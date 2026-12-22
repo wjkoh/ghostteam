@@ -881,3 +881,54 @@ func TestSummarizeMeetingOmitsBareMasterBookHomepageURL(t *testing.T) {
 		t.Fatalf("expected SummarizeMeeting system prompt to forbid bare homepage link, got %q", capturedBody)
 	}
 }
+
+func TestSummarizeMeetingAttachesKeyframesAndOmitsWhenEmpty(t *testing.T) {
+	var capturedBodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capturedBodies = append(capturedBodies, string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"<b>Demo Recap</b>\nShared architecture slide."}]}}]}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL})
+	cli.SetHTTPClient(srv.Client())
+	synth := NewSynthesizer(cli, "")
+
+	// 1. With keyframes: must attach fileData image/jpeg parts with timestamps.
+	if _, err := synth.SummarizeMeeting(context.Background(), orchestrator.MeetingSummaryRequest{
+		Title:        "Product Demo",
+		BotID:        "bot_kf_1",
+		Participants: []string{"Alice", "Bob"},
+		Transcript:   "Alice: Look at this dashboard.",
+		Keyframes: []orchestrator.VideoKeyframe{
+			{GCSURI: "gs://acme-media/media/keyframes/bot_kf_1/frame_001.jpg", TimestampSec: 65, Label: "keyframe_001_01m05s"},
+			{GCSURI: "gs://acme-media/media/keyframes/bot_kf_1/frame_002.jpg", TimestampSec: 182, Label: "keyframe_002_03m02s"},
+		},
+	}, 800); err != nil {
+		t.Fatalf("SummarizeMeeting with keyframes: %v", err)
+	}
+
+	// 2. Without keyframes: must omit fileData parts.
+	if _, err := synth.SummarizeMeeting(context.Background(), orchestrator.MeetingSummaryRequest{
+		Title:      "Audio Only Sync",
+		BotID:      "bot_kf_2",
+		Transcript: "Bob: Quick check-in.",
+	}, 800); err != nil {
+		t.Fatalf("SummarizeMeeting without keyframes: %v", err)
+	}
+
+	if len(capturedBodies) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(capturedBodies))
+	}
+	if !strings.Contains(capturedBodies[0], `"mimeType":"image/jpeg"`) ||
+		!strings.Contains(capturedBodies[0], `gs://acme-media/media/keyframes/bot_kf_1/frame_001.jpg`) ||
+		!strings.Contains(capturedBodies[0], `01:05`) ||
+		!strings.Contains(capturedBodies[0], `without hallucinating unreadable pixels`) {
+		t.Fatalf("expected multimodal keyframe fileData and instructions in request 0, got %s", capturedBodies[0])
+	}
+	if strings.Contains(capturedBodies[1], `"fileData"`) || strings.Contains(capturedBodies[1], `image/jpeg`) {
+		t.Fatalf("expected no fileData parts when Keyframes is empty, got %s", capturedBodies[1])
+	}
+}
