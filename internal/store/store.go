@@ -106,6 +106,12 @@ type MeetingChatMessage struct {
 	Timestamp string `json:"timestamp,omitempty"`
 }
 
+type MeetingKeyframe struct {
+	GCSURI       string  `json:"gcs_uri"`
+	TimestampSec float64 `json:"timestamp_sec"`
+	Label        string  `json:"label,omitempty"`
+}
+
 type MeetingArtifact struct {
 	BotID              string
 	MeetingUID         string
@@ -113,6 +119,7 @@ type MeetingArtifact struct {
 	Transcript         string
 	ChatMessages       []MeetingChatMessage
 	Participants       []string
+	Keyframes          []MeetingKeyframe
 	AudioURL           string
 	AudioPath          string
 	AudioBytes         int64
@@ -451,6 +458,7 @@ CREATE TABLE IF NOT EXISTS audio_ingests (
 	visibility TEXT NOT NULL DEFAULT 'uploader_only',
 	raw_purged_at TEXT NOT NULL DEFAULT '',
 	exported_at TEXT NOT NULL DEFAULT '',
+	keyframes_json TEXT NOT NULL DEFAULT '[]',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );
@@ -556,6 +564,7 @@ func runMigrations(db *sql.DB) error {
 		{18, "goals", "wait_condition", `ALTER TABLE goals ADD COLUMN wait_condition TEXT NOT NULL DEFAULT ''`},
 		{19, "goals", "source_ref", `ALTER TABLE goals ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''`},
 		{20, "trajectories", "agent_role", `ALTER TABLE trajectories ADD COLUMN agent_role TEXT NOT NULL DEFAULT ''`},
+		{21, "meeting_artifacts", "keyframes_json", `ALTER TABLE meeting_artifacts ADD COLUMN keyframes_json TEXT NOT NULL DEFAULT '[]'`},
 	}
 	for _, m := range migrations {
 		if version >= m.version {

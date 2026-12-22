@@ -17,6 +17,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/email"
 	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
 func TestMetadataTokenProviderCachingAndFailure(t *testing.T) {
@@ -879,5 +880,56 @@ func TestSummarizeMeetingOmitsBareMasterBookHomepageURL(t *testing.T) {
 	}
 	if !strings.Contains(capturedBody, "Do NOT add a Master Book section or bare Master Book homepage link") {
 		t.Fatalf("expected SummarizeMeeting system prompt to forbid bare homepage link, got %q", capturedBody)
+	}
+}
+
+func TestSummarizeMeetingWithAndWithoutKeyframes(t *testing.T) {
+	t.Parallel()
+
+	var capturedBodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capturedBodies = append(capturedBodies, string(raw))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"<b>Product Demo</b>\n• Reviewed dashboard."}]}}]}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL})
+	cli.SetHTTPClient(srv.Client())
+	synth := NewSynthesizer(cli, "https://book.example.com")
+
+	// 1) Without keyframes: no fileData parts attached.
+	if _, err := synth.SummarizeMeeting(context.Background(), orchestrator.MeetingSummaryRequest{
+		Title:      "Product Demo",
+		BotID:      "bot_kf_0",
+		Transcript: "Alice: Let's review the dashboard.",
+	}, 800); err != nil {
+		t.Fatalf("SummarizeMeeting without keyframes: %v", err)
+	}
+	// 2) With keyframes: attaches image/jpeg fileData parts + timestamp labels.
+	if _, err := synth.SummarizeMeeting(context.Background(), orchestrator.MeetingSummaryRequest{
+		Title:      "Product Demo",
+		BotID:      "bot_kf_1",
+		Transcript: "Alice: Here is the architecture slide.",
+		Keyframes: []store.MeetingKeyframe{
+			{GCSURI: "gs://acme-media/media/keyframes/bot_kf_1/frame_001.jpg", TimestampSec: 65.5, Label: "01:05"},
+			{GCSURI: "gs://acme-media/media/keyframes/bot_kf_1/frame_002.jpg", TimestampSec: 180.0, Label: "03:00"},
+		},
+	}, 800); err != nil {
+		t.Fatalf("SummarizeMeeting with keyframes: %v", err)
+	}
+
+	if len(capturedBodies) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(capturedBodies))
+	}
+	if strings.Contains(capturedBodies[0], `"fileData"`) {
+		t.Fatalf("expected no fileData when Keyframes empty, got %s", capturedBodies[0])
+	}
+	if !strings.Contains(capturedBodies[1], `"mimeType":"image/jpeg"`) ||
+		!strings.Contains(capturedBodies[1], `"fileUri":"gs://acme-media/media/keyframes/bot_kf_1/frame_001.jpg"`) ||
+		!strings.Contains(capturedBodies[1], "Meeting video keyframe at 01:05") ||
+		!strings.Contains(capturedBodies[1], "NEVER guess or hallucinate unreadable pixels") {
+		t.Fatalf("expected multimodal fileData parts and guidance, got %s", capturedBodies[1])
 	}
 }

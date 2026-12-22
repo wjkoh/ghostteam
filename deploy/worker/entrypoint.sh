@@ -112,6 +112,88 @@ case "$TASK_KIND" in
       '{status:"ok", task_id:$task_id, kind:$kind, slices:$slices}' > "$RESULT_FILE"
     ;;
 
+  video_keyframes)
+    VIDEO_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.video_url // empty')
+    OUT_PREFIX=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.output_gcs_prefix // empty')
+    MAX_KEYFRAMES=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.max_keyframes // 12')
+    SCENE_THRESHOLD=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.scene_threshold // 0.25')
+    if [[ "$VIDEO_URL" != https://* || "$OUT_PREFIX" != gs://* ]]; then
+      echo "video_keyframes requires https:// video_url and gs:// output_gcs_prefix" >&2
+      exit 2
+    fi
+    if [[ "$MAX_KEYFRAMES" -le 0 ]]; then
+      MAX_KEYFRAMES=12
+    elif [[ "$MAX_KEYFRAMES" -gt 24 ]]; then
+      MAX_KEYFRAMES=24
+    fi
+    curl -fsSL --max-filesize 536870912 --max-time 180 "$VIDEO_URL" -o "$TMPDIR/input.mp4"
+    mkdir -p "$TMPDIR/scene_frames" "$TMPDIR/selected_frames"
+    # Extract scene-change candidates scaled to max width 1280px with showinfo timestamps.
+    ffmpeg -hide_banner -loglevel info -i "$TMPDIR/input.mp4" \
+      -vf "select='gt(scene,${SCENE_THRESHOLD})',scale='min(1280,iw)':-2,showinfo" \
+      -vsync vfr -q:v 3 "$TMPDIR/scene_frames/cand_%04d.jpg" 2> "$TMPDIR/ffmpeg_scene.log" || true
+
+    mapfile -t CAND_FILES < <(ls -1 "$TMPDIR/scene_frames"/cand_*.jpg 2>/dev/null || true)
+    mapfile -t CAND_PTS < <(grep -oE 'pts_time:[0-9]+(\.[0-9]+)?' "$TMPDIR/ffmpeg_scene.log" | cut -d: -f2 || true)
+
+    # Fallback to evenly spaced frames if fewer than 3 scene changes fired.
+    if [[ "${#CAND_FILES[@]}" -lt 3 ]]; then
+      rm -f "$TMPDIR/scene_frames"/cand_*.jpg
+      DURATION=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$TMPDIR/input.mp4" 2>/dev/null || echo "0")
+      FALLBACK_COUNT="$MAX_KEYFRAMES"
+      if [[ "$FALLBACK_COUNT" -gt 8 ]]; then
+        FALLBACK_COUNT=8
+      fi
+      CAND_FILES=()
+      CAND_PTS=()
+      if awk "BEGIN {exit !($DURATION > 0)}"; then
+        for i in $(seq 1 "$FALLBACK_COUNT"); do
+          TS=$(awk -v d="$DURATION" -v idx="$i" -v n="$FALLBACK_COUNT" 'BEGIN { printf "%.2f", (d * idx) / (n + 1) }')
+          OUT_IMG=$(printf "%s/scene_frames/cand_%04d.jpg" "$TMPDIR" "$i")
+          if ffmpeg -hide_banner -loglevel error -ss "$TS" -i "$TMPDIR/input.mp4" \
+            -frames:v 1 -vf "scale='min(1280,iw)':-2" -q:v 3 "$OUT_IMG"; then
+            CAND_FILES+=("$OUT_IMG")
+            CAND_PTS+=("$TS")
+          fi
+        done
+      fi
+    fi
+
+    # Downsample evenly if more than MAX_KEYFRAMES candidates exist.
+    TOTAL="${#CAND_FILES[@]}"
+    SELECTED_INDICES=()
+    if [[ "$TOTAL" -le "$MAX_KEYFRAMES" ]]; then
+      for ((i = 0; i < TOTAL; i++)); do
+        SELECTED_INDICES+=("$i")
+      done
+    else
+      for ((k = 0; k < MAX_KEYFRAMES; k++)); do
+        IDX=$(awk -v k="$k" -v total="$TOTAL" -v maxk="$MAX_KEYFRAMES" 'BEGIN { printf "%d", int((k * total) / maxk) }')
+        SELECTED_INDICES+=("$IDX")
+      done
+    fi
+
+    FRAMES_JSON='[]'
+    OUT_NUM=0
+    for IDX in "${SELECTED_INDICES[@]}"; do
+      SRC="${CAND_FILES[$IDX]}"
+      TS="${CAND_PTS[$IDX]:-0}"
+      OUT_NUM=$((OUT_NUM + 1))
+      FNAME=$(printf "frame_%03d.jpg" "$OUT_NUM")
+      DST="${OUT_PREFIX%/}/${FNAME}"
+      upload_gcs "$SRC" "$DST" "image/jpeg"
+      LABEL=$(awk -v ts="$TS" 'BEGIN { m=int(ts/60); s=int(ts%60); printf "%02d:%02d", m, s }')
+      FRAMES_JSON=$(echo "$FRAMES_JSON" | jq \
+        --arg uri "$DST" \
+        --argjson ts "${TS:-0}" \
+        --arg label "$LABEL" \
+        '. + [{gcs_uri: $uri, timestamp_sec: $ts, label: $label}]')
+    done
+
+    jq -n --arg task_id "$TASK_ID" --arg kind "$TASK_KIND" --argjson frames "$FRAMES_JSON" \
+      '{status:"ok", task_id:$task_id, kind:$kind, frames:$frames}' > "$RESULT_FILE"
+    ;;
+
   web_snapshot)
     TARGET_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.url // empty')
     if [[ "$TARGET_URL" != https://* ]]; then

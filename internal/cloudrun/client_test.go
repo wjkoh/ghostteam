@@ -180,3 +180,57 @@ func TestCloudRunUploadGCSObject(t *testing.T) {
 		t.Fatal("expected error when ResultBucket empty")
 	}
 }
+
+func TestCloudRunVideoKeyframesValidationAndDispatch(t *testing.T) {
+	t.Parallel()
+
+	var dispatchedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, 4096)
+		n, _ := r.Body.Read(buf)
+		dispatchedBody = string(buf[:n])
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"metadata":{"name":"projects/acme/locations/us-west1/jobs/ghostteam-worker/executions/exec-vkf-1"}}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{
+		Project: "acme",
+		Region:  "us-west1",
+		JobName: "ghostteam-worker",
+		BaseURL: srv.URL,
+	})
+	cli.SetHTTPClient(srv.Client())
+	cli.SetTokenSource(staticToken("tok_vkf"))
+
+	// Reject non-HTTPS, loopback, private IP, localhost, and invalid GCS prefix fail-closed.
+	badPayloads := []string{
+		`{"video_url":"http://cdn.example.com/v.mp4","output_gcs_prefix":"gs://b/k"}`,
+		`{"video_url":"https://127.0.0.1/v.mp4","output_gcs_prefix":"gs://b/k"}`,
+		`{"video_url":"https://10.0.0.5/v.mp4","output_gcs_prefix":"gs://b/k"}`,
+		`{"video_url":"https://localhost/v.mp4","output_gcs_prefix":"gs://b/k"}`,
+		`{"video_url":"https://cdn.example.com/v.mp4","output_gcs_prefix":"https://not-gs"}`,
+	}
+	for _, p := range badPayloads {
+		if _, err := cli.DispatchJob(context.Background(), JobRequest{
+			TaskID:      "vkf_bad",
+			Kind:        "video_keyframes",
+			PayloadJSON: p,
+		}); err == nil {
+			t.Fatalf("expected validation error for payload %s", p)
+		}
+	}
+
+	exec, err := cli.DispatchJob(context.Background(), JobRequest{
+		TaskID:       "vkf_ok_1",
+		Kind:         "video_keyframes",
+		PayloadJSON:  `{"video_url":"https://cdn.example.com/rec/video.mp4","output_gcs_prefix":"gs://acme-media/media/keyframes/bot_1","max_keyframes":12,"scene_threshold":0.25}`,
+		ResultGCSURI: "gs://acme-media/results/vkf_ok_1.json",
+	})
+	if err != nil {
+		t.Fatalf("DispatchJob video_keyframes failed: %v", err)
+	}
+	if !strings.Contains(exec.Name, "exec-vkf-1") || !strings.Contains(dispatchedBody, "video_keyframes") {
+		t.Fatalf("unexpected dispatch result: exec=%+v body=%s", exec, dispatchedBody)
+	}
+}
