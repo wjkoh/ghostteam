@@ -516,7 +516,7 @@ func (o *Orchestrator) ReconcileOpenPRReviews(ctx context.Context, now time.Time
 						closedIssues: closed,
 					})
 				} else {
-					o.releaseLinkedIssuesOnPRClosedWithoutMerge(ctx, item.Owner, item.RepoName, item.PRURL, item.LinkedIssues, snap.Body, "", false)
+					o.releaseLinkedIssuesOnPRClosedWithoutMerge(ctx, item.Owner, item.RepoName, item.PRURL, item.LinkedIssues, snap.Body, "", "", "manual_close", false)
 				}
 				_ = o.store.CancelPendingApprovalsForTicket(ctx, reviewTicket, closeReason)
 				o.setPRWorkflowLabel(ctx, item.Owner, item.RepoName, item.PRNumber, "")
@@ -931,7 +931,7 @@ func (o *Orchestrator) rejectAndClosePR(ctx context.Context, item trackedPRRevie
 	if cErr := o.prGitHub.ClosePullRequest(ctx, item.Owner, item.RepoName, item.PRNumber); cErr != nil {
 		o.log.Warn("failed closing agent-rejected PR", "repo", item.Repo, "pr", item.PRNumber, "err", cErr)
 	}
-	o.releaseLinkedIssuesOnPRClosedWithoutMerge(ctx, item.Owner, item.RepoName, snap.URL, item.LinkedIssues, snap.Body, review.Summary, true)
+	o.releaseLinkedIssuesOnPRClosedWithoutMerge(ctx, item.Owner, item.RepoName, snap.URL, item.LinkedIssues, snap.Body, review.Summary, formatPRReviewFeedbackForRetry(review), "automated_review", true)
 	reviewTicket := fmt.Sprintf("pr:%s:%d", strings.ToLower(item.Repo), item.PRNumber)
 	_ = o.store.CancelPendingApprovalsForTicket(ctx, reviewTicket, "auto-closed: PR rejected by review gate")
 	_, _ = o.store.CreatePrivateNote(ctx, store.PrivateNote{
@@ -1288,7 +1288,7 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 			o.log.Warn("failed closing stale autonomous PR", "repo", item.Repo, "pr", item.PRNumber, "err", cErr)
 			return true, false
 		}
-		o.releaseLinkedIssuesOnPRClosedWithoutMerge(ctx, item.Owner, item.RepoName, snap.URL, item.LinkedIssues, snap.Body, "Auto-closed after 7 days with no merge or reviewer activity.", false)
+		o.releaseLinkedIssuesOnPRClosedWithoutMerge(ctx, item.Owner, item.RepoName, snap.URL, item.LinkedIssues, snap.Body, "Auto-closed after 7 days with no merge or reviewer activity.", "", "stale_close", false)
 		reviewTicket := fmt.Sprintf("pr:%s:%d", strings.ToLower(item.Repo), item.PRNumber)
 		_ = o.store.CancelPendingApprovalsForTicket(ctx, reviewTicket, "auto-closed: PR stale after 7 days")
 		o.cleanupPRPreviewIfConfigured(ctx, item.Repo, item.PRNumber)

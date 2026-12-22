@@ -1103,3 +1103,264 @@ func TestIssueDependencyHoldAndAutoDispatchAfterBlockerCloses(t *testing.T) {
 		t.Fatalf("expected payload for #5 to include Closes #5 and NOT Closes #4: %s", cr.dispatched[1].PayloadJSON)
 	}
 }
+
+func TestRejectedPRFeedbackInjectedAndAutoRetryLoopCapped(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.GitHubIssueAutoDispatchAll = true
+	wl.GitHubIssueTrustedAuthors = []string{"alice"}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "retry_loop.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	gh := newFakeGitHubIssueClient()
+	cr := &fakeDevTaskCloudRun{}
+	t0 := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+
+	gh.issues[23] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "ghostteam",
+		Number:    23,
+		Title:     "Add opt-in video keyframe extraction",
+		Body:      "Extract scene-change keyframes safely in Cloud Run.",
+		Author:    "alice",
+		State:     "open",
+		Labels:    []string{"enhancement"},
+		URL:       "https://github.com/acme/ghostteam/issues/23",
+		CreatedAt: t0,
+		UpdatedAt: t0,
+	}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    policy.New(wl, st),
+		PRGitHub:  gh,
+		CloudRun:  cr,
+	})
+	ctx := context.Background()
+	adminID := wl.AdminUsers()[0].TelegramID
+
+	// 1. Initial auto-dispatch succeeds.
+	if _, _, err := orch.RunGitHubIssueIngestSweep(ctx, t0.Add(time.Minute)); err != nil {
+		t.Fatalf("sweep #1: %v", err)
+	}
+	if len(cr.dispatched) != 1 {
+		t.Fatalf("expected 1 initial dispatch, got %d", len(cr.dispatched))
+	}
+	// Clear pending worker job queue so subsequent polls simulate completed worker -> rejected PR.
+	_ = st.SetRuntimeValue(ctx, selfImprovePendingJobsKey, "[]")
+
+	// 2. First PR is vetoed and closed by blind review.
+	snap1 := builder.PRSnapshot{
+		Owner:    "acme",
+		Repo:     "ghostteam",
+		Number:   24,
+		URL:      "https://github.com/acme/ghostteam/pull/24",
+		Body:     "Closes #23",
+		State:    "open",
+		CIStatus: "success",
+		HeadSHA:  "sha111",
+	}
+	orch.rejectAndClosePR(ctx, trackedPRReview{
+		Repo:         "acme/ghostteam",
+		Owner:        "acme",
+		RepoName:     "ghostteam",
+		PRNumber:     24,
+		PRURL:        snap1.URL,
+		Title:        "Attempt 1",
+		LinkedIssues: []int{23},
+	}, snap1, PRDiffReviewResult{
+		Decision:   "reject",
+		HardVetoed: true,
+		MinScore:   0.40,
+		Summary:    "Hard veto triggered during blind review: architect_security rejected SSRF gap.",
+		Reviews: []PRPersonaVerdict{
+			{
+				Persona:        "architect_security",
+				Score:          0.40,
+				Verdict:        "reject",
+				Findings:       "Trailing-dot host bypasses SSRF check and curl follows redirects.",
+				FixSuggestions: "Strip trailing dots and disable HTTP redirects in curl.",
+			},
+		},
+	}, adminID, t0.Add(5*time.Minute))
+
+	// Bump issue UpdatedAt as GitHub does when a comment is posted.
+	iss := gh.issues[23]
+	iss.UpdatedAt = t0.Add(6 * time.Minute)
+	gh.issues[23] = iss
+
+	// 3. Exactly 1 automatic retry runs, and its worker objective MUST contain PR #24's full review feedback!
+	if _, _, err := orch.RunGitHubIssueIngestSweep(ctx, t0.Add(7*time.Minute)); err != nil {
+		t.Fatalf("sweep #2: %v", err)
+	}
+	if len(cr.dispatched) != 2 {
+		t.Fatalf("expected 1 automatic retry dispatch (total 2), got %d", len(cr.dispatched))
+	}
+	retryPayload := cr.dispatched[1].PayloadJSON
+	if !strings.Contains(retryPayload, "Previous Rejected PR Attempts") ||
+		!strings.Contains(retryPayload, "https://github.com/acme/ghostteam/pull/24") ||
+		!strings.Contains(retryPayload, "Strip trailing dots and disable HTTP redirects in curl.") {
+		t.Fatalf("expected retry payload to inject prior rejected PR #24 findings and fix, got: %s", retryPayload)
+	}
+	_ = st.SetRuntimeValue(ctx, selfImprovePendingJobsKey, "[]")
+
+	// 4. Second PR is also rejected -> auto-dispatch MUST now be held fail-closed (no infinite loop!).
+	snap2 := builder.PRSnapshot{
+		Owner:    "acme",
+		Repo:     "ghostteam",
+		Number:   25,
+		URL:      "https://github.com/acme/ghostteam/pull/25",
+		Body:     "Closes #23",
+		State:    "open",
+		CIStatus: "success",
+		HeadSHA:  "sha222",
+	}
+	orch.rejectAndClosePR(ctx, trackedPRReview{
+		Repo:         "acme/ghostteam",
+		Owner:        "acme",
+		RepoName:     "ghostteam",
+		PRNumber:     25,
+		PRURL:        snap2.URL,
+		Title:        "Attempt 2",
+		LinkedIssues: []int{23},
+	}, snap2, PRDiffReviewResult{
+		Decision:   "reject",
+		HardVetoed: true,
+		MinScore:   0.45,
+		Summary:    "Hard veto triggered during blind review: ffmpeg division by zero.",
+		Reviews: []PRPersonaVerdict{
+			{
+				Persona:        "architect_security",
+				Score:          0.45,
+				Verdict:        "reject",
+				Findings:       "Division by zero when max_keyframes=1.",
+				FixSuggestions: "Guard max_keyframes == 1 before dividing.",
+			},
+		},
+	}, adminID, t0.Add(15*time.Minute))
+
+	iss = gh.issues[23]
+	iss.UpdatedAt = t0.Add(16 * time.Minute)
+	gh.issues[23] = iss
+
+	// Next poll MUST NOT auto-dispatch a 3rd attempt even with github_issue_auto_dispatch_all=true!
+	if _, _, err := orch.RunGitHubIssueIngestSweep(ctx, t0.Add(20*time.Minute)); err != nil {
+		t.Fatalf("sweep #3: %v", err)
+	}
+	if len(cr.dispatched) != 2 {
+		t.Fatalf("expected auto-dispatch held fail-closed after retry cap (still 2 dispatches), got %d", len(cr.dispatched))
+	}
+
+	// 5. Explicit human re-application of the ghostteam trigger label overrides the hold
+	// AND injects BOTH prior rejected PR attempts (#24 and #25)!
+	iss = gh.issues[23]
+	iss.Labels = append(iss.Labels, "ghostteam")
+	iss.UpdatedAt = t0.Add(25 * time.Minute)
+	gh.issues[23] = iss
+
+	if _, _, err := orch.RunGitHubIssueIngestSweep(ctx, t0.Add(26*time.Minute)); err != nil {
+		t.Fatalf("sweep #4: %v", err)
+	}
+	if len(cr.dispatched) != 3 {
+		t.Fatalf("expected explicit ghostteam trigger label to dispatch retry #3, got %d", len(cr.dispatched))
+	}
+	humanRetryPayload := cr.dispatched[2].PayloadJSON
+	if !strings.Contains(humanRetryPayload, "https://github.com/acme/ghostteam/pull/24") ||
+		!strings.Contains(humanRetryPayload, "https://github.com/acme/ghostteam/pull/25") ||
+		!strings.Contains(humanRetryPayload, "Guard max_keyframes == 1 before dividing.") {
+		t.Fatalf("expected human-triggered retry to include both prior rejected PRs, got: %s", humanRetryPayload)
+	}
+}
+
+func TestManualPRCloseHoldsAutoDispatchAndLegacyCommentsBackfill(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.GitHubIssueAutoDispatchAll = true
+	wl.GitHubIssueTrustedAuthors = []string{"alice"}
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "manual_close.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	gh := newFakeGitHubIssueClient()
+	cr := &fakeDevTaskCloudRun{}
+	t0 := time.Date(2026, 12, 22, 2, 0, 0, 0, time.UTC)
+
+	gh.issues[30] = builder.IssueSnapshot{
+		Owner:     "acme",
+		Repo:      "ghostteam",
+		Number:    30,
+		Title:     "Manual close should hold auto-dispatch",
+		Author:    "alice",
+		State:     "open",
+		Labels:    []string{"in-progress"},
+		URL:       "https://github.com/acme/ghostteam/issues/30",
+		CreatedAt: t0,
+		UpdatedAt: t0,
+		Comments: []builder.PRComment{
+			{
+				ID:     1,
+				Author: "barbell-agent-team",
+				Body:   "Closed pull request https://github.com/acme/ghostteam/pull/19 during automated review: Hard veto triggered: missing bounds check.\n\nRemoved `in-progress`.\n\n<!-- ghostteam-issue-sync -->",
+			},
+		},
+	}
+
+	orch := New(Dependencies{
+		Whitelist: wl,
+		Store:     st,
+		Policy:    policy.New(wl, st),
+		PRGitHub:  gh,
+		CloudRun:  cr,
+	})
+	ctx := context.Background()
+
+	// Manual PR close immediately holds auto-dispatch.
+	orch.releaseLinkedIssuesOnPRClosedWithoutMerge(ctx, "acme", "ghostteam", "https://github.com/acme/ghostteam/pull/20", []int{30}, "Closes #30", "", "", "manual_close", false)
+	iss := gh.issues[30]
+	iss.UpdatedAt = t0.Add(2 * time.Minute)
+	gh.issues[30] = iss
+
+	if _, _, err := orch.RunGitHubIssueIngestSweep(ctx, t0.Add(3*time.Minute)); err != nil {
+		t.Fatalf("sweep after manual close: %v", err)
+	}
+	if len(cr.dispatched) != 0 {
+		t.Fatalf("expected manual PR close to hold auto-dispatch, got %d dispatches", len(cr.dispatched))
+	}
+
+	// Re-applying ghostteam dispatches and includes legacy closed-PR comment backfill (#19).
+	iss = gh.issues[30]
+	iss.Labels = append(iss.Labels, "ghostteam")
+	iss.UpdatedAt = t0.Add(5 * time.Minute)
+	gh.issues[30] = iss
+
+	if _, _, err := orch.RunGitHubIssueIngestSweep(ctx, t0.Add(6*time.Minute)); err != nil {
+		t.Fatalf("sweep after explicit ghostteam label: %v", err)
+	}
+	if len(cr.dispatched) != 1 {
+		t.Fatalf("expected 1 dispatch after explicit ghostteam label, got %d", len(cr.dispatched))
+	}
+	if !strings.Contains(cr.dispatched[0].PayloadJSON, "https://github.com/acme/ghostteam/pull/19") ||
+		!strings.Contains(cr.dispatched[0].PayloadJSON, "missing bounds check") {
+		t.Fatalf("expected legacy rejected-PR comment backfilled into objective, got: %s", cr.dispatched[0].PayloadJSON)
+	}
+}

@@ -20,27 +20,30 @@ import (
 )
 
 const (
-	githubIssueLastPollKey          = "github_issue_last_poll_at"
-	githubIssueCursorPrefix         = "github_issue_cursor:"
-	githubIssueDigestPrefix         = "github_issue_digest:"
-	githubIssueCommentedPrefix      = "github_issue_commented:"
-	githubIssueDispatchedPrefix     = "github_issue_dispatched:"
-	githubIssueBlockedQueuePrefix   = "github_issue_blocked_queue:"
-	githubIssueProposalsDayPrefix   = "github_issue_proposals_day:"
-	githubIssueExternalDayPrefix    = "github_issue_external_day:"
-	defaultGitHubIssuePollMins      = 3
-	defaultGitHubIssueTriggerLabel  = "ghostteam"
-	defaultGitHubIssueExternalMax   = 2
-	defaultGitHubIssueProposalLbl   = "agent-proposal"
-	defaultGitHubIssuePlanLabel     = "plan"
-	defaultGitHubIssueInProgLabel   = "in-progress"
-	defaultGitHubIssueStaleLabel    = "stale"
-	defaultGitHubIssueMaxPropDay    = 2
-	defaultGitHubIssuePropStaleDays = 14
-	defaultGitHubIssueHumStaleDays  = 30
-	githubIssueDispatchCooldown     = 10 * time.Minute
-	githubIssueBotStatusMarker      = "<!-- ghostteam-issue-sync -->"
-	githubIssuePlanMarker           = "<!-- ghostteam-issue-plan -->"
+	githubIssueLastPollKey           = "github_issue_last_poll_at"
+	githubIssueCursorPrefix          = "github_issue_cursor:"
+	githubIssueDigestPrefix          = "github_issue_digest:"
+	githubIssueCommentedPrefix       = "github_issue_commented:"
+	githubIssueDispatchedPrefix      = "github_issue_dispatched:"
+	githubIssueBlockedQueuePrefix    = "github_issue_blocked_queue:"
+	githubIssueProposalsDayPrefix    = "github_issue_proposals_day:"
+	githubIssueExternalDayPrefix     = "github_issue_external_day:"
+	githubIssueRejectedHistoryPrefix = "github_issue_rejected_history:"
+	maxGitHubIssueAutoRetries        = 1
+	maxStoredRejectedPRAttempts      = 5
+	defaultGitHubIssuePollMins       = 3
+	defaultGitHubIssueTriggerLabel   = "ghostteam"
+	defaultGitHubIssueExternalMax    = 2
+	defaultGitHubIssueProposalLbl    = "agent-proposal"
+	defaultGitHubIssuePlanLabel      = "plan"
+	defaultGitHubIssueInProgLabel    = "in-progress"
+	defaultGitHubIssueStaleLabel     = "stale"
+	defaultGitHubIssueMaxPropDay     = 2
+	defaultGitHubIssuePropStaleDays  = 14
+	defaultGitHubIssueHumStaleDays   = 30
+	githubIssueDispatchCooldown      = 10 * time.Minute
+	githubIssueBotStatusMarker       = "<!-- ghostteam-issue-sync -->"
+	githubIssuePlanMarker            = "<!-- ghostteam-issue-plan -->"
 )
 
 func (o *Orchestrator) issueGitHub() GitHubIssueClient {
@@ -536,6 +539,10 @@ func (o *Orchestrator) maybeDispatchTriggeredIssue(ctx context.Context, repoSlug
 	if o.hasActiveDevWorkForIssue(ctx, repoSlug, issue.Number) {
 		return false
 	}
+	rejectedHist := o.loadIssueRejectedHistory(ctx, repoSlug, issue.Number)
+	if rejectedHist.AutoDispatchHeld && !hasExplicitTrigger {
+		return false
+	}
 	cooldownKey := fmt.Sprintf("%s%s#%d", githubIssueDispatchedPrefix, strings.ToLower(repoSlug), issue.Number)
 	if rawTS, exists, _ := o.store.GetRuntimeValue(ctx, cooldownKey); exists && strings.TrimSpace(rawTS) != "" {
 		if prev, err := time.Parse(time.RFC3339, strings.TrimSpace(rawTS)); err == nil && now.Sub(prev) < githubIssueDispatchCooldown {
@@ -585,11 +592,26 @@ func (o *Orchestrator) maybeDispatchTriggeredIssue(ctx context.Context, repoSlug
 			break
 		}
 	}
+	if priorSection := formatPriorRejectedAttemptsSection(rejectedHist.Attempts, issue.Comments); priorSection != "" {
+		obj.WriteString("\n")
+		obj.WriteString(priorSection)
+	}
 
 	task, err := o.submitDevTask(ctx, primaryAdminID, repoSlug, strings.TrimSpace(obj.String()), issue.Number)
 	if err != nil {
 		o.log.Warn("label-triggered dev task dispatch failed", "repo", repoSlug, "issue", issue.Number, "err", err)
 		return false
+	}
+
+	if hasExplicitTrigger {
+		if rejectedHist.AutoDispatchHeld || rejectedHist.AutoRetriesUsed > 0 {
+			rejectedHist.AutoDispatchHeld = false
+			rejectedHist.AutoRetriesUsed = 0
+			o.saveIssueRejectedHistory(ctx, repoSlug, issue.Number, rejectedHist)
+		}
+	} else if len(rejectedHist.Attempts) > 0 {
+		rejectedHist.AutoRetriesUsed++
+		o.saveIssueRejectedHistory(ctx, repoSlug, issue.Number, rejectedHist)
 	}
 
 	o.removeBlockedIssueFromQueue(ctx, repoSlug, issue.Number)
@@ -1179,6 +1201,7 @@ func (o *Orchestrator) notifyIssuesDevIncomplete(ctx context.Context, repo strin
 	}
 	for _, num := range issueNums {
 		_ = gh.RemoveIssueLabel(ctx, owner, repoName, num, defaultGitHubIssueInProgLabel)
+		o.recordIssueAttemptFailure(ctx, repo, num, taskID, "worker_incomplete", cleanReason, "")
 		dedupKey := fmt.Sprintf("%sincomplete:%s#%d:%s", githubIssueCommentedPrefix, strings.ToLower(repo), num, taskID)
 		if seen, exists, _ := o.store.GetRuntimeValue(ctx, dedupKey); exists && seen != "" {
 			continue
@@ -1207,6 +1230,7 @@ func (o *Orchestrator) closeLinkedIssuesOnPRMerge(ctx context.Context, owner, re
 	}
 	var closed []int
 	for _, num := range allIssues {
+		o.clearIssueRejectedHistory(ctx, repoSlug, num)
 		issue, err := gh.GetIssue(ctx, owner, repoName, num)
 		if err != nil {
 			o.log.Warn("failed to inspect linked github issue on PR merge", "repo", repoSlug, "issue", num, "err", err)
@@ -1246,10 +1270,202 @@ func (o *Orchestrator) closeLinkedIssuesOnPRMerge(ctx context.Context, owner, re
 	return closed
 }
 
+type rejectedPRAttempt struct {
+	PRURL    string `json:"pr_url"`
+	ClosedAt string `json:"closed_at"`
+	Source   string `json:"source"` // "automated_review" | "manual_close" | "stale_close" | "worker_incomplete"
+	Summary  string `json:"summary"`
+	Feedback string `json:"feedback,omitempty"`
+}
+
+type issueRejectedHistory struct {
+	AutoRetriesUsed  int                 `json:"auto_retries_used"`
+	AutoDispatchHeld bool                `json:"auto_dispatch_held"`
+	Attempts         []rejectedPRAttempt `json:"attempts,omitempty"`
+}
+
+func issueRejectedHistoryKey(repoSlug string, issueNum int) string {
+	return fmt.Sprintf("%s%s#%d", githubIssueRejectedHistoryPrefix, strings.ToLower(strings.TrimSpace(repoSlug)), issueNum)
+}
+
+func (o *Orchestrator) loadIssueRejectedHistory(ctx context.Context, repoSlug string, issueNum int) issueRejectedHistory {
+	if o == nil || o.store == nil || issueNum <= 0 {
+		return issueRejectedHistory{}
+	}
+	raw, ok, err := o.store.GetRuntimeValue(ctx, issueRejectedHistoryKey(repoSlug, issueNum))
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return issueRejectedHistory{}
+	}
+	var hist issueRejectedHistory
+	if err := json.Unmarshal([]byte(raw), &hist); err != nil {
+		return issueRejectedHistory{}
+	}
+	return hist
+}
+
+func (o *Orchestrator) saveIssueRejectedHistory(ctx context.Context, repoSlug string, issueNum int, hist issueRejectedHistory) {
+	if o == nil || o.store == nil || issueNum <= 0 {
+		return
+	}
+	if len(hist.Attempts) > maxStoredRejectedPRAttempts {
+		hist.Attempts = hist.Attempts[len(hist.Attempts)-maxStoredRejectedPRAttempts:]
+	}
+	raw, err := json.Marshal(hist)
+	if err != nil {
+		return
+	}
+	_ = o.store.SetRuntimeValue(ctx, issueRejectedHistoryKey(repoSlug, issueNum), string(raw))
+}
+
+func (o *Orchestrator) clearIssueRejectedHistory(ctx context.Context, repoSlug string, issueNum int) {
+	if o == nil || o.store == nil || issueNum <= 0 {
+		return
+	}
+	_ = o.store.SetRuntimeValue(ctx, issueRejectedHistoryKey(repoSlug, issueNum), "")
+}
+
+func (o *Orchestrator) recordIssueAttemptFailure(ctx context.Context, repoSlug string, issueNum int, ref, source, summary, feedback string) issueRejectedHistory {
+	hist := o.loadIssueRejectedHistory(ctx, repoSlug, issueNum)
+	trimmedRef := strings.TrimSpace(ref)
+	dup := false
+	if trimmedRef != "" {
+		for _, a := range hist.Attempts {
+			if strings.EqualFold(strings.TrimSpace(a.PRURL), trimmedRef) {
+				dup = true
+				break
+			}
+		}
+	}
+	if !dup {
+		hist.Attempts = append(hist.Attempts, rejectedPRAttempt{
+			PRURL:    trimmedRef,
+			ClosedAt: time.Now().UTC().Format(time.RFC3339),
+			Source:   source,
+			Summary:  truncateRunes(strings.TrimSpace(summary), 500),
+			Feedback: truncateRunes(strings.TrimSpace(feedback), 3000),
+		})
+	}
+	switch source {
+	case "automated_review":
+		if hist.AutoRetriesUsed >= maxGitHubIssueAutoRetries {
+			hist.AutoDispatchHeld = true
+		}
+	default:
+		// Manual close, 7-day stale close, or worker-incomplete failures hold auto-dispatch
+		// until a human explicitly re-applies the trigger label.
+		hist.AutoDispatchHeld = true
+	}
+	o.saveIssueRejectedHistory(ctx, repoSlug, issueNum, hist)
+	return hist
+}
+
+func formatPRReviewFeedbackForRetry(review PRDiffReviewResult) string {
+	var b strings.Builder
+	if s := strings.TrimSpace(review.Summary); s != "" {
+		b.WriteString("Summary: ")
+		b.WriteString(s)
+		b.WriteByte('\n')
+	}
+	for _, r := range review.Reviews {
+		if strings.EqualFold(strings.TrimSpace(r.Verdict), "approve") {
+			continue
+		}
+		fmt.Fprintf(&b, "- %s (%s, %.2f): %s\n", strings.TrimSpace(r.Persona), strings.TrimSpace(r.Verdict), r.Score, strings.TrimSpace(r.Findings))
+		if fix := strings.TrimSpace(r.FixSuggestions); fix != "" {
+			fmt.Fprintf(&b, "  Required Fix: %s\n", fix)
+		}
+	}
+	if fi := strings.TrimSpace(review.FixInstructions); fi != "" && !strings.Contains(b.String(), fi) {
+		b.WriteString("Fix Instructions: ")
+		b.WriteString(fi)
+		b.WriteByte('\n')
+	}
+	return truncateRunes(strings.TrimSpace(b.String()), 3000)
+}
+
+func formatPriorRejectedAttemptsSection(stored []rejectedPRAttempt, comments []builder.PRComment) string {
+	attempts := append([]rejectedPRAttempt(nil), stored...)
+	seen := make(map[string]struct{}, len(attempts))
+	for _, a := range attempts {
+		if ref := strings.ToLower(strings.TrimSpace(a.PRURL)); ref != "" {
+			seen[ref] = struct{}{}
+		}
+	}
+	// Backfill from existing GhostTeam issue status comments if any prior rejections happened
+	// before SQLite rejected-PR tracking existed.
+	for _, c := range comments {
+		if !isOwnIssueStatusComment(c) {
+			continue
+		}
+		body := strings.TrimSpace(strings.ReplaceAll(c.Body, githubIssueBotStatusMarker, ""))
+		if !strings.HasPrefix(body, "Closed pull request ") {
+			continue
+		}
+		firstLine := body
+		if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {
+			firstLine = firstLine[:nl]
+		}
+		fields := strings.Fields(firstLine)
+		prRef := ""
+		if len(fields) >= 4 {
+			prRef = strings.TrimSpace(fields[3])
+		}
+		if prRef != "" {
+			key := strings.ToLower(prRef)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+		}
+		attempts = append(attempts, rejectedPRAttempt{
+			PRURL:   prRef,
+			Source:  "automated_review",
+			Summary: truncateRunes(strings.TrimSpace(firstLine), 500),
+		})
+	}
+	if len(attempts) == 0 {
+		return ""
+	}
+	if len(attempts) > maxStoredRejectedPRAttempts {
+		attempts = attempts[len(attempts)-maxStoredRejectedPRAttempts:]
+	}
+	var b strings.Builder
+	b.WriteString("Previous Rejected PR Attempts (CRITICAL: read every prior veto and required fix below; do NOT repeat these mistakes):\n")
+	for i, a := range attempts {
+		header := fmt.Sprintf("- Attempt %d", i+1)
+		if a.PRURL != "" {
+			header += " (" + a.PRURL
+			if a.Source != "" {
+				header += ", " + a.Source
+			}
+			header += ")"
+		} else if a.Source != "" {
+			header += " (" + a.Source + ")"
+		}
+		b.WriteString(header)
+		b.WriteString(":\n")
+		detail := strings.TrimSpace(a.Feedback)
+		if detail == "" {
+			detail = strings.TrimSpace(a.Summary)
+		}
+		if detail != "" {
+			for _, line := range strings.Split(truncateRunes(detail, 1800), "\n") {
+				if trimmed := strings.TrimSpace(line); trimmed != "" {
+					b.WriteString("  ")
+					b.WriteString(trimmed)
+					b.WriteByte('\n')
+				}
+			}
+		}
+	}
+	return truncateRunes(strings.TrimSpace(b.String()), 5000) + "\n"
+}
+
 // releaseLinkedIssuesOnPRClosedWithoutMerge removes stale in-progress labels from linked open issues
-// when an associated PR is closed without merging (either agent-rejected or closed manually).
-// When postComment is true, it posts one deduplicated explanation comment telling the human how to retry.
-func (o *Orchestrator) releaseLinkedIssuesOnPRClosedWithoutMerge(ctx context.Context, owner, repoName, prURL string, trackedIssues []int, prBody, reason string, postComment bool) {
+// when an associated PR is closed without merging (either agent-rejected or closed manually),
+// records the rejection details for retry prompts, and stops infinite auto-dispatch loops once the
+// per-issue automatic retry cap is reached.
+func (o *Orchestrator) releaseLinkedIssuesOnPRClosedWithoutMerge(ctx context.Context, owner, repoName, prURL string, trackedIssues []int, prBody, reason, feedback, closeSource string, postComment bool) {
 	gh := o.issueGitHub()
 	if gh == nil {
 		return
@@ -1264,11 +1480,20 @@ func (o *Orchestrator) releaseLinkedIssuesOnPRClosedWithoutMerge(ctx context.Con
 	if cleanReason == "" {
 		cleanReason = "pull request was closed by automated review"
 	}
+	if strings.TrimSpace(closeSource) == "" {
+		if postComment {
+			closeSource = "automated_review"
+		} else {
+			closeSource = "manual_close"
+		}
+	}
 	for _, num := range allIssues {
 		if err := gh.RemoveIssueLabel(ctx, owner, repoName, num, defaultGitHubIssueInProgLabel); err != nil {
 			o.log.Warn("failed removing in-progress label after unmerged PR close", "repo", repoSlug, "issue", num, "err", err)
 		}
-		// Clear short dispatch cooldown so re-applying the trigger label works immediately.
+		hist := o.recordIssueAttemptFailure(ctx, repoSlug, num, prURL, closeSource, cleanReason, feedback)
+		// Clear short dispatch cooldown so either the bounded auto-retry (with feedback) or
+		// an explicit human trigger-label retry runs cleanly.
 		cooldownKey := fmt.Sprintf("%s%s#%d", githubIssueDispatchedPrefix, strings.ToLower(repoSlug), num)
 		_ = o.store.SetRuntimeValue(ctx, cooldownKey, "")
 		if !postComment {
@@ -1278,9 +1503,15 @@ func (o *Orchestrator) releaseLinkedIssuesOnPRClosedWithoutMerge(ctx context.Con
 		if seen, exists, _ := o.store.GetRuntimeValue(ctx, dedupKey); exists && seen != "" {
 			continue
 		}
+		retryNote := fmt.Sprintf("Removed `%s` so this issue is not stuck. Add any guidance and re-apply `%s` when ready to retry.", defaultGitHubIssueInProgLabel, triggerLabel)
+		if hist.AutoDispatchHeld {
+			retryNote = fmt.Sprintf("Removed `%s` and paused automatic retries after %d rejected attempt(s). Add guidance and explicitly apply `%s` when ready to retry.", defaultGitHubIssueInProgLabel, len(hist.Attempts), triggerLabel)
+		} else if o.githubIssueAutoDispatchAll() {
+			retryNote = fmt.Sprintf("Removed `%s` so GhostTeam can run 1 automatic retry with the review feedback above; further retries require explicitly applying `%s`.", defaultGitHubIssueInProgLabel, triggerLabel)
+		}
 		body := fmt.Sprintf(
-			"Closed pull request %s during automated review: %s\n\nRemoved `%s` so this issue is not stuck. Add any guidance and re-apply `%s` when ready to retry.\n\n%s",
-			strings.TrimSpace(prURL), truncateRunes(cleanReason, 280), defaultGitHubIssueInProgLabel, triggerLabel, githubIssueBotStatusMarker,
+			"Closed pull request %s during automated review: %s\n\n%s\n\n%s",
+			strings.TrimSpace(prURL), truncateRunes(cleanReason, 280), retryNote, githubIssueBotStatusMarker,
 		)
 		if err := gh.PostIssueComment(ctx, owner, repoName, num, body); err != nil {
 			o.log.Warn("failed posting rejected-PR comment on github issue", "repo", repoSlug, "issue", num, "err", err)
