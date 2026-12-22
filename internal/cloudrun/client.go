@@ -403,19 +403,20 @@ func validateVideoKeyframesPayload(payloadJSON string) error {
 	if err := ValidateMediaURL(p.VideoURL); err != nil {
 		return err
 	}
-	if p.OutputGCSPrefix != "" {
-		trimmed := strings.TrimSpace(p.OutputGCSPrefix)
-		if !strings.HasPrefix(trimmed, "gs://") {
-			return errors.New("output_gcs_prefix must start with gs://")
-		}
-		rest := strings.TrimPrefix(trimmed, "gs://")
-		parts := strings.SplitN(rest, "/", 2)
-		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
-			return errors.New("output_gcs_prefix must include bucket and prefix")
-		}
-		if strings.Contains(trimmed, "..") {
-			return errors.New("output_gcs_prefix must not contain path traversal")
-		}
+	trimmed := strings.TrimSpace(p.OutputGCSPrefix)
+	if trimmed == "" {
+		return errors.New("output_gcs_prefix is required")
+	}
+	if !strings.HasPrefix(trimmed, "gs://") {
+		return errors.New("output_gcs_prefix must start with gs://")
+	}
+	rest := strings.TrimPrefix(trimmed, "gs://")
+	parts := strings.SplitN(rest, "/", 2)
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+		return errors.New("output_gcs_prefix must include bucket and prefix")
+	}
+	if strings.Contains(trimmed, "..") {
+		return errors.New("output_gcs_prefix must not contain path traversal")
 	}
 	if p.MaxKeyframes < 0 || p.MaxKeyframes > 24 {
 		return fmt.Errorf("max_keyframes %d out of range [0, 24]", p.MaxKeyframes)

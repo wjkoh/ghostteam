@@ -162,4 +162,54 @@ func TestHandleRecallWebhookVideoKeyframesIdempotentAndFallback(t *testing.T) {
 	if len(synthFail.lastReq.Keyframes) != 0 {
 		t.Fatalf("expected 0 keyframes on fallback, got %d", len(synthFail.lastReq.Keyframes))
 	}
+
+	// 3) Rejects keyframes whose GCSURI is outside the bot's outputPrefix, and emits visual addendum on out-of-order video_mixed.done.
+	crPrefix := &fakeVideoKeyframesCloudRun{
+		bucket: "test-media-bucket",
+		resultJSON: []byte(`{
+			"status":"ok",
+			"frames":[
+				{"gcs_uri":"gs://test-media-bucket/media/keyframes/bot_3_ooo/kf_001.jpg","timestamp_sec":10.0,"label":"00:10"},
+				{"gcs_uri":"gs://evil-bucket/media/keyframes/bot_3_ooo/kf_002.jpg","timestamp_sec":20.0,"label":"00:20"},
+				{"gcs_uri":"gs://test-media-bucket/media/keyframes/other_bot/kf_003.jpg","timestamp_sec":30.0,"label":"00:30"}
+			]
+		}`),
+	}
+	synthOOO := &captureKeyframesSynth{}
+	orchOOO := New(Dependencies{
+		Store:       st,
+		Whitelist:   wl,
+		Telegram:    tg,
+		Synthesizer: synthOOO,
+		CloudRun:    crPrefix,
+	})
+	// First: transcript.done arrives and triggers initial recap (setting NotifiedAt).
+	if err := orchOOO.HandleRecallWebhook(ctx, recall.WebhookEvent{
+		Event:      "transcript.done",
+		BotID:      "bot_3_ooo",
+		Transcript: "Alice: Transcript arrived before video.",
+	}); err != nil {
+		t.Fatalf("HandleRecallWebhook transcript.done: %v", err)
+	}
+	if synthOOO.calls != 1 {
+		t.Fatalf("expected 1 SummarizeMeeting call on transcript.done, got %d", synthOOO.calls)
+	}
+	// Second: video_mixed.done arrives later; extracts only the 1 pinned keyframe and sends addendum.
+	if err := orchOOO.HandleRecallWebhook(ctx, recall.WebhookEvent{
+		Event:    "video_mixed.done",
+		BotID:    "bot_3_ooo",
+		VideoURL: "https://cdn.example.com/recordings/bot_3.mp4",
+	}); err != nil {
+		t.Fatalf("HandleRecallWebhook video_mixed.done: %v", err)
+	}
+	art3, err := st.GetMeetingArtifact(ctx, "bot_3_ooo")
+	if err != nil {
+		t.Fatalf("GetMeetingArtifact bot_3_ooo: %v", err)
+	}
+	if len(art3.Keyframes) != 1 {
+		t.Fatalf("expected exactly 1 pinned keyframe (filtering out other bucket/bot URIs), got %d: %+v", len(art3.Keyframes), art3.Keyframes)
+	}
+	if art3.Keyframes[0].GCSURI != "gs://test-media-bucket/media/keyframes/bot_3_ooo/kf_001.jpg" {
+		t.Fatalf("unexpected keyframe URI: %q", art3.Keyframes[0].GCSURI)
+	}
 }

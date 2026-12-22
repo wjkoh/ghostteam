@@ -268,15 +268,26 @@ print(json.dumps(selected))
 PY
 )
 
+    manifest_tsv=$(python3 - "$manifest_json" <<'PY'
+import json, sys
+for item in json.loads(sys.argv[1]):
+    print(f"{item['file']}\t{item['name']}\t{item['timestamp_sec']}\t{item['label']}")
+PY
+)
+
     uploaded_frames="[]"
     while IFS=$'\t' read -r fpath fname ts label; do
       [[ -z "$fpath" ]] && continue
       dest_uri="${out_gcs_prefix%/}/${fname}"
       upload_gcs "$fpath" "$dest_uri" "image/jpeg"
-      uploaded_frames=$(python3 -c 'import json,sys; arr=json.loads(sys.argv[1]); arr.append({"gcs_uri": sys.argv[2], "timestamp_sec": float(sys.argv[3]), "label": sys.argv[4]}); print(json.dumps(arr))' "$uploaded_frames" "$dest_uri" "$ts" "$label")
-    done < <(python3 -c 'import json,sys
-for item in json.loads(sys.argv[1]):
-    print(f"{item[\"file\"]}\t{item[\"name\"]}\t{item[\"timestamp_sec\"]}\t{item[\"label\"]}")' "$manifest_json")
+      uploaded_frames=$(python3 - "$uploaded_frames" "$dest_uri" "$ts" "$label" <<'PY'
+import json, sys
+arr = json.loads(sys.argv[1])
+arr.append({"gcs_uri": sys.argv[2], "timestamp_sec": float(sys.argv[3]), "label": sys.argv[4]})
+print(json.dumps(arr))
+PY
+)
+    done <<< "$manifest_tsv"
 
     python3 - "$TASK_ID" "$out_gcs_prefix" "$uploaded_frames" <<'PY' >"$RESULT_FILE"
 import json, sys

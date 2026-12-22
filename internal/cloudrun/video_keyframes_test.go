@@ -4,6 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -82,6 +85,18 @@ func TestDispatchVideoKeyframesValidationAndSuccess(t *testing.T) {
 		t.Fatalf("expected zero HTTP calls when payload validation fails")
 	}
 
+	// Rejects empty output_gcs_prefix before making any HTTP call.
+	if _, err := cli.DispatchJob(context.Background(), JobRequest{
+		TaskID:      "vkf_empty_prefix",
+		Kind:        "video_keyframes",
+		PayloadJSON: `{"video_url":"https://cdn.example.com/meeting.mp4","output_gcs_prefix":""}`,
+	}); err == nil {
+		t.Fatalf("expected error for empty output_gcs_prefix")
+	}
+	if called {
+		t.Fatalf("expected zero HTTP calls when output_gcs_prefix is empty")
+	}
+
 	// Dispatches valid video_keyframes job.
 	exec, err := cli.DispatchJob(context.Background(), JobRequest{
 		TaskID:      "vkf_ok",
@@ -93,5 +108,53 @@ func TestDispatchVideoKeyframesValidationAndSuccess(t *testing.T) {
 	}
 	if !called || !strings.Contains(exec.Name, "exec-1") {
 		t.Fatalf("unexpected execution: called=%v exec=%+v", called, exec)
+	}
+}
+
+func TestWorkerEntrypointVideoKeyframesSyntax(t *testing.T) {
+	scriptPath := filepath.Join("..", "..", "deploy", "worker", "entrypoint.sh")
+	raw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read entrypoint.sh: %v", err)
+	}
+	if _, err := exec.LookPath("bash"); err == nil {
+		out, err := exec.Command("bash", "-n", scriptPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("bash -n entrypoint.sh failed: %v\n%s", err, string(out))
+		}
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	// Compile every <<'PY' ... PY heredoc block in entrypoint.sh.
+	lines := strings.Split(string(raw), "\n")
+	var block []string
+	inBlock := false
+	blockCount := 0
+	for _, line := range lines {
+		if !inBlock && strings.Contains(line, "<<'PY'") {
+			inBlock = true
+			block = block[:0]
+			continue
+		}
+		if inBlock && strings.TrimSpace(line) == "PY" {
+			inBlock = false
+			blockCount++
+			tmpPy := filepath.Join(t.TempDir(), "block.py")
+			if err := os.WriteFile(tmpPy, []byte(strings.Join(block, "\n")+"\n"), 0o600); err != nil {
+				t.Fatalf("write temp python block: %v", err)
+			}
+			out, err := exec.Command("python3", "-m", "py_compile", tmpPy).CombinedOutput()
+			if err != nil {
+				t.Fatalf("python3 py_compile failed on heredoc #%d: %v\n%s", blockCount, err, string(out))
+			}
+			continue
+		}
+		if inBlock {
+			block = append(block, line)
+		}
+	}
+	if blockCount == 0 {
+		t.Fatalf("expected at least one <<'PY' heredoc block in entrypoint.sh")
 	}
 }
