@@ -142,6 +142,88 @@ NODEEOF
     python3 /usr/local/bin/agent_runner.py "$RESULT_FILE"
     ;;
 
+  video_keyframes)
+    VIDEO_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.video_url // empty')
+    OUTPUT_GCS_PREFIX=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.output_gcs_prefix // empty')
+    MAX_KEYFRAMES=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.max_keyframes // 12')
+    SCENE_THRESHOLD=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.scene_threshold // 0.25')
+    if [[ -z "$VIDEO_URL" || ! "$VIDEO_URL" =~ ^https:// ]]; then
+      echo "video_keyframes requires an https:// video_url" >&2
+      exit 2
+    fi
+    if [[ -z "$OUTPUT_GCS_PREFIX" || ! "$OUTPUT_GCS_PREFIX" =~ ^gs:// ]]; then
+      echo "video_keyframes requires a gs:// output_gcs_prefix" >&2
+      exit 2
+    fi
+    if ! [[ "$MAX_KEYFRAMES" =~ ^[0-9]+$ ]] || (( MAX_KEYFRAMES < 1 )); then
+      MAX_KEYFRAMES=12
+    elif (( MAX_KEYFRAMES > 24 )); then
+      MAX_KEYFRAMES=24
+    fi
+    OUTPUT_GCS_PREFIX="${OUTPUT_GCS_PREFIX%/}"
+    INPUT_MP4="$TMPDIR/input.mp4"
+    # Strict size (500 MiB) and time (180s) ceiling; ephemeral file removed on container exit.
+    curl -fsSL --max-time 180 --max-filesize 524288000 -o "$INPUT_MP4" "$VIDEO_URL"
+
+    FRAMES_DIR="$TMPDIR/frames"
+    mkdir -p "$FRAMES_DIR"
+    SHOWINFO_LOG="$TMPDIR/showinfo.log"
+    ffmpeg -hide_banner -loglevel info -i "$INPUT_MP4" \
+      -vf "select='gt(scene,${SCENE_THRESHOLD})',scale='min(1280,iw)':-2,showinfo" \
+      -vsync vfr -q:v 4 "$FRAMES_DIR/scene_%04d.jpg" 2>"$SHOWINFO_LOG" || true
+
+    mapfile -t SCENE_FILES < <(find "$FRAMES_DIR" -maxdepth 1 -name 'scene_*.jpg' | sort)
+    mapfile -t SCENE_TS < <(grep -oE 'pts_time:[0-9]+(\.[0-9]+)?' "$SHOWINFO_LOG" | sed 's/pts_time://' || true)
+
+    SELECTED_FILES=()
+    SELECTED_TS=()
+    if (( ${#SCENE_FILES[@]} < 3 )); then
+      # Fallback: extract evenly spaced frames across the recording duration.
+      rm -f "$FRAMES_DIR"/scene_*.jpg
+      DUR=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$INPUT_MP4" 2>/dev/null || echo "60")
+      TARGET_N="$MAX_KEYFRAMES"
+      if (( TARGET_N > 6 )); then
+        TARGET_N=6
+      fi
+      FPS_EXPR=$(awk -v d="$DUR" -v n="$TARGET_N" 'BEGIN { if (d <= 0) d = 60; printf "%.6f", n / d }')
+      ffmpeg -hide_banner -loglevel info -i "$INPUT_MP4" \
+        -vf "fps=${FPS_EXPR},scale='min(1280,iw)':-2,showinfo" \
+        -frames:v "$TARGET_N" -q:v 4 "$FRAMES_DIR/even_%04d.jpg" 2>"$SHOWINFO_LOG" || true
+      mapfile -t SELECTED_FILES < <(find "$FRAMES_DIR" -maxdepth 1 -name 'even_*.jpg' | sort)
+      mapfile -t SELECTED_TS < <(grep -oE 'pts_time:[0-9]+(\.[0-9]+)?' "$SHOWINFO_LOG" | sed 's/pts_time://' || true)
+    elif (( ${#SCENE_FILES[@]} > MAX_KEYFRAMES )); then
+      # Downsample evenly to stay bounded at <= MAX_KEYFRAMES.
+      TOTAL=${#SCENE_FILES[@]}
+      for (( i=0; i<MAX_KEYFRAMES; i++ )); do
+        IDX=$(( i * (TOTAL - 1) / (MAX_KEYFRAMES - 1) ))
+        SELECTED_FILES+=("${SCENE_FILES[$IDX]}")
+        SELECTED_TS+=("${SCENE_TS[$IDX]:-0}")
+      done
+    else
+      SELECTED_FILES=("${SCENE_FILES[@]}")
+      SELECTED_TS=("${SCENE_TS[@]}")
+    fi
+
+    FRAMES_JSON="[]"
+    for (( i=0; i<${#SELECTED_FILES[@]}; i++ )); do
+      FPATH="${SELECTED_FILES[$i]}"
+      TS="${SELECTED_TS[$i]:-0}"
+      LABEL=$(printf "frame_%03d" $((i + 1)))
+      GCS_URI="${OUTPUT_GCS_PREFIX}/${LABEL}.jpg"
+      upload_gcs "$FPATH" "$GCS_URI" "image/jpeg"
+      FRAMES_JSON=$(echo "$FRAMES_JSON" | jq -c \
+        --arg uri "$GCS_URI" \
+        --argjson ts "${TS:-0}" \
+        --arg lbl "$LABEL" \
+        '. + [{gcs_uri: $uri, timestamp_sec: $ts, label: $lbl}]')
+    done
+
+    jq -nc \
+      --arg tid "$TASK_ID" \
+      --argjson frames "$FRAMES_JSON" \
+      '{status: "ok", task_id: $tid, kind: "video_keyframes", frames: $frames}' > "$RESULT_FILE"
+    ;;
+
   *)
     echo "unsupported TASK_KIND: $TASK_KIND" >&2
     exit 2

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -138,6 +139,46 @@ func (c *Client) SetTokenSource(ts TokenSource) {
 	}
 }
 
+// ValidateVideoURL rejects non-HTTPS, empty, localhost, internal, or private/loopback IP URLs fail-closed.
+func ValidateVideoURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return errors.New("video_url is required")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return errors.New("video_url must be a valid https:// URL")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".local") {
+		return fmt.Errorf("video_url host %q is not allowed", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return fmt.Errorf("video_url IP %q is not allowed", host)
+		}
+	}
+	return nil
+}
+
+func validateVideoKeyframesPayload(payloadJSON string) error {
+	var p struct {
+		VideoURL        string `json:"video_url"`
+		OutputGCSPrefix string `json:"output_gcs_prefix"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+		return fmt.Errorf("invalid json payload: %w", err)
+	}
+	if err := ValidateVideoURL(p.VideoURL); err != nil {
+		return err
+	}
+	prefix := strings.TrimSpace(p.OutputGCSPrefix)
+	if prefix != "" && !strings.HasPrefix(prefix, "gs://") {
+		return errors.New("output_gcs_prefix must start with gs://")
+	}
+	return nil
+}
+
 // ResultBucket returns the configured GCS bucket name used for worker outputs.
 func (c *Client) ResultBucket() string {
 	return c.cfg.normalized().ResultBucket
@@ -151,7 +192,7 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	switch kind {
-	case "ping", "audio_slice", "web_snapshot", "agent_task":
+	case "ping", "audio_slice", "web_snapshot", "agent_task", "video_keyframes":
 	default:
 		return Execution{}, fmt.Errorf("%w: unsupported kind %q", ErrInvalidTask, req.Kind)
 	}
@@ -162,6 +203,11 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	payloadJSON := strings.TrimSpace(req.PayloadJSON)
 	if payloadJSON == "" {
 		payloadJSON = "{}"
+	}
+	if kind == "video_keyframes" {
+		if err := validateVideoKeyframesPayload(payloadJSON); err != nil {
+			return Execution{}, fmt.Errorf("%w: %v", ErrInvalidTask, err)
+		}
 	}
 	resultURI := strings.TrimSpace(req.ResultGCSURI)
 	if resultURI == "" && cfg.ResultBucket != "" {

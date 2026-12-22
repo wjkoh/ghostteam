@@ -76,6 +76,7 @@ type MeetingSummaryRequest struct {
 	AudioSaved   bool
 	AudioBytes   int64
 	GhostbookURL string
+	Keyframes    []store.MeetingKeyframe
 }
 
 type MeetingAudioRequest struct {

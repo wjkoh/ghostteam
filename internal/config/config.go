@@ -80,6 +80,8 @@ type Whitelist struct {
 	PRCoAuthor                           string               `json:"pr_co_author,omitempty"`
 	PRReviewers                          []string             `json:"pr_reviewers,omitempty"`
 	PRGeminiCodeAssist                   bool                 `json:"pr_gemini_code_assist,omitempty"`
+	EnableMeetingVideoScreenshots        bool                 `json:"enable_meeting_video_screenshots,omitempty"`
+	MaxMeetingVideoKeyframes             int                  `json:"max_meeting_video_keyframes,omitempty"`
 	DomainInvariants                     []DomainInvariant    `json:"domain_invariants,omitempty"`
 	SilentGroupChats                     []SilentGroupChat    `json:"silent_group_chats"`
 	ApprovalGatedGroups                  []GroupChat          `json:"approval_gated_groups,omitempty"`
@@ -250,6 +252,12 @@ func (w *Whitelist) Validate() error {
 	case EditorialGateOff, EditorialGateShadow, EditorialGateEnforce:
 	default:
 		return fmt.Errorf("whitelist: invalid editorial_persona_gate_mode %q", w.EditorialPersonaGateMode)
+	}
+	if w.MaxMeetingVideoKeyframes <= 0 {
+		w.MaxMeetingVideoKeyframes = 12
+	}
+	if w.MaxMeetingVideoKeyframes > 24 {
+		w.MaxMeetingVideoKeyframes = 24
 	}
 
 	w.allowedDomainsIndex = make(map[string]struct{}, len(w.AllowedEmailDomains))

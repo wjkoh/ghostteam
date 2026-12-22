@@ -395,6 +395,42 @@ func (c *Client) UploadMediaToGeminiFiles(ctx context.Context, displayName, mime
 	return uri, nil
 }
 
+// FilePart represents a labeled GCS/Gemini fileData part attached to a multimodal prompt.
+type FilePart struct {
+	Label    string
+	MimeType string
+	FileURI  string
+}
+
+func (c *Client) generateWithFileParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	userPrompt string,
+	fileParts []FilePart,
+	jsonMode bool,
+) (string, error) {
+	parts := []map[string]any{{"text": userPrompt}}
+	for _, fp := range fileParts {
+		uri := strings.TrimSpace(fp.FileURI)
+		mime := strings.TrimSpace(fp.MimeType)
+		if uri == "" || mime == "" {
+			continue
+		}
+		if lbl := strings.TrimSpace(fp.Label); lbl != "" {
+			parts = append(parts, map[string]any{"text": lbl})
+		}
+		parts = append(parts, map[string]any{
+			"fileData": map[string]any{
+				"mimeType": mime,
+				"fileUri":  uri,
+			},
+		})
+	}
+	return c.generateWithParts(ctx, model, thinkingLevel, systemPrompt, parts, jsonMode)
+}
+
 func (c *Client) generateWithMedia(
 	ctx context.Context,
 	model string,
@@ -406,15 +442,6 @@ func (c *Client) generateWithMedia(
 	fileURI string,
 	jsonMode bool,
 ) (string, error) {
-	cfg := c.cfg.Normalized()
-	if !cfg.Enabled() {
-		return "", ErrNotConfigured
-	}
-	model = strings.TrimSpace(model)
-	if model == "" {
-		model = cfg.NeonModel
-	}
-
 	parts := []map[string]any{{"text": userPrompt}}
 	if strings.TrimSpace(mediaMime) != "" {
 		if strings.TrimSpace(fileURI) != "" {
@@ -432,6 +459,25 @@ func (c *Client) generateWithMedia(
 				},
 			})
 		}
+	}
+	return c.generateWithParts(ctx, model, thinkingLevel, systemPrompt, parts, jsonMode)
+}
+
+func (c *Client) generateWithParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	parts []map[string]any,
+	jsonMode bool,
+) (string, error) {
+	cfg := c.cfg.Normalized()
+	if !cfg.Enabled() {
+		return "", ErrNotConfigured
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		model = cfg.NeonModel
 	}
 
 	genCfg := map[string]any{}
