@@ -39,7 +39,7 @@ When paired over MCP, GhostTeam observes meetings, group discussions, and GitHub
 - **Zero-CGO Single Binary:** Compiles to one static Go binary using `modernc.org/sqlite` in WAL mode with zero external runtime dependencies and runs cleanly inside a 512 MiB memory ceiling.
 - **Fail-Closed Policy Engine:** Routes every outbound Telegram message, email, webhook, and GitHub write through `internal/policy.Engine` and visibility guards. Silent observer groups, `never_dm_observer_only` users, daily rate caps, snooze windows, per-user meeting ACLs, and `/pause` hold deterministically at the server layer.
 - **Blind Multi-Persona Reviews:** Gates GhostBook updates through two blind editorial auditors and autonomous pull requests through three blind code reviewers with deterministic Go quorum aggregation, hard-veto safety, and per-persona spend telemetry.
-- **Standards-Native MCP and A2A v1.0:** Serves a scoped, data-only Streamable HTTP `/mcp` endpoint for private meeting export and approvals alongside an official A2A v1.0 `/a2a` endpoint with per-user isolated task storage.
+- **Standards-Native MCP, A2A v1.0, and A2UI v0.9:** Serves a scoped, data-only Streamable HTTP `/mcp` endpoint for private meeting export and approvals alongside an official A2A v1.0 `/a2a` endpoint with per-user isolated task storage and an optional A2UI v0.9 Basic Catalog extension for interactive dev task and approval cards.
 - **Configurable Domain Invariants:** Lets teams declare their own architectural, security, or operational guardrails in `whitelist.json` under `domain_invariants` with zero domain rules hardcoded in Go.
 - **Cloud-Agnostic Secret Contract:** Resolves every secret from direct environment variables, `<KEY>_FILE` secret mounts, or `$CREDENTIALS_DIRECTORY/<KEY>`, and enforces a fail-closed `.git/hooks/pre-push` secret and deny-list scanner inside coding workers.
 
@@ -137,6 +137,7 @@ task build:linux
 - [docs/DESIGN.md](docs/DESIGN.md) for system architecture and policy invariants.
 - [docs/PERSONA_FOUNDATION_DESIGN.md](docs/PERSONA_FOUNDATION_DESIGN.md) for blind multi-persona review design.
 - [docs/PERSONAL_TEAM_AUDIO_SEPARATION_DESIGN.md](docs/PERSONAL_TEAM_AUDIO_SEPARATION_DESIGN.md) for per-user audio privacy and MCP export isolation.
+- [docs/A2UI_EXTENSION_DESIGN.md](docs/A2UI_EXTENSION_DESIGN.md) for the optional A2UI v0.9 extension over `/a2a`.
 - [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and PR verification gates.
 - [SECURITY.md](SECURITY.md) for security boundaries and vulnerability reporting.
 - [LICENSE](LICENSE) for Apache 2.0 terms.

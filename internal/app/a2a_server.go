@@ -14,6 +14,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 
+	"github.com/wjkoh/ghostteam/internal/a2ui"
 	"github.com/wjkoh/ghostteam/internal/cloudrun"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/store"
@@ -42,6 +43,189 @@ func (c a2aCaller) hasAnyScope(needs ...string) bool {
 		}
 	}
 	return false
+}
+
+func (c a2aCaller) hasWriteScope() bool {
+	for _, sc := range c.Scopes {
+		switch strings.ToLower(strings.TrimSpace(sc)) {
+		case "*", "mcp_write", "admin_write", "dev_task":
+			return true
+		}
+	}
+	return false
+}
+
+func ghostTeamA2UIExtension() *a2a.AgentExtension {
+	return &a2a.AgentExtension{
+		URI:         a2ui.ExtensionURI,
+		Description: "Streams optional A2UI v0.9 Basic Catalog surfaces for dev tasks, pending approvals, and opinion reconciliations.",
+		Required:    false,
+		Params: map[string]any{
+			"supportedCatalogIds":   []string{a2ui.BasicCatalogID},
+			"acceptsInlineCatalogs": false,
+		},
+	}
+}
+
+func devTaskViewFromStore(t store.DevTask) a2ui.DevTaskView {
+	return a2ui.DevTaskView{
+		ID:            t.ID,
+		Repo:          t.Repo,
+		Objective:     t.Objective,
+		Status:        t.Status,
+		PRURL:         t.PRURL,
+		Summary:       t.Summary,
+		ExecutionName: t.ExecutionName,
+	}
+}
+
+func approvalViewFromStore(a store.Approval) a2ui.ApprovalView {
+	return a2ui.ApprovalView{
+		ID:             a.ID,
+		Kind:           a.Kind,
+		Status:         a.Status,
+		Body:           a.Body,
+		TargetUserID:   a.TargetUserID,
+		TargetEmail:    a.TargetEmail,
+		TicketID:       a.TicketID,
+		DecisionReason: a.DecisionReason,
+	}
+}
+
+func approvalGroupViews(wl *config.Whitelist) []a2ui.GroupChoiceView {
+	if wl == nil {
+		return nil
+	}
+	groups := wl.ApprovalGroups()
+	out := make([]a2ui.GroupChoiceView, 0, len(groups))
+	for _, g := range groups {
+		out = append(out, a2ui.GroupChoiceView{
+			ChatID:   g.ChatID,
+			Name:     g.Name,
+			Audience: g.Audience,
+		})
+	}
+	return out
+}
+
+func isCallerPilotAdmin(wl *config.Whitelist, userID int64) bool {
+	if wl == nil || userID <= 0 {
+		return false
+	}
+	u, ok := wl.LookupUser(userID)
+	return ok && u.Tier == config.TierPilotAdmin
+}
+
+func extractA2UIClientAction(msg *a2a.Message) (*a2ui.ClientAction, bool) {
+	if msg == nil {
+		return nil, false
+	}
+	for _, p := range msg.Parts {
+		if p == nil || p.Data() == nil {
+			continue
+		}
+		if act, ok := a2ui.ParseClientAction(p.Data()); ok {
+			return act, true
+		}
+	}
+	return nil, false
+}
+
+func requestedExtensionURIs(ctx context.Context, execCtx *a2asrv.ExecutorContext) []string {
+	var uris []string
+	if exts, ok := a2asrv.ExtensionsFrom(ctx); ok && exts != nil {
+		uris = append(uris, exts.RequestedURIs()...)
+	}
+	if execCtx != nil && execCtx.ServiceParams != nil {
+		if vals, ok := execCtx.ServiceParams.Get(a2a.SvcParamExtensions); ok {
+			uris = append(uris, vals...)
+		}
+		if vals, ok := execCtx.ServiceParams.Get("X-" + a2a.SvcParamExtensions); ok {
+			uris = append(uris, vals...)
+		}
+	}
+	return uris
+}
+
+func negotiateA2UI(ctx context.Context, execCtx *a2asrv.ExecutorContext, msgMeta map[string]any, forceIfNoConflict bool) bool {
+	reqURIs := requestedExtensionURIs(ctx, execCtx)
+	res := a2ui.Negotiate(reqURIs, msgMeta, execCtx.Metadata)
+	if !res.Active && forceIfNoConflict {
+		// Interactive A2UI action messages imply A2UI support unless the client explicitly
+		// declared incompatible supportedCatalogIds.
+		res = a2ui.Negotiate([]string{a2ui.ExtensionURI}, msgMeta, execCtx.Metadata)
+	}
+	if res.Active {
+		if exts, ok := a2asrv.ExtensionsFrom(ctx); ok && exts != nil {
+			exts.Activate(ghostTeamA2UIExtension())
+		}
+	}
+	return res.Active
+}
+
+func buildArtifactParts(summary string, rawPayload any, uiMsgs []a2ui.ServerMessage) []*a2a.Part {
+	parts := []*a2a.Part{a2a.NewTextPart(summary)}
+	if rawPayload != nil {
+		parts = append(parts, a2a.NewDataPart(toPlainJSONValue(rawPayload)))
+	}
+	for _, m := range uiMsgs {
+		plain, err := a2ui.ToPlainJSON(m)
+		if err != nil {
+			continue
+		}
+		p := a2a.NewDataPart(plain)
+		p.MediaType = a2ui.MimeType
+		parts = append(parts, p)
+	}
+	return parts
+}
+
+func actionString(key string, maps ...map[string]any) string {
+	for _, m := range maps {
+		if m == nil {
+			continue
+		}
+		if v, ok := m[key]; ok {
+			if s, okStr := v.(string); okStr {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func actionInt64(key string, maps ...map[string]any) (int64, bool) {
+	for _, m := range maps {
+		if n, ok := int64Arg(m, key); ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func actionStringSlice(key string, maps ...map[string]any) []string {
+	for _, m := range maps {
+		if s := strSliceArg(m, key); len(s) > 0 {
+			return s
+		}
+	}
+	return nil
+}
+
+func actionBoolDefault(key string, def bool, maps ...map[string]any) bool {
+	for _, m := range maps {
+		if m == nil {
+			continue
+		}
+		if raw, ok := m[key]; ok {
+			if b, okBool := raw.(bool); okBool {
+				return b
+			}
+		}
+	}
+	return def
 }
 
 type ghostTeamA2AExecutor struct {
@@ -121,6 +305,24 @@ func (e *ghostTeamA2AExecutor) Execute(ctx context.Context, execCtx *a2asrv.Exec
 		if execCtx.Message != nil {
 			msgMeta = execCtx.Message.Metadata
 		}
+
+		completeWithSurface := func(artifactName, summary string, rawPayload any, uiMsgs []a2ui.ServerMessage) {
+			artEv := a2a.NewArtifactEvent(execCtx, buildArtifactParts(summary, rawPayload, uiMsgs)...)
+			artEv.Artifact.Name = artifactName
+			if !yield(artEv, nil) {
+				return
+			}
+			doneMsg := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(summary))
+			yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, doneMsg), nil)
+		}
+
+		if act, ok := extractA2UIClientAction(execCtx.Message); ok {
+			useA2UI := negotiateA2UI(ctx, execCtx, msgMeta, true)
+			e.executeA2UIAction(ctx, caller, act, msgMeta, execCtx.Metadata, useA2UI, completeWithSurface, failTask)
+			return
+		}
+
+		useA2UI := negotiateA2UI(ctx, execCtx, msgMeta, false)
 		metaStr := lookupMetaString(msgMeta, execCtx.Metadata)
 		text := extractA2AMessageText(execCtx.Message)
 		skill := strings.ToLower(metaStr("skill"))
@@ -129,6 +331,7 @@ func (e *ghostTeamA2AExecutor) Execute(ctx context.Context, execCtx *a2asrv.Exec
 		// Natural command shortcuts for ergonomic `a2a send` CLI usage:
 		//   - "dev <owner/repo> <objective>" -> code_development
 		//   - "status <dev_task_id>" or "tasks" -> caller's dev_tasks lookup
+		//   - "approvals", "list approvals", or "approval <id>" -> pilot_admin Approval Inbox
 		lowerText := strings.ToLower(strings.TrimSpace(text))
 		if skill == "" && repo == "" {
 			switch {
@@ -145,52 +348,30 @@ func (e *ghostTeamA2AExecutor) Execute(ctx context.Context, execCtx *a2asrv.Exec
 					return
 				}
 				fields := strings.Fields(text)
-				var payload any
-				var summary string
 				if len(fields) >= 2 && strings.EqualFold(fields[0], "status") {
-					t, err := e.store.GetDevTask(ctx, strings.TrimSpace(fields[1]))
-					if err != nil || t.OwnerUserID != caller.UserID {
-						failTask("dev task not found")
-						return
-					}
-					payload = t
-					summary = fmt.Sprintf("Task %s (%s): status=%s", t.ID, t.Repo, t.Status)
-					if t.PRURL != "" {
-						summary += "\nPR: " + t.PRURL
-					}
-					if t.Summary != "" {
-						summary += "\n" + t.Summary
-					}
+					e.respondDevTaskDetail(ctx, caller, strings.TrimSpace(fields[1]), useA2UI, completeWithSurface, failTask)
 				} else {
-					tasks, err := e.store.ListDevTasks(ctx, caller.UserID, 10)
-					if err != nil {
-						failTask("failed listing dev tasks: " + err.Error())
-						return
-					}
-					payload = tasks
-					if len(tasks) == 0 {
-						summary = "No dev tasks recorded yet."
-					} else {
-						var b strings.Builder
-						for _, t := range tasks {
-							fmt.Fprintf(&b, "- %s [%s] %s: %s", t.ID, t.Status, t.Repo, t.Objective)
-							if t.PRURL != "" {
-								fmt.Fprintf(&b, " (%s)", t.PRURL)
-							}
-							b.WriteByte('\n')
-						}
-						summary = strings.TrimSpace(b.String())
-					}
+					e.respondDevTaskList(ctx, caller, useA2UI, completeWithSurface, failTask)
 				}
-				artEv := a2a.NewArtifactEvent(execCtx, a2a.NewTextPart(summary), a2a.NewDataPart(toPlainJSONValue(payload)))
-				artEv.Artifact.Name = "dev_tasks"
-				if !yield(artEv, nil) {
-					return
+				return
+			case lowerText == "approvals" || lowerText == "list approvals" || strings.HasPrefix(lowerText, "approval "):
+				fields := strings.Fields(text)
+				if len(fields) >= 2 && strings.EqualFold(fields[0], "approval") {
+					e.respondApprovalDetail(ctx, caller, strings.TrimSpace(fields[1]), useA2UI, completeWithSurface, failTask)
+				} else {
+					e.respondApprovalList(ctx, caller, useA2UI, completeWithSurface, failTask)
 				}
-				doneMsg := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(summary))
-				yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, doneMsg), nil)
 				return
 			}
+		}
+
+		if skill == "approval_inbox" || skill == "approvals" {
+			if aprID := metaStr("approval_id"); aprID != "" {
+				e.respondApprovalDetail(ctx, caller, aprID, useA2UI, completeWithSurface, failTask)
+			} else {
+				e.respondApprovalList(ctx, caller, useA2UI, completeWithSurface, failTask)
+			}
+			return
 		}
 
 		// Skill 1: code_development (autonomous PR worker delegation)
@@ -209,13 +390,11 @@ func (e *ghostTeamA2AExecutor) Execute(ctx context.Context, execCtx *a2asrv.Exec
 				summary += fmt.Sprintf(" Execution: %s.", task.ExecutionName)
 			}
 			summary += fmt.Sprintf("\nCheck progress later with: status %s", task.ID)
-			artEv := a2a.NewArtifactEvent(execCtx, a2a.NewTextPart(summary), a2a.NewDataPart(toPlainJSONValue(task)))
-			artEv.Artifact.Name = "dev_task"
-			if !yield(artEv, nil) {
-				return
+			var uiMsgs []a2ui.ServerMessage
+			if useA2UI {
+				uiMsgs, _ = a2ui.BuildDevTaskDetailSurface(devTaskViewFromStore(task))
 			}
-			doneMsg := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(summary))
-			yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, doneMsg), nil)
+			completeWithSurface("dev_task", summary, task, uiMsgs)
 			return
 		}
 
@@ -247,6 +426,292 @@ func (e *ghostTeamA2AExecutor) Execute(ctx context.Context, execCtx *a2asrv.Exec
 	}
 }
 
+func (e *ghostTeamA2AExecutor) respondDevTaskList(
+	ctx context.Context,
+	caller a2aCaller,
+	useA2UI bool,
+	complete func(artifactName, summary string, rawPayload any, uiMsgs []a2ui.ServerMessage),
+	failTask func(string),
+) {
+	tasks, err := e.store.ListDevTasks(ctx, caller.UserID, 10)
+	if err != nil {
+		failTask("failed listing dev tasks: " + err.Error())
+		return
+	}
+	var summary string
+	if len(tasks) == 0 {
+		summary = "No dev tasks recorded yet."
+	} else {
+		var b strings.Builder
+		for _, t := range tasks {
+			fmt.Fprintf(&b, "- %s [%s] %s: %s", t.ID, t.Status, t.Repo, t.Objective)
+			if t.PRURL != "" {
+				fmt.Fprintf(&b, " (%s)", t.PRURL)
+			}
+			b.WriteByte('\n')
+		}
+		summary = strings.TrimSpace(b.String())
+	}
+	var uiMsgs []a2ui.ServerMessage
+	if useA2UI {
+		views := make([]a2ui.DevTaskView, 0, len(tasks))
+		for _, t := range tasks {
+			views = append(views, devTaskViewFromStore(t))
+		}
+		uiMsgs, _ = a2ui.BuildDevTaskListSurface(views)
+	}
+	complete("dev_tasks", summary, tasks, uiMsgs)
+}
+
+func (e *ghostTeamA2AExecutor) respondDevTaskDetail(
+	ctx context.Context,
+	caller a2aCaller,
+	taskID string,
+	useA2UI bool,
+	complete func(artifactName, summary string, rawPayload any, uiMsgs []a2ui.ServerMessage),
+	failTask func(string),
+) {
+	t, err := e.store.GetDevTask(ctx, strings.TrimSpace(taskID))
+	if err != nil || t.OwnerUserID != caller.UserID {
+		failTask("dev task not found")
+		return
+	}
+	summary := fmt.Sprintf("Task %s (%s): status=%s", t.ID, t.Repo, t.Status)
+	if t.PRURL != "" {
+		summary += "\nPR: " + t.PRURL
+	}
+	if t.Summary != "" {
+		summary += "\n" + t.Summary
+	}
+	var uiMsgs []a2ui.ServerMessage
+	if useA2UI {
+		uiMsgs, _ = a2ui.BuildDevTaskDetailSurface(devTaskViewFromStore(t))
+	}
+	complete("dev_tasks", summary, t, uiMsgs)
+}
+
+func (e *ghostTeamA2AExecutor) respondApprovalList(
+	ctx context.Context,
+	caller a2aCaller,
+	useA2UI bool,
+	complete func(artifactName, summary string, rawPayload any, uiMsgs []a2ui.ServerMessage),
+	failTask func(string),
+) {
+	if !isCallerPilotAdmin(e.wl, caller.UserID) {
+		failTask("forbidden: pilot_admin required")
+		return
+	}
+	aprs, err := e.store.ListApprovals(ctx, "pending", 25)
+	if err != nil {
+		failTask("failed listing pending approvals: " + err.Error())
+		return
+	}
+	var summary string
+	if len(aprs) == 0 {
+		summary = "No pending approvals in the queue."
+	} else {
+		var b strings.Builder
+		for _, a := range aprs {
+			fmt.Fprintf(&b, "- %s [%s]: %s\n", a.ID, a.Kind, strings.TrimSpace(a.Body))
+		}
+		summary = strings.TrimSpace(b.String())
+	}
+	var uiMsgs []a2ui.ServerMessage
+	if useA2UI {
+		views := make([]a2ui.ApprovalView, 0, len(aprs))
+		for _, a := range aprs {
+			views = append(views, approvalViewFromStore(a))
+		}
+		uiMsgs, _ = a2ui.BuildApprovalListSurface(views)
+	}
+	complete("approvals", summary, aprs, uiMsgs)
+}
+
+func (e *ghostTeamA2AExecutor) respondApprovalDetail(
+	ctx context.Context,
+	caller a2aCaller,
+	aprID string,
+	useA2UI bool,
+	complete func(artifactName, summary string, rawPayload any, uiMsgs []a2ui.ServerMessage),
+	failTask func(string),
+) {
+	if !isCallerPilotAdmin(e.wl, caller.UserID) {
+		failTask("forbidden: pilot_admin required")
+		return
+	}
+	aprID = strings.TrimSpace(aprID)
+	if aprID == "" {
+		failTask("approval_id is required")
+		return
+	}
+	apr, err := e.store.GetApproval(ctx, aprID)
+	if err != nil {
+		failTask("approval not found: " + err.Error())
+		return
+	}
+	allowed := allowedApprovalActions(apr.Kind)
+	groups := approvalGroupViews(e.wl)
+	summary := fmt.Sprintf("Approval %s [%s] (%s)\n%s", apr.ID, apr.Kind, apr.Status, strings.TrimSpace(apr.Body))
+	payload := map[string]any{
+		"approval":        apr,
+		"allowed_actions": allowed,
+		"approval_groups": groups,
+	}
+	var uiMsgs []a2ui.ServerMessage
+	if useA2UI {
+		uiMsgs, _ = a2ui.BuildApprovalDetailSurface(approvalViewFromStore(apr), allowed, groups)
+	}
+	complete("approval", summary, payload, uiMsgs)
+}
+
+func (e *ghostTeamA2AExecutor) executeA2UIAction(
+	ctx context.Context,
+	caller a2aCaller,
+	act *a2ui.ClientAction,
+	msgMeta map[string]any,
+	reqMeta map[string]any,
+	useA2UI bool,
+	complete func(artifactName, summary string, rawPayload any, uiMsgs []a2ui.ServerMessage),
+	failTask func(string),
+) {
+	dm := a2ui.ExtractClientDataModel(act.SurfaceID, msgMeta, reqMeta)
+	switch act.Name {
+	case "dev_task_list_refresh":
+		if !caller.hasScope("dev_task") {
+			failTask("forbidden: dev_task scope is required to inspect dev tasks")
+			return
+		}
+		e.respondDevTaskList(ctx, caller, useA2UI, complete, failTask)
+	case "dev_task_refresh":
+		if !caller.hasScope("dev_task") {
+			failTask("forbidden: dev_task scope is required to inspect dev tasks")
+			return
+		}
+		taskID := actionString("taskId", act.Context, dm)
+		if taskID == "" {
+			taskID = actionString("task_id", act.Context, dm)
+		}
+		if taskID == "" {
+			failTask("taskId is required")
+			return
+		}
+		e.respondDevTaskDetail(ctx, caller, taskID, useA2UI, complete, failTask)
+	case "approval_list_refresh":
+		e.respondApprovalList(ctx, caller, useA2UI, complete, failTask)
+	case "approval_open":
+		aprID := actionString("approvalId", act.Context, dm)
+		if aprID == "" {
+			aprID = actionString("approval_id", act.Context, dm)
+		}
+		e.respondApprovalDetail(ctx, caller, aprID, useA2UI, complete, failTask)
+	case "approval_redraft":
+		if !isCallerPilotAdmin(e.wl, caller.UserID) {
+			failTask("forbidden: pilot_admin required")
+			return
+		}
+		if !caller.hasWriteScope() {
+			failTask("forbidden: write scope required for approval_redraft")
+			return
+		}
+		reviewer, ok := e.peer.(mcpApprovalReviewer)
+		if !ok || reviewer == nil {
+			failTask("approval reviewer not configured")
+			return
+		}
+		aprID := actionString("approvalId", act.Context, dm)
+		if aprID == "" {
+			aprID = actionString("approval_id", act.Context, dm)
+		}
+		if aprID == "" {
+			failTask("approvalId is required")
+			return
+		}
+		guidance := actionString("extraGuidance", act.Context, dm)
+		if guidance == "" {
+			guidance = actionString("reason", act.Context, dm)
+		}
+		updated, err := reviewer.RedraftApproval(ctx, aprID, guidance)
+		if err != nil {
+			failTask(err.Error())
+			return
+		}
+		allowed := allowedApprovalActions(updated.Kind)
+		groups := approvalGroupViews(e.wl)
+		summary := fmt.Sprintf("Redrafted approval %s [%s]\n%s", updated.ID, updated.Kind, strings.TrimSpace(updated.Body))
+		var uiMsgs []a2ui.ServerMessage
+		if useA2UI {
+			uiMsgs, _ = a2ui.BuildApprovalDetailSurface(approvalViewFromStore(updated), allowed, groups)
+		}
+		complete("approval", summary, updated, uiMsgs)
+	case "approval_decide":
+		if !isCallerPilotAdmin(e.wl, caller.UserID) {
+			failTask("forbidden: pilot_admin required")
+			return
+		}
+		if !caller.hasWriteScope() {
+			failTask("forbidden: write scope required for approval_decide")
+			return
+		}
+		reviewer, ok := e.peer.(mcpApprovalReviewer)
+		if !ok || reviewer == nil {
+			failTask("approval reviewer not configured")
+			return
+		}
+		aprID := actionString("approvalId", act.Context, dm)
+		if aprID == "" {
+			aprID = actionString("approval_id", act.Context, dm)
+		}
+		if aprID == "" {
+			failTask("approvalId is required")
+			return
+		}
+		decision := strings.ToLower(actionString("decision", act.Context, dm))
+		if decision == "" {
+			decision = strings.ToLower(actionString("action", act.Context, dm))
+		}
+		editedBody := actionString("editedBody", act.Context, dm)
+		if editedBody == "" {
+			editedBody = actionString("edited_body", act.Context, dm)
+		}
+		reason := actionString("reason", act.Context, dm)
+		editedOpts := actionStringSlice("editedOptions", act.Context, dm)
+		if len(editedOpts) == 0 {
+			editedOpts = actionStringSlice("edited_options", act.Context, dm)
+		}
+
+		var decided store.Approval
+		var err error
+		switch decision {
+		case "adopt_a", "adopt_b", "adopt_synthesis", "record_open", "ask_both":
+			decided, err = reviewer.ResolveOpinionReconciliation(ctx, aprID, decision, editedBody, reason, caller.UserID)
+		case "approve", "reject":
+			if targetChatID, hasTarget := actionInt64("targetChatId", act.Context, dm); hasTarget && targetChatID < 0 {
+				decided, err = reviewer.ReviewGroupPostApproval(ctx, aprID, decision, editedBody, targetChatID, reason, caller.UserID)
+			} else if deliveryChatID, hasDelivery := actionInt64("deliveryChatId", act.Context, dm); hasDelivery && deliveryChatID < 0 {
+				includeMention := actionBoolDefault("includeMention", true, act.Context, dm)
+				decided, err = reviewer.ReviewOutreachApprovalWithMention(ctx, aprID, decision, editedBody, editedOpts, deliveryChatID, includeMention, reason, caller.UserID)
+			} else {
+				decided, err = reviewer.ReviewApprovalWithOptions(ctx, aprID, decision, editedBody, editedOpts, reason, caller.UserID)
+			}
+		default:
+			failTask(fmt.Sprintf("invalid approval decision %q", decision))
+			return
+		}
+		if err != nil {
+			failTask(err.Error())
+			return
+		}
+		summary := fmt.Sprintf("Approval %s [%s] updated to %s.", decided.ID, decided.Kind, decided.Status)
+		var uiMsgs []a2ui.ServerMessage
+		if useA2UI {
+			uiMsgs, _ = a2ui.BuildApprovalResultSurface(approvalViewFromStore(decided), summary)
+		}
+		complete("approval_decision", summary, decided, uiMsgs)
+	default:
+		failTask("unsupported a2ui action: " + act.Name)
+	}
+}
+
 func (e *ghostTeamA2AExecutor) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
@@ -274,11 +739,12 @@ func registerOfficialA2A(
 		SupportedInterfaces: []*a2a.AgentInterface{
 			a2a.NewAgentInterface(endpoint, a2a.TransportProtocolJSONRPC),
 		},
-		DefaultInputModes:  []string{"text/plain", "application/json"},
-		DefaultOutputModes: []string{"text/plain", "application/json"},
+		DefaultInputModes:  []string{"text/plain", "application/json", a2ui.MimeType},
+		DefaultOutputModes: []string{"text/plain", "application/json", a2ui.MimeType},
 		Capabilities: a2a.AgentCapabilities{
 			Streaming:         true,
 			PushNotifications: false,
+			Extensions:        []a2a.AgentExtension{*ghostTeamA2UIExtension()},
 		},
 		SecuritySchemes: a2a.NamedSecuritySchemes{
 			a2a.SecuritySchemeName("bearerAuth"): a2a.HTTPAuthSecurityScheme{
@@ -313,6 +779,16 @@ func registerOfficialA2A(
 					"status dev_123456",
 				},
 			},
+			{
+				ID:          "approval_inbox",
+				Name:        "Policy-Gated Approval Inbox",
+				Description: "Lists, inspects, redrafts, and decides pending approvals (`approvals`, `approval <id>`, or A2UI v0.9 actions) strictly for pilot_admin callers through internal/policy.Engine.",
+				Tags:        []string{"approvals", "governance", "a2ui", "policy"},
+				Examples: []string{
+					"approvals",
+					"approval apr_123456",
+				},
+			},
 		},
 	}
 
@@ -345,7 +821,7 @@ func registerOfficialA2A(
 			return
 		}
 		caller := a2aCaller{UserID: tokRec.UserID, Scopes: tokRec.Scopes}
-		if !caller.hasAnyScope("agent_query", "dev_task", "mcp_read") {
+		if !caller.hasAnyScope("agent_query", "dev_task", "mcp_read", "mcp_write", "admin_write") {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "forbidden: token lacks A2A scope"})
