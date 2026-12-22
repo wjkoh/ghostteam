@@ -213,6 +213,15 @@ def probe_duration(path: str) -> float:
     except Exception:
         return 0.0
 
+def extract_frame_at(video_path: str, ts: float, out_jpg: str) -> bool:
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", f"{ts:.2f}", "-i", video_path,
+        "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "3", out_jpg
+    ]
+    subprocess.run(cmd, check=False, timeout=30)
+    return os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0
+
 scene_files = sorted(glob.glob(os.path.join(scene_dir, "frame_*.jpg")))
 pts_times = []
 if os.path.exists(log_path):
@@ -222,26 +231,55 @@ if os.path.exists(log_path):
             if m:
                 pts_times.append(float(m.group(1)))
 
-candidates = []
+raw_candidates = []
 for idx, fpath in enumerate(scene_files):
+    if not (os.path.exists(fpath) and os.path.getsize(fpath) > 0):
+        continue
     ts = pts_times[idx] if idx < len(pts_times) else 0.0
-    candidates.append((fpath, round(ts, 2)))
+    raw_candidates.append((fpath, round(ts, 2)))
 
-if len(candidates) < 3:
-    dur = probe_duration(video_path)
-    target = min(max_kf, max(3, int(dur // 60) + 1)) if dur > 0 else min(max_kf, 3)
-    candidates = []
-    for i in range(target):
-        ts = round((dur * (i + 0.5) / target), 2) if dur > 0 else float(i)
-        out_jpg = os.path.join(scene_dir, f"even_{i+1:04d}.jpg")
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-ss", f"{ts:.2f}", "-i", video_path,
-            "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "3", out_jpg
-        ]
-        subprocess.run(cmd, check=False, timeout=30)
-        if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
-            candidates.append((out_jpg, ts))
+# Collapse rapid <1.5s scene-change bursts (e.g. black transition frames right next to
+# a newly shared screen), keeping the highest-entropy (largest JPEG) frame per burst.
+candidates = []
+for fpath, ts in raw_candidates:
+    if candidates and abs(ts - candidates[-1][1]) < 1.5:
+        if os.path.getsize(fpath) >= os.path.getsize(candidates[-1][0]):
+            candidates[-1] = (fpath, ts)
+    else:
+        candidates.append((fpath, ts))
+
+# Hybrid gap-fill: preserve sharp scene-change transitions, then fill unused keyframe slots
+# across the longest time gaps so camera-only stretches (handheld objects, whiteboards,
+# shared-room speaker changes) are never left with long blind intervals.
+dur = probe_duration(video_path)
+if dur > 0 and len(candidates) < max_kf:
+    min_gap_sec = 4.0
+    target = min(max_kf, max(1, int(dur // min_gap_sec)))
+    gap_idx = 0
+    while len(candidates) < target:
+        candidates.sort(key=lambda item: item[1])
+        boundaries = [0.0] + [ts for _, ts in candidates] + [dur]
+        best_gap = 0.0
+        best_mid = -1.0
+        for i in range(len(boundaries) - 1):
+            left, right = boundaries[i], boundaries[i + 1]
+            gap = right - left
+            if gap > best_gap:
+                best_gap = gap
+                best_mid = round((left + right) / 2.0, 2)
+        if best_gap < min_gap_sec or best_mid <= 0.0 or best_mid >= dur:
+            break
+        gap_idx += 1
+        out_jpg = os.path.join(scene_dir, f"gap_{gap_idx:04d}.jpg")
+        if extract_frame_at(video_path, best_mid, out_jpg):
+            candidates.append((out_jpg, best_mid))
+        else:
+            break
+    candidates.sort(key=lambda item: item[1])
+elif len(candidates) == 0:
+    fallback_jpg = os.path.join(scene_dir, "even_0001.jpg")
+    if extract_frame_at(video_path, 0.0, fallback_jpg):
+        candidates.append((fallback_jpg, 0.0))
 
 if len(candidates) > max_kf:
     if max_kf == 1:
