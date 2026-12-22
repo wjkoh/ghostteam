@@ -272,6 +272,25 @@ func (c *Client) Generate(
 	return c.GenerateWithThinking(ctx, model, "", systemPrompt, userPrompt, inlineMime, inlineBytes, jsonMode)
 }
 
+// FilePart represents a multimodal GCS fileData part with an optional text label (e.g. keyframe timestamp).
+type FilePart struct {
+	Label    string
+	MimeType string
+	FileURI  string
+}
+
+// GenerateWithFileParts invokes the specified model with multiple GCS fileData parts (e.g. meeting video keyframes).
+func (c *Client) GenerateWithFileParts(
+	ctx context.Context,
+	model string,
+	systemPrompt string,
+	userPrompt string,
+	extraParts []FilePart,
+	jsonMode bool,
+) (string, error) {
+	return c.generateWithMediaParts(ctx, model, "", systemPrompt, userPrompt, "", nil, "", extraParts, jsonMode)
+}
+
 // GenerateWithThinking invokes the specified model with an explicit thinkingLevel override (e.g. "LOW" or "HIGH" on neon).
 func (c *Client) GenerateWithThinking(
 	ctx context.Context,
@@ -406,6 +425,21 @@ func (c *Client) generateWithMedia(
 	fileURI string,
 	jsonMode bool,
 ) (string, error) {
+	return c.generateWithMediaParts(ctx, model, thinkingLevel, systemPrompt, userPrompt, mediaMime, inlineBytes, fileURI, nil, jsonMode)
+}
+
+func (c *Client) generateWithMediaParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	userPrompt string,
+	mediaMime string,
+	inlineBytes []byte,
+	fileURI string,
+	extraParts []FilePart,
+	jsonMode bool,
+) (string, error) {
 	cfg := c.cfg.Normalized()
 	if !cfg.Enabled() {
 		return "", ErrNotConfigured
@@ -432,6 +466,22 @@ func (c *Client) generateWithMedia(
 				},
 			})
 		}
+	}
+	for _, ep := range extraParts {
+		mime := strings.TrimSpace(ep.MimeType)
+		uri := strings.TrimSpace(ep.FileURI)
+		if mime == "" || uri == "" {
+			continue
+		}
+		if lbl := strings.TrimSpace(ep.Label); lbl != "" {
+			parts = append(parts, map[string]any{"text": lbl})
+		}
+		parts = append(parts, map[string]any{
+			"fileData": map[string]any{
+				"mimeType": mime,
+				"fileUri":  uri,
+			},
+		})
 	}
 
 	genCfg := map[string]any{}

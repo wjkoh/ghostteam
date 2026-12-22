@@ -112,6 +112,76 @@ case "$TASK_KIND" in
       '{status:"ok", task_id:$task_id, kind:$kind, slices:$slices}' > "$RESULT_FILE"
     ;;
 
+  video_keyframes)
+    VIDEO_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.video_url // empty')
+    OUT_PREFIX=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.output_gcs_prefix // empty')
+    MAX_KF=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.max_keyframes // 12')
+    SCENE_THRESH=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.scene_threshold // 0.25')
+    if [[ -z "$VIDEO_URL" || -z "$OUT_PREFIX" ]]; then
+      echo "video_keyframes requires video_url and output_gcs_prefix" >&2
+      exit 2
+    fi
+    if [[ "$VIDEO_URL" != https://* ]]; then
+      echo "video_keyframes requires https video_url" >&2
+      exit 2
+    fi
+    if (( MAX_KF < 1 )); then MAX_KF=12; fi
+    if (( MAX_KF > 24 )); then MAX_KF=24; fi
+
+    curl -fsSL --max-time 300 --max-filesize 2147483648 "$VIDEO_URL" -o "$TMPDIR/input.mp4"
+    mkdir -p "$TMPDIR/frames"
+    ffmpeg -hide_banner -loglevel info -i "$TMPDIR/input.mp4" \
+      -vf "select='gt(scene,${SCENE_THRESH})',scale='min(1280,iw)':-2,showinfo" \
+      -vsync vfr -q:v 3 "$TMPDIR/frames/frame_%04d.jpg" 2>"$TMPDIR/ffmpeg.log" || true
+
+    shopt -s nullglob
+    ALL_FRAMES=("$TMPDIR"/frames/frame_*.jpg)
+    if (( ${#ALL_FRAMES[@]} < 3 )); then
+      rm -f "$TMPDIR"/frames/frame_*.jpg
+      DUR=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$TMPDIR/input.mp4" 2>/dev/null || echo "60")
+      FALLBACK_N=$(( MAX_KF < 6 ? MAX_KF : 6 ))
+      FPS_EXPR=$(awk -v n="$FALLBACK_N" -v d="${DUR:-60}" 'BEGIN { if (d <= 1) d = 60; printf "%.6f", n / d }')
+      ffmpeg -hide_banner -loglevel info -i "$TMPDIR/input.mp4" \
+        -vf "fps=${FPS_EXPR},scale='min(1280,iw)':-2,showinfo" \
+        -vsync vfr -q:v 3 "$TMPDIR/frames/frame_%04d.jpg" 2>"$TMPDIR/ffmpeg.log" || true
+      ALL_FRAMES=("$TMPDIR"/frames/frame_*.jpg)
+    fi
+
+    mapfile -t PTS_LIST < <(grep -oE 'pts_time:[0-9]+(\.[0-9]+)?' "$TMPDIR/ffmpeg.log" | cut -d: -f2)
+
+    TOTAL=${#ALL_FRAMES[@]}
+    SELECTED_IDX=()
+    if (( TOTAL <= MAX_KF )); then
+      for (( i=0; i<TOTAL; i++ )); do
+        SELECTED_IDX+=("$i")
+      done
+    else
+      for (( k=0; k<MAX_KF; k++ )); do
+        idx=$(awk -v k="$k" -v m="$MAX_KF" -v t="$TOTAL" 'BEGIN { if (m <= 1) print 0; else printf "%d", (k * (t - 1)) / (m - 1) }')
+        SELECTED_IDX+=("$idx")
+      done
+    fi
+
+    FRAMES_JSON="[]"
+    seq_num=0
+    for idx in "${SELECTED_IDX[@]}"; do
+      f="${ALL_FRAMES[$idx]}"
+      seq_num=$((seq_num + 1))
+      base=$(printf "keyframe_%04d.jpg" "$seq_num")
+      dst="${OUT_PREFIX%/}/${base}"
+      upload_gcs "$f" "$dst" "image/jpeg"
+      ts="${PTS_LIST[$idx]:-0}"
+      ts_int=$(awk -v v="$ts" 'BEGIN { printf "%d", (v + 0.5) }')
+      label=$(printf "%02d:%02d" $((ts_int / 60)) $((ts_int % 60)))
+      FRAMES_JSON=$(echo "$FRAMES_JSON" | jq --arg u "$dst" --argjson t "${ts:-0}" --arg l "$label" \
+        '. + [{gcs_uri: $u, timestamp_sec: $t, label: $l}]')
+    done
+    shopt -u nullglob
+
+    jq -n --arg task_id "$TASK_ID" --arg kind "$TASK_KIND" --argjson frames "$FRAMES_JSON" \
+      '{status:"ok", task_id:$task_id, kind:$kind, frames:$frames}' > "$RESULT_FILE"
+    ;;
+
   web_snapshot)
     TARGET_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.url // empty')
     if [[ "$TARGET_URL" != https://* ]]; then

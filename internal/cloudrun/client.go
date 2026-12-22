@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -151,7 +152,7 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	switch kind {
-	case "ping", "audio_slice", "web_snapshot", "agent_task":
+	case "ping", "audio_slice", "video_keyframes", "web_snapshot", "agent_task":
 	default:
 		return Execution{}, fmt.Errorf("%w: unsupported kind %q", ErrInvalidTask, req.Kind)
 	}
@@ -162,6 +163,11 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	payloadJSON := strings.TrimSpace(req.PayloadJSON)
 	if payloadJSON == "" {
 		payloadJSON = "{}"
+	}
+	if kind == "video_keyframes" {
+		if err := validateVideoKeyframesPayload(payloadJSON); err != nil {
+			return Execution{}, fmt.Errorf("%w: %v", ErrInvalidTask, err)
+		}
 	}
 	resultURI := strings.TrimSpace(req.ResultGCSURI)
 	if resultURI == "" && cfg.ResultBucket != "" {
@@ -344,4 +350,52 @@ func (c *Client) WaitForResult(ctx context.Context, gsURI string, pollInterval, 
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+func validateVideoKeyframesPayload(payloadJSON string) error {
+	var p struct {
+		VideoURL        string  `json:"video_url"`
+		OutputGCSPrefix string  `json:"output_gcs_prefix"`
+		MaxKeyframes    int     `json:"max_keyframes"`
+		SceneThreshold  float64 `json:"scene_threshold"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+		return fmt.Errorf("invalid video_keyframes payload json: %w", err)
+	}
+	if err := validatePublicHTTPSURL(p.VideoURL); err != nil {
+		return fmt.Errorf("invalid video_url: %w", err)
+	}
+	prefix := strings.TrimSpace(p.OutputGCSPrefix)
+	if !strings.HasPrefix(prefix, "gs://") || len(prefix) <= len("gs://a/b")-2 {
+		return fmt.Errorf("output_gcs_prefix must be a gs:// URI")
+	}
+	return nil
+}
+
+func validatePublicHTTPSURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return errors.New("empty url")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return errors.New("scheme must be https")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return errors.New("missing host")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("disallowed host %q", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("disallowed non-public ip %q", host)
+		}
+	}
+	return nil
 }

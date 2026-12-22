@@ -67,6 +67,13 @@ type DMReplyRequest struct {
 	GhostbookURL     string
 }
 
+// MeetingVideoKeyframe represents a deduplicated scene-change JPEG frame extracted by Cloud Run.
+type MeetingVideoKeyframe struct {
+	GCSURI       string  `json:"gcs_uri"`
+	TimestampSec float64 `json:"timestamp_sec"`
+	Label        string  `json:"label,omitempty"`
+}
+
 type MeetingSummaryRequest struct {
 	Title        string
 	BotID        string
@@ -76,6 +83,7 @@ type MeetingSummaryRequest struct {
 	AudioSaved   bool
 	AudioBytes   int64
 	GhostbookURL string
+	Keyframes    []MeetingVideoKeyframe
 }
 
 type MeetingAudioRequest struct {

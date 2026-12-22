@@ -236,16 +236,43 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 	if maxChars <= 0 {
 		maxChars = 1200
 	}
+	visualInstruction := ""
+	var imageParts []FilePart
+	for _, kf := range req.Keyframes {
+		uri := strings.TrimSpace(kf.GCSURI)
+		if uri == "" {
+			continue
+		}
+		lbl := strings.TrimSpace(kf.Label)
+		if lbl == "" {
+			sec := int(kf.TimestampSec + 0.5)
+			if sec < 0 {
+				sec = 0
+			}
+			lbl = fmt.Sprintf("%02d:%02d", sec/60, sec%60)
+		}
+		imageParts = append(imageParts, FilePart{
+			Label:    fmt.Sprintf("Video keyframe at %s (%.1fs)", lbl, kf.TimestampSec),
+			MimeType: "image/jpeg",
+			FileURI:  uri,
+		})
+	}
+	if len(imageParts) > 0 {
+		visualInstruction = "Attached video keyframes show shared screens and participant camera views at the labeled timestamps. " +
+			"Extract concrete details clearly visible on shared screens (UI architecture, slide figures, URLs, product screens) and cross-check camera views for speaker attribution, without hallucinating unreadable pixels. "
+	}
 	sysPrompt := fmt.Sprintf(
 		"You are an internal AI agent team sending a post-meeting recap to the pilot admin on Telegram. "+
 			"Write in the primary language spoken in the meeting (Korean or English; bilingual if mixed). "+
 			"%s %s "+
 			"Cover clearly spaced sections for: "+
 			"1) key decisions and takeaways, 2) action items with owners if mentioned, 3) any links or notes shared in meeting chat, and 4) confirmation that audio and transcript are archived. "+
+			"%s"+
 			"Do NOT add a Master Book section or bare Master Book homepage link; specific updated Master Book pages and sections are attached after compilation. "+
-			"Use ONLY facts from the provided transcript and chat log. Keep the entire recap strictly under %d characters.",
+			"Use ONLY facts from the provided transcript, chat log, and attached keyframes. Keep the entire recap strictly under %d characters.",
 		TelegramStyleRules,
 		TelegramHTMLRules,
+		visualInstruction,
 		maxChars,
 	)
 	var b strings.Builder
@@ -268,7 +295,15 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		}
 	}
 
-	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	var (
+		out string
+		err error
+	)
+	if len(imageParts) > 0 {
+		out, err = s.client.GenerateWithFileParts(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), imageParts, false)
+	} else {
+		out, err = s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	}
 	if err != nil {
 		return "", err
 	}

@@ -331,7 +331,8 @@ func (o *Orchestrator) executeMeetingJoinApproval(ctx context.Context, apr store
 		return err
 	}
 	bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
-		MeetingURL: meta.MeetingURL,
+		MeetingURL:   meta.MeetingURL,
+		CaptureVideo: o.wl.EnableMeetingVideoScreenshots,
 		Metadata: map[string]string{
 			"team_id":      o.wl.TeamID,
 			"requested_by": fmt.Sprintf("%d", meta.RequestedBy),
