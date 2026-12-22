@@ -65,6 +65,7 @@ type Orchestrator struct {
 	otpGen                 func() (string, error)
 	log                    *slog.Logger
 	botLocks               sync.Map // map[string]*sync.Mutex serializing concurrent Recall webhooks per bot_id
+	videoKeyframesDone     sync.Map // map[string]struct{} idempotency guard for Cloud Run video_keyframes per bot_id
 	prGateMu               sync.Mutex
 	groupRosterMu          sync.RWMutex
 	groupRoster            map[int64][]string
