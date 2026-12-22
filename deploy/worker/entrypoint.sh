@@ -112,6 +112,109 @@ case "$TASK_KIND" in
       '{status:"ok", task_id:$task_id, kind:$kind, slices:$slices}' > "$RESULT_FILE"
     ;;
 
+  video_keyframes)
+    VIDEO_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.video_url // empty')
+    OUT_PREFIX=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.output_gcs_prefix // empty')
+    MAX_KEYFRAMES=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.max_keyframes // 12')
+    SCENE_THRESHOLD=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.scene_threshold // 0.25')
+    if [[ "$VIDEO_URL" != https://* || "$OUT_PREFIX" != gs://* ]]; then
+      echo "video_keyframes requires https:// video_url and gs:// output_gcs_prefix" >&2
+      exit 2
+    fi
+    if ! [[ "$MAX_KEYFRAMES" =~ ^[0-9]+$ ]] || [[ "$MAX_KEYFRAMES" -lt 1 ]]; then
+      MAX_KEYFRAMES=12
+    fi
+    if [[ "$MAX_KEYFRAMES" -gt 24 ]]; then
+      MAX_KEYFRAMES=24
+    fi
+    curl -fsSL --proto '=https' --max-time 300 --max-filesize 536870912 \
+      "$VIDEO_URL" -o "$TMPDIR/input.mp4"
+    mkdir -p "$TMPDIR/frames_raw" "$TMPDIR/frames_sel"
+    ffmpeg -hide_banner -loglevel info -i "$TMPDIR/input.mp4" \
+      -vf "select='gt(scene,${SCENE_THRESHOLD})',scale='min(1280,iw)':-2,showinfo" \
+      -vsync vfr -q:v 3 "$TMPDIR/frames_raw/scene_%04d.jpg" \
+      2> "$TMPDIR/showinfo.log" || true
+    python3 - "$TMPDIR/input.mp4" "$TMPDIR/frames_raw" "$TMPDIR/frames_sel" "$TMPDIR/showinfo.log" "$MAX_KEYFRAMES" "$TMPDIR/selected.json" << 'PYEOF'
+import glob, json, math, os, re, shutil, subprocess, sys
+
+input_mp4, raw_dir, sel_dir, log_path, max_kf, out_json = sys.argv[1:7]
+max_kf = max(1, min(24, int(max_kf)))
+
+raw_files = sorted(glob.glob(os.path.join(raw_dir, "scene_*.jpg")))
+timestamps = []
+if os.path.exists(log_path):
+    with open(log_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            m = re.search(r"pts_time:([0-9]+(?:\.[0-9]+)?)", line)
+            if m:
+                timestamps.append(float(m.group(1)))
+
+entries = []
+if len(raw_files) >= 3:
+    for idx, path in enumerate(raw_files):
+        ts = timestamps[idx] if idx < len(timestamps) else float(idx)
+        entries.append((path, ts))
+else:
+    dur_out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+         "-of", "default=noprint_wrappers=1:nokey=1", input_mp4],
+        text=True,
+    ).strip()
+    try:
+        duration = max(1.0, float(dur_out))
+    except ValueError:
+        duration = 60.0
+    count = min(max_kf, max(3, int(duration // 60) + 1))
+    step = duration / (count + 1)
+    for i in range(1, count + 1):
+        ts = round(step * i, 2)
+        out_path = os.path.join(raw_dir, f"even_{i:04d}.jpg")
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(ts),
+             "-i", input_mp4, "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2",
+             "-q:v", "3", out_path],
+            check=False,
+        )
+        if os.path.exists(out_path):
+            entries.append((out_path, ts))
+
+if len(entries) > max_kf:
+    step = len(entries) / float(max_kf)
+    entries = [entries[int(math.floor(i * step))] for i in range(max_kf)]
+
+selected = []
+for i, (src_path, ts) in enumerate(entries, start=1):
+    name = f"frame_{i:04d}.jpg"
+    dst_path = os.path.join(sel_dir, name)
+    shutil.copy2(src_path, dst_path)
+    mins = int(ts // 60)
+    secs = int(ts % 60)
+    selected.append({
+        "file": dst_path,
+        "name": name,
+        "timestamp_sec": round(ts, 2),
+        "label": f"{mins:02d}:{secs:02d}",
+    })
+
+with open(out_json, "w", encoding="utf-8") as fh:
+    json.dump(selected, fh)
+PYEOF
+    FRAMES_JSON="[]"
+    while IFS= read -r item; do
+      src=$(echo "$item" | jq -r '.file')
+      name=$(echo "$item" | jq -r '.name')
+      ts=$(echo "$item" | jq -r '.timestamp_sec')
+      label=$(echo "$item" | jq -r '.label')
+      dst="${OUT_PREFIX%/}/${name}"
+      upload_gcs "$src" "$dst" "image/jpeg"
+      FRAMES_JSON=$(echo "$FRAMES_JSON" | jq \
+        --arg u "$dst" --argjson ts "$ts" --arg lbl "$label" \
+        '. + [{gcs_uri:$u, timestamp_sec:$ts, label:$lbl}]')
+    done < <(jq -c '.[]' "$TMPDIR/selected.json")
+    jq -n --arg task_id "$TASK_ID" --arg kind "$TASK_KIND" --argjson frames "$FRAMES_JSON" \
+      '{status:"ok", task_id:$task_id, kind:$kind, frames:$frames}' > "$RESULT_FILE"
+    ;;
+
   web_snapshot)
     TARGET_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.url // empty')
     if [[ "$TARGET_URL" != https://* ]]; then

@@ -106,31 +106,39 @@ type MeetingChatMessage struct {
 	Timestamp string `json:"timestamp,omitempty"`
 }
 
+type MeetingKeyframe struct {
+	GCSURI       string  `json:"gcs_uri"`
+	TimestampSec float64 `json:"timestamp_sec"`
+	Label        string  `json:"label,omitempty"`
+}
+
 type MeetingArtifact struct {
-	BotID              string
-	MeetingUID         string
-	Title              string
-	Transcript         string
-	ChatMessages       []MeetingChatMessage
-	Participants       []string
-	AudioURL           string
-	AudioPath          string
-	AudioBytes         int64
-	Summary            string
-	LastEvent          string
-	ConflictChecked    bool
-	NotifiedAt         string
-	CompiledAt         string
-	AudioTranscribedAt string
-	SourceKind         string // "recall" | "local_meeting" | "local_quarantine"
-	OwnerUserID        int64
-	AttendeeEmails     []string
-	Visibility         string // "attendees_only" | "team_shared" | "uploader_only"
-	RawExpiresAt       string
-	RawPurgedAt        string
-	ExportedAt         string
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	BotID                string
+	MeetingUID           string
+	Title                string
+	Transcript           string
+	ChatMessages         []MeetingChatMessage
+	Participants         []string
+	Keyframes            []MeetingKeyframe
+	KeyframesExtractedAt string
+	AudioURL             string
+	AudioPath            string
+	AudioBytes           int64
+	Summary              string
+	LastEvent            string
+	ConflictChecked      bool
+	NotifiedAt           string
+	CompiledAt           string
+	AudioTranscribedAt   string
+	SourceKind           string // "recall" | "local_meeting" | "local_quarantine"
+	OwnerUserID          int64
+	AttendeeEmails       []string
+	Visibility           string // "attendees_only" | "team_shared" | "uploader_only"
+	RawExpiresAt         string
+	RawPurgedAt          string
+	ExportedAt           string
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
 }
 
 type AudioIngest struct {
@@ -556,6 +564,8 @@ func runMigrations(db *sql.DB) error {
 		{18, "goals", "wait_condition", `ALTER TABLE goals ADD COLUMN wait_condition TEXT NOT NULL DEFAULT ''`},
 		{19, "goals", "source_ref", `ALTER TABLE goals ADD COLUMN source_ref TEXT NOT NULL DEFAULT ''`},
 		{20, "trajectories", "agent_role", `ALTER TABLE trajectories ADD COLUMN agent_role TEXT NOT NULL DEFAULT ''`},
+		{21, "meeting_artifacts", "keyframes_json", `ALTER TABLE meeting_artifacts ADD COLUMN keyframes_json TEXT NOT NULL DEFAULT '[]'`},
+		{22, "meeting_artifacts", "keyframes_extracted_at", `ALTER TABLE meeting_artifacts ADD COLUMN keyframes_extracted_at TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, m := range migrations {
 		if version >= m.version {

@@ -395,6 +395,39 @@ func (c *Client) UploadMediaToGeminiFiles(ctx context.Context, displayName, mime
 	return uri, nil
 }
 
+// MediaFile represents a GCS-backed multimodal fileData attachment (e.g. JPEG keyframe).
+type MediaFile struct {
+	MimeType string
+	FileURI  string
+}
+
+// GenerateWithMediaFiles runs a multimodal Vertex request attaching one or more GCS fileData parts.
+func (c *Client) GenerateWithMediaFiles(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	userPrompt string,
+	files []MediaFile,
+	jsonMode bool,
+) (string, error) {
+	parts := []map[string]any{{"text": userPrompt}}
+	for _, f := range files {
+		mime := strings.TrimSpace(f.MimeType)
+		uri := strings.TrimSpace(f.FileURI)
+		if mime == "" || uri == "" {
+			continue
+		}
+		parts = append(parts, map[string]any{
+			"fileData": map[string]any{
+				"mimeType": mime,
+				"fileUri":  uri,
+			},
+		})
+	}
+	return c.generateWithParts(ctx, model, thinkingLevel, systemPrompt, parts, jsonMode)
+}
+
 func (c *Client) generateWithMedia(
 	ctx context.Context,
 	model string,
@@ -406,15 +439,6 @@ func (c *Client) generateWithMedia(
 	fileURI string,
 	jsonMode bool,
 ) (string, error) {
-	cfg := c.cfg.Normalized()
-	if !cfg.Enabled() {
-		return "", ErrNotConfigured
-	}
-	model = strings.TrimSpace(model)
-	if model == "" {
-		model = cfg.NeonModel
-	}
-
 	parts := []map[string]any{{"text": userPrompt}}
 	if strings.TrimSpace(mediaMime) != "" {
 		if strings.TrimSpace(fileURI) != "" {
@@ -432,6 +456,25 @@ func (c *Client) generateWithMedia(
 				},
 			})
 		}
+	}
+	return c.generateWithParts(ctx, model, thinkingLevel, systemPrompt, parts, jsonMode)
+}
+
+func (c *Client) generateWithParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	parts []map[string]any,
+	jsonMode bool,
+) (string, error) {
+	cfg := c.cfg.Normalized()
+	if !cfg.Enabled() {
+		return "", ErrNotConfigured
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		model = cfg.NeonModel
 	}
 
 	genCfg := map[string]any{}

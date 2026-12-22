@@ -236,6 +236,23 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 	if maxChars <= 0 {
 		maxChars = 1200
 	}
+	visualPrompt := ""
+	var mediaFiles []MediaFile
+	for _, kf := range req.Keyframes {
+		uri := strings.TrimSpace(kf.GCSURI)
+		if uri == "" {
+			continue
+		}
+		mediaFiles = append(mediaFiles, MediaFile{
+			MimeType: "image/jpeg",
+			FileURI:  uri,
+		})
+	}
+	if len(mediaFiles) > 0 {
+		visualPrompt = " Visual keyframes from shared screens and participant cameras are attached in chronological order. " +
+			"Extract concrete details clearly visible on shared screens (UI architecture, slide figures, URLs, product screens) and cross-check camera views for speaker attribution when helpful. " +
+			"NEVER hallucinate or guess unreadable or blurry pixels."
+	}
 	sysPrompt := fmt.Sprintf(
 		"You are an internal AI agent team sending a post-meeting recap to the pilot admin on Telegram. "+
 			"Write in the primary language spoken in the meeting (Korean or English; bilingual if mixed). "+
@@ -243,9 +260,10 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 			"Cover clearly spaced sections for: "+
 			"1) key decisions and takeaways, 2) action items with owners if mentioned, 3) any links or notes shared in meeting chat, and 4) confirmation that audio and transcript are archived. "+
 			"Do NOT add a Master Book section or bare Master Book homepage link; specific updated Master Book pages and sections are attached after compilation. "+
-			"Use ONLY facts from the provided transcript and chat log. Keep the entire recap strictly under %d characters.",
+			"Use ONLY facts from the provided transcript, chat log, and attached visual keyframes.%s Keep the entire recap strictly under %d characters.",
 		TelegramStyleRules,
 		TelegramHTMLRules,
+		visualPrompt,
 		maxChars,
 	)
 	var b strings.Builder
@@ -258,6 +276,21 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		fmt.Fprintf(&b, "Participants: %s\n", strings.Join(req.Participants, ", "))
 	}
 	fmt.Fprintf(&b, "Audio MP3 archived on server: %v (%d KB)\n", req.AudioSaved, (req.AudioBytes+1023)/1024)
+	if len(mediaFiles) > 0 {
+		fmt.Fprintf(&b, "\nAttached video keyframes (%d scene-change frames in chronological order):\n", len(mediaFiles))
+		for i, kf := range req.Keyframes {
+			if strings.TrimSpace(kf.GCSURI) == "" {
+				continue
+			}
+			label := strings.TrimSpace(kf.Label)
+			if label == "" {
+				mins := int(kf.TimestampSec) / 60
+				secs := int(kf.TimestampSec) % 60
+				label = fmt.Sprintf("%02d:%02d", mins, secs)
+			}
+			fmt.Fprintf(&b, "- Frame %d at %s (%.1fs)\n", i+1, label, kf.TimestampSec)
+		}
+	}
 	if strings.TrimSpace(req.Transcript) != "" {
 		fmt.Fprintf(&b, "\nTranscript:\n%s\n", truncateRunes(strings.TrimSpace(req.Transcript), 12000))
 	}
@@ -268,7 +301,13 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		}
 	}
 
-	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	var out string
+	var err error
+	if len(mediaFiles) > 0 {
+		out, err = s.client.GenerateWithMediaFiles(ctx, s.client.cfg.NeonModel, "LOW", sysPrompt, b.String(), mediaFiles, false)
+	} else {
+		out, err = s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	}
 	if err != nil {
 		return "", err
 	}

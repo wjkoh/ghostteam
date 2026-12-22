@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -151,7 +152,7 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	switch kind {
-	case "ping", "audio_slice", "web_snapshot", "agent_task":
+	case "ping", "audio_slice", "web_snapshot", "agent_task", "video_keyframes":
 	default:
 		return Execution{}, fmt.Errorf("%w: unsupported kind %q", ErrInvalidTask, req.Kind)
 	}
@@ -162,6 +163,11 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	payloadJSON := strings.TrimSpace(req.PayloadJSON)
 	if payloadJSON == "" {
 		payloadJSON = "{}"
+	}
+	if kind == "video_keyframes" {
+		if err := validateVideoKeyframesPayload(payloadJSON); err != nil {
+			return Execution{}, fmt.Errorf("%w: %v", ErrInvalidTask, err)
+		}
 	}
 	resultURI := strings.TrimSpace(req.ResultGCSURI)
 	if resultURI == "" && cfg.ResultBucket != "" {
@@ -344,4 +350,59 @@ func (c *Client) WaitForResult(ctx context.Context, gsURI string, pollInterval, 
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+// ValidateMediaURL validates an external HTTPS media URL fail-closed, rejecting non-HTTPS
+// schemes, missing hosts, loopback/private/link-local/unspecified IP literals, and local hostnames.
+func ValidateMediaURL(rawURL string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", fmt.Errorf("invalid video_url: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", errors.New("video_url must use https")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", errors.New("video_url host is required")
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return "", fmt.Errorf("video_url host %q is not allowed", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return "", fmt.Errorf("video_url ip %q is not allowed", host)
+		}
+	}
+	return u.String(), nil
+}
+
+func validateVideoKeyframesPayload(payloadJSON string) error {
+	var p struct {
+		VideoURL        string  `json:"video_url"`
+		OutputGCSPrefix string  `json:"output_gcs_prefix"`
+		MaxKeyframes    int     `json:"max_keyframes"`
+		SceneThreshold  float64 `json:"scene_threshold"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+		return fmt.Errorf("invalid video_keyframes payload json: %w", err)
+	}
+	if _, err := ValidateMediaURL(p.VideoURL); err != nil {
+		return err
+	}
+	prefix := strings.TrimSpace(p.OutputGCSPrefix)
+	rest := strings.TrimPrefix(prefix, "gs://")
+	slash := strings.IndexByte(rest, '/')
+	if !strings.HasPrefix(prefix, "gs://") || slash <= 0 || slash >= len(rest)-1 {
+		return fmt.Errorf("invalid output_gcs_prefix %q", p.OutputGCSPrefix)
+	}
+	if p.MaxKeyframes < 0 || p.MaxKeyframes > 24 {
+		return fmt.Errorf("max_keyframes %d out of bounds (0..24)", p.MaxKeyframes)
+	}
+	if p.SceneThreshold < 0 || p.SceneThreshold > 1 {
+		return fmt.Errorf("scene_threshold %v out of bounds (0..1)", p.SceneThreshold)
+	}
+	return nil
 }
