@@ -112,6 +112,117 @@ case "$TASK_KIND" in
       '{status:"ok", task_id:$task_id, kind:$kind, slices:$slices}' > "$RESULT_FILE"
     ;;
 
+  video_keyframes)
+    VIDEO_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.video_url // empty')
+    OUT_PREFIX=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.output_gcs_prefix // empty')
+    MAX_FRAMES=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.max_keyframes // 12')
+    SCENE_THRESH=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.scene_threshold // 0.25')
+    if [[ "$VIDEO_URL" != https://* || "$OUT_PREFIX" != gs://* ]]; then
+      echo "video_keyframes requires https:// video_url and gs:// output_gcs_prefix" >&2
+      exit 2
+    fi
+    python3 - "$VIDEO_URL" "$OUT_PREFIX" "$MAX_FRAMES" "$SCENE_THRESH" "$TMPDIR" "$RESULT_FILE" "$TASK_ID" << 'PYEOF'
+import ipaddress, json, os, re, socket, subprocess, sys, urllib.parse, urllib.request
+
+video_url, out_prefix, max_frames_raw, thresh_raw, tmpdir, result_file, task_id = sys.argv[1:8]
+max_frames = max(1, min(24, int(float(max_frames_raw))))
+scene_thresh = max(0.05, min(0.95, float(thresh_raw)))
+max_download_bytes = 512 * 1024 * 1024  # 512 MiB ceiling
+
+parsed = urllib.parse.urlparse(video_url)
+if parsed.scheme.lower() != "https" or not parsed.hostname:
+    raise SystemExit("video_keyframes: invalid https video_url")
+host = parsed.hostname.lower()
+if host in ("localhost",) or host.endswith((".localhost", ".local", ".internal")):
+    raise SystemExit(f"video_keyframes: disallowed host {host}")
+for info in socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM):
+    ip = ipaddress.ip_address(info[4][0])
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        raise SystemExit(f"video_keyframes: disallowed resolved IP {ip}")
+
+mp4_path = os.path.join(tmpdir, "input.mp4")
+req = urllib.request.Request(video_url, headers={"User-Agent": "ghostteam-worker/1.0"})
+total = 0
+with urllib.request.urlopen(req, timeout=180) as resp, open(mp4_path, "wb") as out:
+    while True:
+        chunk = resp.read(1 << 20)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_download_bytes:
+            raise SystemExit("video_keyframes: mp4 exceeds 512 MiB ceiling")
+        out.write(chunk)
+
+frames_dir = os.path.join(tmpdir, "frames")
+os.makedirs(frames_dir, exist_ok=True)
+vf = f"select='gt(scene,{scene_thresh})',scale='min(1280,iw)':-2,showinfo"
+proc = subprocess.run(
+    ["ffmpeg", "-hide_banner", "-i", mp4_path, "-vf", vf, "-vsync", "vfr", "-q:v", "4", os.path.join(frames_dir, "scene_%04d.jpg")],
+    capture_output=True, text=True, timeout=300
+)
+pts_list = [float(m.group(1)) for m in re.finditer(r"pts_time:([0-9.]+)", proc.stderr or "")]
+files = sorted(f for f in os.listdir(frames_dir) if f.startswith("scene_") and f.endswith(".jpg"))
+extracted = [(os.path.join(frames_dir, f), pts_list[i] if i < len(pts_list) else 0.0, "scene_change") for i, f in enumerate(files)]
+
+if len(extracted) < 3:
+    dur = 60.0
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", mp4_path],
+        capture_output=True, text=True, timeout=30
+    )
+    try:
+        d = float((probe.stdout or "").strip())
+        if d > 0:
+            dur = d
+    except ValueError:
+        pass
+    target = min(max_frames, max(3, min(6, int(dur // 30) + 1)))
+    interval = max(1.0, dur / (target + 1))
+    fallback_dir = os.path.join(tmpdir, "fallback")
+    os.makedirs(fallback_dir, exist_ok=True)
+    extracted = []
+    for idx in range(target):
+        ts = round(interval * (idx + 1), 2)
+        out_jpg = os.path.join(fallback_dir, f"even_{idx+1:04d}.jpg")
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(ts), "-i", mp4_path,
+             "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "4", out_jpg],
+            timeout=60, check=False
+        )
+        if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+            extracted.append((out_jpg, ts, "evenly_spaced"))
+
+if len(extracted) > max_frames:
+    step = len(extracted) / float(max_frames)
+    extracted = [extracted[int(i * step)] for i in range(max_frames)]
+
+tok_req = urllib.request.Request(
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+    headers={"Metadata-Flavor": "Google"},
+)
+with urllib.request.urlopen(tok_req, timeout=5) as r:
+    tok = json.loads(r.read().decode())["access_token"]
+
+rest = out_prefix[len("gs://"):].rstrip("/")
+bucket, prefix = rest.split("/", 1) if "/" in rest else (rest, "")
+manifest_frames = []
+for idx, (path, ts, label) in enumerate(extracted, start=1):
+    name = f"frame_{idx:03d}.jpg"
+    obj = f"{prefix}/{name}" if prefix else name
+    with open(path, "rb") as f:
+        data = f.read()
+    up_url = f"https://storage.googleapis.com/upload/storage/v1/b/{urllib.parse.quote(bucket, safe='')}/o?uploadType=media&name={urllib.parse.quote(obj, safe='')}"
+    up_req = urllib.request.Request(up_url, data=data, method="POST", headers={"Authorization": f"Bearer {tok}", "Content-Type": "image/jpeg"})
+    with urllib.request.urlopen(up_req, timeout=120) as r:
+        if r.status < 200 or r.status >= 300:
+            raise RuntimeError(f"gcs upload failed: {r.status}")
+    manifest_frames.append({"gcs_uri": f"gs://{bucket}/{obj}", "timestamp_sec": round(ts, 2), "label": label})
+
+with open(result_file, "w") as out:
+    json.dump({"status": "ok", "task_id": task_id, "kind": "video_keyframes", "frames": manifest_frames}, out)
+PYEOF
+    ;;
+
   web_snapshot)
     TARGET_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.url // empty')
     if [[ "$TARGET_URL" != https://* ]]; then

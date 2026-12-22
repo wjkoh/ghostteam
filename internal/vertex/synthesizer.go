@@ -268,11 +268,53 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		}
 	}
 
-	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	var fileParts []FilePart
+	for i, kf := range req.Keyframes {
+		uri := strings.TrimSpace(kf.GCSURI)
+		if uri == "" {
+			continue
+		}
+		caption := fmt.Sprintf("Meeting video keyframe %d at %s", i+1, formatKeyframeTimestamp(kf.TimestampSec))
+		if lbl := strings.TrimSpace(kf.Label); lbl != "" {
+			caption += " (" + lbl + ")"
+		}
+		fileParts = append(fileParts, FilePart{
+			MimeType: "image/jpeg",
+			FileURI:  uri,
+			Caption:  caption,
+		})
+	}
+	if len(fileParts) > 0 {
+		sysPrompt += " Visual keyframes from the meeting video are attached. Extract concrete details visible on shared screens (UI architecture, slide figures, URLs, product screens) and cross-check camera views for speaker attribution, without hallucinating unreadable pixels."
+	}
+
+	var (
+		out string
+		err error
+	)
+	if len(fileParts) > 0 {
+		out, err = s.client.GenerateWithFileParts(ctx, s.client.cfg.NeonModel, "LOW", sysPrompt, b.String(), fileParts, false)
+	} else {
+		out, err = s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	}
 	if err != nil {
 		return "", err
 	}
 	return TruncateTelegramHTML(SanitizeTelegramStyle(out), maxChars), nil
+}
+
+func formatKeyframeTimestamp(sec float64) string {
+	if sec < 0 {
+		sec = 0
+	}
+	total := int(sec + 0.5)
+	h := total / 3600
+	m := (total % 3600) / 60
+	s := total % 60
+	if h > 0 {
+		return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
 }
 
 var _ orchestrator.GroupRecapRouter = (*Synthesizer)(nil)

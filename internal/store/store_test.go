@@ -326,10 +326,10 @@ func TestStoreMigrationsMetricsGoalsApprovalsAndEmails(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 	ctx := context.Background()
 
-	// Verify PRAGMA user_version reached migration 20 cleanly and reopening is idempotent.
+	// Verify PRAGMA user_version reached migration 21 cleanly and reopening is idempotent.
 	var ver int
-	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 20 {
-		t.Fatalf("expected PRAGMA user_version=20, got %d err=%v", ver, err)
+	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != 21 {
+		t.Fatalf("expected PRAGMA user_version=21, got %d err=%v", ver, err)
 	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
