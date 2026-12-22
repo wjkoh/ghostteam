@@ -24,10 +24,11 @@ type GuardianResult struct {
 // high-leverage ideas into concrete next tasks for Scout, Builder, Compiler, and Coordinator sub-agents.
 func (o *Orchestrator) RunBookGuardian(ctx context.Context) (GuardianResult, error) {
 	var res GuardianResult
-	if o.book == nil {
+	book := o.bookForScout()
+	if book == nil {
 		return res, nil
 	}
-	watcher, ok := o.book.(ghostbook.BookWatcher)
+	watcher, ok := book.(ghostbook.BookWatcher)
 	if !ok {
 		return res, nil
 	}

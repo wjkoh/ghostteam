@@ -36,8 +36,8 @@ func (o *Orchestrator) DispatchGapQuestion(ctx context.Context, ticketID string,
 				fmt.Fprintf(&scoutText, "- [%s] %s\n", f.Provider, truncateRunes(f.Summary, 300))
 			}
 		}
-	} else if o.book != nil {
-		_, _ = o.book.Search(ctx, t.Title)
+	} else if book := o.bookForScout(); book != nil {
+		_, _ = book.Search(ctx, t.Title)
 	}
 
 	draft := o.draftGapOutreach(ctx, user, t, scoutText.String(), "")
@@ -388,8 +388,8 @@ func (o *Orchestrator) notifyAdminsApproval(ctx context.Context, aprID, subject,
 
 func (o *Orchestrator) draftGapOutreach(ctx context.Context, user config.User, t store.Ticket, scoutFindings, extraGuidance string) OutreachDraftResult {
 	var gb string
-	if o.book != nil {
-		if res, err := o.book.Search(ctx, t.Title); err == nil && strings.TrimSpace(res) != "" {
+	if book := o.bookForScout(); book != nil {
+		if res, err := book.Search(ctx, t.Title); err == nil && strings.TrimSpace(res) != "" {
 			gb = truncateRunes(strings.TrimSpace(res), 2200)
 		}
 	}

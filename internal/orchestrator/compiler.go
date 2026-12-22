@@ -101,18 +101,18 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 	}
 
 	var toc, styleGuide, recentBriefing, relatedBookContext string
-	if o.book != nil {
+	if book := o.bookForScout(); book != nil {
 		var rawTOC string
-		if t, err := o.book.TableOfContents(ctx); err == nil {
+		if t, err := book.TableOfContents(ctx); err == nil {
 			rawTOC = t
 			toc = truncateRunes(extractCompactTOC(t), 8000)
 			if latestBrief := extractLatestBriefingSlug(t); latestBrief != "" {
-				if rawB, bErr := o.book.ReadChapter(ctx, latestBrief); bErr == nil {
+				if rawB, bErr := book.ReadChapter(ctx, latestBrief); bErr == nil {
 					recentBriefing = fmt.Sprintf("Latest briefing (%s):\n%s", latestBrief, truncateRunes(extractChapterMarkdown(rawB), 4500))
 				}
 			}
 		}
-		if rawSG, err := o.book.ReadChapter(ctx, "STYLE_GUIDE"); err == nil {
+		if rawSG, err := book.ReadChapter(ctx, "STYLE_GUIDE"); err == nil {
 			styleGuide = truncateRunes(extractChapterMarkdown(rawSG), 6500)
 		}
 		var rb strings.Builder
@@ -120,7 +120,7 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 			fmt.Fprintf(&rb, "Canonical Team & Partner Directory (match exact spellings and titles):\n%s\n", dirSnippet)
 		}
 		if q := strings.TrimSpace(title); q != "" {
-			if hits, sErr := o.book.Search(ctx, q); sErr == nil {
+			if hits, sErr := book.Search(ctx, q); sErr == nil {
 				if trimmed := strings.TrimSpace(hits); trimmed != "" && trimmed != `{"matches":[]}` {
 					if rb.Len() > 0 {
 						rb.WriteString("\n")
@@ -285,7 +285,11 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 
 	writer, hasWriter := o.compiler.(EditorialWriter)
 	surgicalWriter, hasSurgical := o.compiler.(SurgicalPatchWriter)
-	creator, hasCreator := o.book.(ghostbook.BookCreator)
+	var creator ghostbook.BookCreator
+	var hasCreator bool
+	if cb := o.bookForCompiler(); cb != nil {
+		creator, hasCreator = cb.(ghostbook.BookCreator)
+	}
 	type createdBriefing struct {
 		slug       string
 		title      string
@@ -454,8 +458,8 @@ func (o *Orchestrator) CompileAndApplyWithMeta(ctx context.Context, meta Compile
 		var baseDraftReq EditorialDraftRequest
 		usedSurgical := false
 		if (hasSurgical || hasWriter) && strings.TrimSpace(patch.OldText) == "" {
-			if o.book != nil {
-				if rawCh, rErr := o.book.ReadChapter(mutCtx, chapter); rErr == nil {
+			if book := o.bookForCompiler(); book != nil {
+				if rawCh, rErr := book.ReadChapter(mutCtx, chapter); rErr == nil {
 					existingMD = extractChapterMarkdown(rawCh)
 				}
 			}
@@ -1095,14 +1099,15 @@ func extractDirectorySlug(toc string) string {
 }
 
 func (o *Orchestrator) readDirectorySnippet(ctx context.Context, rawTOC string, maxRunes int) string {
-	if o.book == nil || strings.TrimSpace(rawTOC) == "" || maxRunes <= 0 {
+	book := o.bookForScout()
+	if book == nil || strings.TrimSpace(rawTOC) == "" || maxRunes <= 0 {
 		return ""
 	}
 	dirSlug := extractDirectorySlug(rawTOC)
 	if dirSlug == "" {
 		return ""
 	}
-	raw, err := o.book.ReadChapter(ctx, dirSlug)
+	raw, err := book.ReadChapter(ctx, dirSlug)
 	if err != nil {
 		return ""
 	}
@@ -1209,11 +1214,12 @@ func sanitizeMasterBookMarkdown(md string, isBriefing bool) string {
 }
 
 func (o *Orchestrator) appendBriefingToArchiveLog(ctx context.Context, slug, title string, eventTime time.Time, participants, updatedChapters []string) {
-	if o.book == nil || strings.TrimSpace(slug) == "" {
+	book := o.bookForCompiler()
+	if book == nil || strings.TrimSpace(slug) == "" {
 		return
 	}
 	const archiveSlug = "appendix-g-alignment-and-archive-log"
-	raw, err := o.book.ReadChapter(ctx, archiveSlug)
+	raw, err := book.ReadChapter(ctx, archiveSlug)
 	if err != nil {
 		return
 	}
@@ -1276,12 +1282,12 @@ func (o *Orchestrator) appendBriefingToArchiveLog(ctx context.Context, slug, tit
 		}
 		if lastRow != "" && sha != "" {
 			commitMsg := fmt.Sprintf("ghostteam(compiler): index %s in Appendix G log", slug)
-			if err := o.book.PatchChapterSurgical(ctx, archiveSlug, commitMsg, sha, lastRow, lastRow+"\n"+newRow); err == nil {
+			if err := book.PatchChapterSurgical(ctx, archiveSlug, commitMsg, sha, lastRow, lastRow+"\n"+newRow); err == nil {
 				return
 			}
 		}
 	}
-	_ = o.book.PatchChapter(ctx, archiveSlug, fmt.Sprintf("ghostteam(compiler): index %s in Appendix G log", slug), newRow)
+	_ = book.PatchChapter(ctx, archiveSlug, fmt.Sprintf("ghostteam(compiler): index %s in Appendix G log", slug), newRow)
 }
 
 const compilerMutationTimeout = 6 * time.Minute

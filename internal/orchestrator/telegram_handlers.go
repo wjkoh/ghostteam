@@ -327,14 +327,14 @@ func (o *Orchestrator) buildGroundedDMReply(ctx context.Context, user config.Use
 	}
 
 	var gb strings.Builder
-	if o.book != nil {
+	if book := o.bookForScout(); book != nil {
 		searchQuery := extractCompactSearchQuery(text)
-		if res, err := o.book.Search(ctx, searchQuery); err == nil && strings.TrimSpace(res) != "" {
+		if res, err := book.Search(ctx, searchQuery); err == nil && strings.TrimSpace(res) != "" {
 			gb.WriteString("Search matches:\n")
 			gb.WriteString(truncateRunes(strings.TrimSpace(res), 3000))
 			gb.WriteString("\n")
 		}
-		if toc, err := o.book.TableOfContents(ctx); err == nil && strings.TrimSpace(toc) != "" {
+		if toc, err := book.TableOfContents(ctx); err == nil && strings.TrimSpace(toc) != "" {
 			gb.WriteString("Table of contents:\n")
 			gb.WriteString(truncateRunes(extractCompactTOC(toc), 4000))
 		}

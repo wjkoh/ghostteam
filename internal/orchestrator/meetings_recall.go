@@ -192,8 +192,8 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 		if audioLLM, ok := o.synth.(MeetingAudioTranscriber); ok {
 			if mp3Bytes, rErr := os.ReadFile(art.AudioPath); rErr == nil && len(mp3Bytes) > 0 {
 				var toc string
-				if o.book != nil {
-					if t, tErr := o.book.TableOfContents(ctx); tErr == nil {
+				if book := o.bookForScout(); book != nil {
+					if t, tErr := book.TableOfContents(ctx); tErr == nil {
 						toc = truncateRunes(extractCompactTOC(t), 4000)
 						if dir := o.readDirectorySnippet(ctx, t, 2500); dir != "" {
 							toc = strings.TrimSpace(toc + "\n\nCanonical Team & Partner Name Spellings:\n" + dir)

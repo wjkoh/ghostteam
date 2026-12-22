@@ -286,8 +286,8 @@ func (o *Orchestrator) SyncBoard(ctx context.Context) (string, error) {
 		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n", t.ID, t.Chapter, t.Status, res)
 	}
 	md := b.String()
-	if o.book != nil {
-		if err := o.book.PatchChapter(ctx, "board", "ghostteam: sync /board gap tracker", md); err != nil {
+	if book := o.bookForCompiler(); book != nil {
+		if err := book.PatchChapter(ctx, "board", "ghostteam: sync /board gap tracker", md); err != nil {
 			return md, err
 		}
 	}
@@ -309,8 +309,8 @@ func (o *Orchestrator) ApplyCitedPatch(ctx context.Context, user config.User, ti
 
 	body := fmt.Sprintf("%s\n\nSource: %s (%s)", strings.TrimSpace(proposedContent), strings.TrimSpace(citation), time.Now().UTC().Format("2006-01-02"))
 	commitMsg := fmt.Sprintf("ghostteam: update %s (%s)", strings.TrimSpace(chapter), strings.TrimSpace(ticketID))
-	if o.book != nil {
-		if err := o.book.PatchChapter(ctx, chapter, commitMsg, body); err != nil {
+	if book := o.bookForCompiler(); book != nil {
+		if err := book.PatchChapter(ctx, chapter, commitMsg, body); err != nil {
 			return "", err
 		}
 	}

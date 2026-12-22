@@ -192,8 +192,8 @@ func (o *Orchestrator) AnswerExternalAgentQuery(ctx context.Context, callerUserI
 
 	// Deterministic offline fallback grounded strictly in Master Book + caller-accessible private notes.
 	var parts []string
-	if o.book != nil {
-		if hits, err := o.book.Search(ctx, question); err == nil && strings.TrimSpace(hits) != "" {
+	if book := o.bookForScout(); book != nil {
+		if hits, err := book.Search(ctx, question); err == nil && strings.TrimSpace(hits) != "" {
 			parts = append(parts, "Master Book matches:\n"+truncateRunes(strings.TrimSpace(hits), 1500))
 		}
 	}

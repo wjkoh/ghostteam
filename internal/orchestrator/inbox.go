@@ -290,13 +290,14 @@ func isSafeProbeURL(rawURL, allowedBaseURL string) bool {
 }
 
 func (o *Orchestrator) probeMCPTool(ctx context.Context, wantTool string, cache *inboxReadinessCache) bool {
-	if wantTool == "" || o.book == nil {
+	book := o.bookForCompiler()
+	if wantTool == "" || book == nil {
 		return false
 	}
 	if !cache.mcpLoaded {
 		cache.mcpLoaded = true
 		cache.mcpTools = make(map[string]bool)
-		if oc, ok := o.book.(ghostbook.OntologyClient); ok {
+		if oc, ok := book.(ghostbook.OntologyClient); ok {
 			probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			tools, err := oc.ListMCPTools(probeCtx)
 			cancel()

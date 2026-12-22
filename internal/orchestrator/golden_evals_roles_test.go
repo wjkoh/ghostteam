@@ -17,14 +17,18 @@ type stubRoleBookClient struct {
 	readCalls   int
 	tocCalls    int
 	patchCalls  int
+	createCalls int
 }
 
 func (s *stubRoleBookClient) Search(context.Context, string) (string, error) {
 	s.searchCalls++
 	return "ok-search", nil
 }
-func (s *stubRoleBookClient) ReadChapter(context.Context, string) (string, error) {
+func (s *stubRoleBookClient) ReadChapter(_ context.Context, slug string) (string, error) {
 	s.readCalls++
+	if slug == "appendix-g-alignment-and-archive-log" {
+		return "revision: rev1\n\n## 2. Active Rolling Briefings\n| Date | Briefing | Participants | Chapters |\n| :--- | :--- | :--- | :--- |\n| **2026-12-20** | [Prior](/chapters/briefing-2026-12-20-prior) | Team | Active |\n## 3. Archive\n", nil
+	}
 	return "revision: rev1\n\n# Chapter\nhello", nil
 }
 func (s *stubRoleBookClient) TableOfContents(context.Context) (string, error) {
@@ -37,6 +41,10 @@ func (s *stubRoleBookClient) PatchChapter(context.Context, string, string, strin
 }
 func (s *stubRoleBookClient) PatchChapterSurgical(context.Context, string, string, string, string, string) error {
 	s.patchCalls++
+	return nil
+}
+func (s *stubRoleBookClient) CreateChapter(context.Context, string, string, string, string, string, string) error {
+	s.createCalls++
 	return nil
 }
 
@@ -108,9 +116,57 @@ func TestGoldenEvalPRCapturePreTruncationScrubAndRoleBookRouting(t *testing.T) {
 	}, "test citation"); err != nil {
 		t.Fatalf("applyPatchToGhostbook: %v", err)
 	}
-	if compilerBook.patchCalls != 1 || defaultBook.patchCalls != 0 || scoutBook.patchCalls != 0 {
-		t.Fatalf("expected compiler patch strictly on compilerBook, got compiler=%d default=%d scout=%d",
+	if _, err := orch.SyncBoard(ctx); err != nil {
+		t.Fatalf("SyncBoard: %v", err)
+	}
+	orch.appendBriefingToArchiveLog(ctx, "briefing-2026-12-21-role-routing", "Role Routing", time.Date(2026, 12, 21, 18, 0, 0, 0, time.UTC), []string{"Alice Smith"}, []string{"01-overview"})
+	if compilerBook.patchCalls != 3 || defaultBook.patchCalls != 0 || scoutBook.patchCalls != 0 {
+		t.Fatalf("expected all compiler writes strictly on compilerBook, got compiler=%d default=%d scout=%d",
 			compilerBook.patchCalls, defaultBook.patchCalls, scoutBook.patchCalls)
+	}
+	if defaultBook.readCalls != 0 || defaultBook.tocCalls != 0 || defaultBook.createCalls != 0 {
+		t.Fatalf("expected zero leakage to defaultBook, got %+v", defaultBook)
+	}
+
+	// Verify CreateChapter during CompileAndApplyWithMeta uses compilerBook, while context reads use scoutBook.
+	comp := &fakeCompiler{
+		res: CompilationResult{
+			NewChapters: []ChapterCreateProposal{{
+				Slug:       "briefing-2026-12-21-role-check",
+				Title:      "Role Check Briefing",
+				ParentSlug: "appendix-g-alignment-and-archive-log",
+				Risk:       "low",
+				Summary:    "Verify create_chapter uses compiler role token",
+				Content:    "# Role Check Briefing\n\nVerified summary.\n",
+			}},
+		},
+	}
+	orchWithComp := New(Dependencies{
+		Whitelist:         wl,
+		Store:             st,
+		Policy:            pol,
+		Telegram:          tg,
+		GhostBook:         defaultBook,
+		ScoutGhostBook:    scoutBook,
+		CompilerGhostBook: compilerBook,
+		Compiler:          comp,
+	})
+	if _, err := orchWithComp.CompileAndApplyWithMeta(ctx, CompileMeta{
+		SourceKind:  "meeting",
+		SourceRef:   "mtg-role-check",
+		Title:       "Role Check",
+		RawContent:  "Team aligned on single compiler author identity.",
+		OwnerUserID: 10001,
+		EventTime:   time.Date(2026, 12, 21, 18, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("CompileAndApplyWithMeta: %v", err)
+	}
+	if compilerBook.createCalls != 1 || defaultBook.createCalls != 0 || scoutBook.createCalls != 0 {
+		t.Fatalf("expected CreateChapter strictly on compilerBook, got compiler=%d default=%d scout=%d",
+			compilerBook.createCalls, defaultBook.createCalls, scoutBook.createCalls)
+	}
+	if defaultBook.searchCalls != 0 || defaultBook.readCalls != 0 || defaultBook.tocCalls != 0 || defaultBook.patchCalls != 0 {
+		t.Fatalf("expected zero leakage to defaultBook during compile, got %+v", defaultBook)
 	}
 
 	// 3. Env token resolution falls back cleanly to GHOSTBOOK_BEARER_TOKEN when role token is unset.

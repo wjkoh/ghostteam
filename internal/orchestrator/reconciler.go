@@ -51,7 +51,7 @@ func (o *Orchestrator) ResolveOpinionReconciliation(ctx context.Context, aprID, 
 		}
 
 		chapter := strings.TrimSpace(meta.Chapter)
-		if chapter != "" && o.book != nil {
+		if chapter != "" && o.bookForCompiler() != nil {
 			check, gErr := o.gate.CheckContradiction(ctx, chapter, resolved)
 			if gErr != nil {
 				return apr, gErr
@@ -104,7 +104,7 @@ func (o *Orchestrator) ResolveOpinionReconciliation(ctx context.Context, aprID, 
 		}
 
 		chapter := strings.TrimSpace(meta.Chapter)
-		if chapter != "" && o.book != nil {
+		if chapter != "" && o.bookForCompiler() != nil {
 			patch := ChapterPatchProposal{
 				Chapter: chapter,
 				Risk:    "low",

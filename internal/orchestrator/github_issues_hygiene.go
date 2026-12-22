@@ -432,8 +432,8 @@ func (o *Orchestrator) computeHygieneSignalFingerprint(ctx context.Context) (str
 	var fpParts []string
 	var summary strings.Builder
 
-	if o.book != nil {
-		if watcher, ok := o.book.(ghostbook.BookWatcher); ok {
+	if book := o.bookForScout(); book != nil {
+		if watcher, ok := book.(ghostbook.BookWatcher); ok {
 			if commits, err := watcher.ListRecentChanges(ctx, 5); err == nil && len(commits) > 0 {
 				fpParts = append(fpParts, "book:"+commits[0].CommitSHA)
 				summary.WriteString("Recent Master Book commits:\n")
