@@ -5,13 +5,14 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
-	_ "embed"
+	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
 	"html/template"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -92,6 +93,24 @@ func (d *Dashboard) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/partials/activity", d.handleActivityPartial)
 	mux.HandleFunc("/static/dashboard.css", d.handleStaticCSS)
 	mux.HandleFunc("/static/htmx.min.js", d.handleStaticHTMX)
+	mux.Handle("/static/css/", http.StripPrefix("/static/", d.monographAssetsHandler()))
+	mux.Handle("/static/fonts/", http.StripPrefix("/static/", d.monographAssetsHandler()))
+}
+
+func (d *Dashboard) monographAssetsHandler() http.Handler {
+	sub, err := fs.Sub(monographStaticFS, "static")
+	if err != nil {
+		return http.NotFoundHandler()
+	}
+	fileServer := http.FileServer(http.FS(sub))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		fileServer.ServeHTTP(w, r)
+	})
 }
 
 func (d *Dashboard) handleStaticCSS(w http.ResponseWriter, r *http.Request) {
@@ -1104,3 +1123,6 @@ var dashboardCSS []byte
 
 //go:embed static/htmx.min.js
 var htmxMinJS []byte
+
+//go:embed static/css/monograph-console.css static/fonts/source-sans-3-normal.woff2 static/fonts/jetbrains-mono-normal.woff2 static/fonts/jetbrains-mono-italic.woff2
+var monographStaticFS embed.FS
