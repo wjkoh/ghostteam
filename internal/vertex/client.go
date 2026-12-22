@@ -286,6 +286,45 @@ func (c *Client) GenerateWithThinking(
 	return c.generateWithMedia(ctx, model, thinkingLevel, systemPrompt, userPrompt, inlineMime, inlineBytes, "", jsonMode)
 }
 
+// FileDataPart represents a multimodal fileData attachment (e.g. GCS image/jpeg keyframe)
+// with an optional preceding text caption/timestamp label.
+type FileDataPart struct {
+	MimeType string
+	FileURI  string
+	Caption  string
+}
+
+// GenerateWithFiles invokes the specified model with a text prompt plus zero or more
+// multimodal fileData parts (such as GCS JPEG keyframes).
+func (c *Client) GenerateWithFiles(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	userPrompt string,
+	files []FileDataPart,
+	jsonMode bool,
+) (string, error) {
+	parts := []map[string]any{{"text": userPrompt}}
+	for _, f := range files {
+		uri := strings.TrimSpace(f.FileURI)
+		mime := strings.TrimSpace(f.MimeType)
+		if uri == "" || mime == "" {
+			continue
+		}
+		if capText := strings.TrimSpace(f.Caption); capText != "" {
+			parts = append(parts, map[string]any{"text": capText})
+		}
+		parts = append(parts, map[string]any{
+			"fileData": map[string]any{
+				"mimeType": mime,
+				"fileUri":  uri,
+			},
+		})
+	}
+	return c.generateWithParts(ctx, model, thinkingLevel, systemPrompt, parts, jsonMode)
+}
+
 // UploadMediaToGCS uploads binary media (e.g. a 1-hour meeting MP3) to GCS using keyless GCE workload identity
 // and returns the gs://bucket/object URI for Vertex AI fileData multimodal ingestion.
 func (c *Client) UploadMediaToGCS(ctx context.Context, bucket, objectName, mimeType string, data []byte) (string, error) {
@@ -432,6 +471,24 @@ func (c *Client) generateWithMedia(
 				},
 			})
 		}
+	}
+	return c.generateWithParts(ctx, model, thinkingLevel, systemPrompt, parts, jsonMode)
+}
+
+func (c *Client) generateWithParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	parts []map[string]any,
+	jsonMode bool,
+) (string, error) {
+	if c == nil || !c.cfg.Enabled() {
+		return "", ErrNotConfigured
+	}
+	cfg := c.cfg.Normalized()
+	if strings.TrimSpace(model) == "" {
+		model = cfg.NeonModel
 	}
 
 	genCfg := map[string]any{}

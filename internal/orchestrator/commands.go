@@ -299,7 +299,8 @@ func (o *Orchestrator) handleJoinMeetingCommand(ctx context.Context, user config
 	}
 
 	bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
-		MeetingURL: meetingURL,
+		MeetingURL:   meetingURL,
+		CaptureVideo: o.wl.EnableMeetingVideoScreenshots,
 		Metadata: map[string]string{
 			"team_id":      o.wl.TeamID,
 			"requested_by": fmt.Sprintf("%d", user.TelegramID),
@@ -331,7 +332,8 @@ func (o *Orchestrator) executeMeetingJoinApproval(ctx context.Context, apr store
 		return err
 	}
 	bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
-		MeetingURL: meta.MeetingURL,
+		MeetingURL:   meta.MeetingURL,
+		CaptureVideo: o.wl.EnableMeetingVideoScreenshots,
 		Metadata: map[string]string{
 			"team_id":      o.wl.TeamID,
 			"requested_by": fmt.Sprintf("%d", meta.RequestedBy),

@@ -73,10 +73,11 @@ func (c Config) Enabled() bool {
 
 // BotRequest configures a silent meeting bot launch or scheduled join_at dispatch.
 type BotRequest struct {
-	MeetingURL string
-	BotName    string
-	JoinAt     *time.Time
-	Metadata   map[string]string
+	MeetingURL   string
+	BotName      string
+	JoinAt       *time.Time
+	Metadata     map[string]string
+	CaptureVideo bool
 }
 
 // ChatMessage represents a single in-meeting chat message captured by Recall participant events.
@@ -209,20 +210,27 @@ func (c *Client) CreateBot(ctx context.Context, req BotRequest) (Bot, error) {
 		botName = c.cfg.BotName
 	}
 
-	body := map[string]any{
-		"meeting_url": meetingURL,
-		"bot_name":    botName,
-		"recording_config": map[string]any{
-			"video_mixed_mp4":    nil,
-			"audio_mixed_mp3":    map[string]any{},
-			"participant_events": map[string]any{},
-			"meeting_metadata":   map[string]any{},
-			"transcript": map[string]any{
-				"provider": map[string]any{
-					"recallai_streaming": map[string]any{},
-				},
+	recCfg := map[string]any{
+		"video_mixed_mp4":    nil,
+		"audio_mixed_mp3":    map[string]any{},
+		"participant_events": map[string]any{},
+		"meeting_metadata":   map[string]any{},
+		"transcript": map[string]any{
+			"provider": map[string]any{
+				"recallai_streaming": map[string]any{},
 			},
 		},
+	}
+	if req.CaptureVideo {
+		recCfg["video_mixed_mp4"] = map[string]any{}
+		recCfg["video_mixed_layout"] = "speaker_view"
+		recCfg["video_mixed_participant_video_when_screenshare"] = "beside"
+	}
+
+	body := map[string]any{
+		"meeting_url":      meetingURL,
+		"bot_name":         botName,
+		"recording_config": recCfg,
 	}
 	if req.JoinAt != nil && !req.JoinAt.IsZero() {
 		body["join_at"] = req.JoinAt.UTC().Format(time.RFC3339)
@@ -767,7 +775,7 @@ func (c *Client) WebhookHandler(onEvent WebhookHandler) http.Handler {
 
 func isArtifactReadyEvent(event string) bool {
 	switch strings.TrimSpace(event) {
-	case "bot.done", "recording.done", "transcript.done", "participant_events.done", "audio_mixed.done":
+	case "bot.done", "recording.done", "transcript.done", "participant_events.done", "audio_mixed.done", "video_mixed.done":
 		return true
 	default:
 		return false

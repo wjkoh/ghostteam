@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -151,7 +152,7 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	switch kind {
-	case "ping", "audio_slice", "web_snapshot", "agent_task":
+	case "ping", "audio_slice", "web_snapshot", "agent_task", "video_keyframes":
 	default:
 		return Execution{}, fmt.Errorf("%w: unsupported kind %q", ErrInvalidTask, req.Kind)
 	}
@@ -162,6 +163,11 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	payloadJSON := strings.TrimSpace(req.PayloadJSON)
 	if payloadJSON == "" {
 		payloadJSON = "{}"
+	}
+	if kind == "video_keyframes" {
+		if err := validateVideoKeyframesPayload(payloadJSON); err != nil {
+			return Execution{}, fmt.Errorf("%w: %v", ErrInvalidTask, err)
+		}
 	}
 	resultURI := strings.TrimSpace(req.ResultGCSURI)
 	if resultURI == "" && cfg.ResultBucket != "" {
@@ -344,4 +350,78 @@ func (c *Client) WaitForResult(ctx context.Context, gsURI string, pollInterval, 
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// ValidateMediaURL enforces fail-closed HTTPS SSRF validation for remote media URLs
+// dispatched to ephemeral Cloud Run workers.
+func ValidateMediaURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return errors.New("invalid media URL")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return errors.New("media URL must use https")
+	}
+	if u.User != nil {
+		return errors.New("media URL must not include userinfo")
+	}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" {
+		return errors.New("media URL missing host")
+	}
+	if host == "localhost" || host == "metadata" || host == "metadata.google.internal" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".arpa") {
+		return fmt.Errorf("media URL host %q is blocked", host)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
+			addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+			addr.IsMulticast() || addr.IsUnspecified() ||
+			cgnatPrefix.Contains(addr) {
+			return fmt.Errorf("media URL IP %q is not globally routable", host)
+		}
+	}
+	return nil
+}
+
+func validateVideoKeyframesPayload(payloadJSON string) error {
+	var p struct {
+		VideoURL        string  `json:"video_url"`
+		OutputGCSPrefix string  `json:"output_gcs_prefix"`
+		MaxKeyframes    int     `json:"max_keyframes"`
+		SceneThreshold  float64 `json:"scene_threshold"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+		return fmt.Errorf("invalid video_keyframes payload JSON: %w", err)
+	}
+	if err := ValidateMediaURL(p.VideoURL); err != nil {
+		return err
+	}
+	if p.OutputGCSPrefix != "" {
+		trimmed := strings.TrimSpace(p.OutputGCSPrefix)
+		if !strings.HasPrefix(trimmed, "gs://") {
+			return errors.New("output_gcs_prefix must start with gs://")
+		}
+		rest := strings.TrimPrefix(trimmed, "gs://")
+		parts := strings.SplitN(rest, "/", 2)
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return errors.New("output_gcs_prefix must include bucket and prefix")
+		}
+		if strings.Contains(trimmed, "..") {
+			return errors.New("output_gcs_prefix must not contain path traversal")
+		}
+	}
+	if p.MaxKeyframes < 0 || p.MaxKeyframes > 24 {
+		return fmt.Errorf("max_keyframes %d out of range [0, 24]", p.MaxKeyframes)
+	}
+	if p.SceneThreshold < 0 || p.SceneThreshold > 1 {
+		return fmt.Errorf("scene_threshold %v out of range [0, 1]", p.SceneThreshold)
+	}
+	return nil
 }

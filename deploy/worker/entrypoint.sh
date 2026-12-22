@@ -112,6 +112,186 @@ case "$TASK_KIND" in
       '{status:"ok", task_id:$task_id, kind:$kind, slices:$slices}' > "$RESULT_FILE"
     ;;
 
+  video_keyframes)
+    video_url=$(python3 -c 'import json,os; print(json.loads(os.environ["TASK_PAYLOAD_JSON"]).get("video_url",""))')
+    out_gcs_prefix=$(python3 -c 'import json,os; print(json.loads(os.environ["TASK_PAYLOAD_JSON"]).get("output_gcs_prefix",""))')
+    max_keyframes=$(python3 -c 'import json,os; v=int(json.loads(os.environ["TASK_PAYLOAD_JSON"]).get("max_keyframes",12) or 12); print(max(1,min(24,v)))')
+    scene_threshold=$(python3 -c 'import json,os; v=float(json.loads(os.environ["TASK_PAYLOAD_JSON"]).get("scene_threshold",0.25) or 0.25); print(max(0.05,min(0.95,v)))')
+    if [[ -z "$video_url" ]]; then
+      echo "video_keyframes requires video_url" >&2
+      exit 2
+    fi
+    if [[ -z "$out_gcs_prefix" ]]; then
+      echo "video_keyframes requires output_gcs_prefix" >&2
+      exit 2
+    fi
+
+    input_video="$TMPDIR/input.mp4"
+    python3 - "$video_url" "$input_video" <<'PY'
+import ipaddress, socket, sys, urllib.error, urllib.parse, urllib.request
+
+MAX_VIDEO_BYTES = 512 * 1024 * 1024
+MAX_REDIRECTS = 5
+CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+def validate_media_url(raw_url: str) -> str:
+    u = urllib.parse.urlparse(raw_url.strip())
+    if u.scheme.lower() != "https":
+        raise ValueError(f"blocked non-https scheme: {u.scheme!r}")
+    if u.username is not None or u.password is not None:
+        raise ValueError("blocked userinfo in media URL")
+    host = (u.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("missing host in media URL")
+    if host in ("localhost", "metadata", "metadata.google.internal") or host.endswith((".localhost", ".local", ".internal", ".arpa")):
+        raise ValueError(f"blocked media host: {host!r}")
+    port = u.port or 443
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"DNS resolution failed for {host!r}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"no DNS results for {host!r}")
+    for _, _, _, _, sockaddr in infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if (not ip.is_global) or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            raise ValueError(f"blocked non-global IP {ip} for {host!r}")
+        if isinstance(ip, ipaddress.IPv4Address) and ip in CGNAT:
+            raise ValueError(f"blocked CGNAT IP {ip} for {host!r}")
+    return raw_url.strip()
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self):
+        super().__init__()
+        self._hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._hops += 1
+        if self._hops > MAX_REDIRECTS:
+            raise urllib.error.HTTPError(req.full_url, code, "too many redirects", headers, fp)
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        validate_media_url(target)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+url, dst = sys.argv[1], sys.argv[2]
+validate_media_url(url)
+opener = urllib.request.build_opener(SafeRedirectHandler())
+req = urllib.request.Request(url, headers={"User-Agent": "ghostteam-worker/1.0"})
+total = 0
+with opener.open(req, timeout=120) as resp, open(dst, "wb") as out:
+    while True:
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_VIDEO_BYTES:
+            raise ValueError(f"video exceeds {MAX_VIDEO_BYTES} byte cap")
+        out.write(chunk)
+PY
+
+    mkdir -p "$TMPDIR/scene_frames" "$TMPDIR/selected_frames"
+    scene_log="$TMPDIR/ffmpeg_scene.log"
+    ffmpeg -hide_banner -loglevel info -y -i "$input_video" \
+      -vf "select='gt(scene,${scene_threshold})',scale='min(1280,iw)':-2,showinfo" \
+      -vsync vfr -q:v 3 "$TMPDIR/scene_frames/frame_%04d.jpg" 2>"$scene_log" || true
+
+    manifest_json=$(python3 - "$input_video" "$TMPDIR/scene_frames" "$TMPDIR/selected_frames" "$scene_log" "$max_keyframes" <<'PY'
+import glob, json, os, re, shutil, subprocess, sys
+
+video_path, scene_dir, selected_dir, log_path, max_kf = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+
+def probe_duration(path: str) -> float:
+    try:
+        out = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path],
+            text=True, timeout=30
+        ).strip()
+        val = float(out)
+        return val if val > 0 else 0.0
+    except Exception:
+        return 0.0
+
+scene_files = sorted(glob.glob(os.path.join(scene_dir, "frame_*.jpg")))
+pts_times = []
+if os.path.exists(log_path):
+    with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            m = re.search(r"pts_time:([0-9]+(?:\.[0-9]+)?)", line)
+            if m:
+                pts_times.append(float(m.group(1)))
+
+candidates = []
+for idx, fpath in enumerate(scene_files):
+    ts = pts_times[idx] if idx < len(pts_times) else 0.0
+    candidates.append((fpath, round(ts, 2)))
+
+if len(candidates) < 3:
+    dur = probe_duration(video_path)
+    target = min(max_kf, max(3, int(dur // 60) + 1)) if dur > 0 else min(max_kf, 3)
+    candidates = []
+    for i in range(target):
+        ts = round((dur * (i + 0.5) / target), 2) if dur > 0 else float(i)
+        out_jpg = os.path.join(scene_dir, f"even_{i+1:04d}.jpg")
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-ss", f"{ts:.2f}", "-i", video_path,
+            "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "3", out_jpg
+        ]
+        subprocess.run(cmd, check=False, timeout=30)
+        if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+            candidates.append((out_jpg, ts))
+
+if len(candidates) > max_kf:
+    if max_kf == 1:
+        candidates = [candidates[0]]
+    else:
+        step = (len(candidates) - 1) / float(max_kf - 1)
+        candidates = [candidates[round(i * step)] for i in range(max_kf)]
+
+selected = []
+for idx, (src_path, ts) in enumerate(candidates, start=1):
+    dst_name = f"frame_{idx:03d}.jpg"
+    dst_path = os.path.join(selected_dir, dst_name)
+    shutil.copy2(src_path, dst_path)
+    mins = int(ts) // 60
+    secs = int(ts) % 60
+    selected.append({
+        "file": dst_path,
+        "name": dst_name,
+        "timestamp_sec": ts,
+        "label": f"{mins:02d}:{secs:02d}",
+    })
+
+print(json.dumps(selected))
+PY
+)
+
+    uploaded_frames="[]"
+    while IFS=$'\t' read -r fpath fname ts label; do
+      [[ -z "$fpath" ]] && continue
+      dest_uri="${out_gcs_prefix%/}/${fname}"
+      upload_gcs "$fpath" "$dest_uri" "image/jpeg"
+      uploaded_frames=$(python3 -c 'import json,sys; arr=json.loads(sys.argv[1]); arr.append({"gcs_uri": sys.argv[2], "timestamp_sec": float(sys.argv[3]), "label": sys.argv[4]}); print(json.dumps(arr))' "$uploaded_frames" "$dest_uri" "$ts" "$label")
+    done < <(python3 -c 'import json,sys
+for item in json.loads(sys.argv[1]):
+    print(f"{item[\"file\"]}\t{item[\"name\"]}\t{item[\"timestamp_sec\"]}\t{item[\"label\"]}")' "$manifest_json")
+
+    python3 - "$TASK_ID" "$out_gcs_prefix" "$uploaded_frames" <<'PY' >"$RESULT_FILE"
+import json, sys
+task_id, prefix, frames = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+print(json.dumps({
+    "status": "ok",
+    "task_id": task_id,
+    "kind": "video_keyframes",
+    "output_gcs_prefix": prefix,
+    "frame_count": len(frames),
+    "frames": frames,
+}))
+PY
+    ;;
+
   web_snapshot)
     TARGET_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.url // empty')
     if [[ "$TARGET_URL" != https://* ]]; then
