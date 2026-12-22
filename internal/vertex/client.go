@@ -406,15 +406,6 @@ func (c *Client) generateWithMedia(
 	fileURI string,
 	jsonMode bool,
 ) (string, error) {
-	cfg := c.cfg.Normalized()
-	if !cfg.Enabled() {
-		return "", ErrNotConfigured
-	}
-	model = strings.TrimSpace(model)
-	if model == "" {
-		model = cfg.NeonModel
-	}
-
 	parts := []map[string]any{{"text": userPrompt}}
 	if strings.TrimSpace(mediaMime) != "" {
 		if strings.TrimSpace(fileURI) != "" {
@@ -432,6 +423,26 @@ func (c *Client) generateWithMedia(
 				},
 			})
 		}
+	}
+	return c.GenerateWithParts(ctx, model, thinkingLevel, systemPrompt, parts, jsonMode)
+}
+
+// GenerateWithParts sends an explicit multimodal user parts slice (text + fileData/inlineData) to Gemini.
+func (c *Client) GenerateWithParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	parts []map[string]any,
+	jsonMode bool,
+) (string, error) {
+	cfg := c.cfg.Normalized()
+	if !cfg.Enabled() {
+		return "", ErrNotConfigured
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		model = cfg.NeonModel
 	}
 
 	genCfg := map[string]any{}

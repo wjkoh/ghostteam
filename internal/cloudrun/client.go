@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -85,7 +86,7 @@ func (c Config) Enabled() bool {
 // JobRequest describes an isolated ephemeral worker execution.
 type JobRequest struct {
 	TaskID       string
-	Kind         string // "ping" | "audio_slice" | "web_snapshot" | "agent_task"
+	Kind         string // "ping" | "audio_slice" | "web_snapshot" | "agent_task" | "video_keyframes"
 	PayloadJSON  string
 	ResultGCSURI string
 }
@@ -151,7 +152,7 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	switch kind {
-	case "ping", "audio_slice", "web_snapshot", "agent_task":
+	case "ping", "audio_slice", "web_snapshot", "agent_task", "video_keyframes":
 	default:
 		return Execution{}, fmt.Errorf("%w: unsupported kind %q", ErrInvalidTask, req.Kind)
 	}
@@ -162,6 +163,11 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	payloadJSON := strings.TrimSpace(req.PayloadJSON)
 	if payloadJSON == "" {
 		payloadJSON = "{}"
+	}
+	if kind == "video_keyframes" {
+		if err := validateVideoKeyframesPayload(payloadJSON); err != nil {
+			return Execution{}, fmt.Errorf("%w: %v", ErrInvalidTask, err)
+		}
 	}
 	resultURI := strings.TrimSpace(req.ResultGCSURI)
 	if resultURI == "" && cfg.ResultBucket != "" {
@@ -344,4 +350,79 @@ func (c *Client) WaitForResult(ctx context.Context, gsURI string, pollInterval, 
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+// ValidateVideoURL enforces fail-closed SSRF guardrails on remote video URLs
+// before dispatching them to ephemeral Cloud Run workers.
+func ValidateVideoURL(rawURL string) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return errors.New("video_url is required")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid video_url: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("video_url must use https scheme, got %q", u.Scheme)
+	}
+	if u.User != nil {
+		return errors.New("video_url must not contain userinfo")
+	}
+	host := strings.ToLower(strings.TrimRight(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return errors.New("video_url missing host")
+	}
+	if host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		host == "metadata" ||
+		host == "metadata.google.internal" ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".local") {
+		return fmt.Errorf("video_url host %q is blocked", host)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if !addr.IsGlobalUnicast() ||
+			addr.IsPrivate() ||
+			addr.IsLoopback() ||
+			addr.IsLinkLocalUnicast() ||
+			addr.IsLinkLocalMulticast() ||
+			addr.IsMulticast() ||
+			addr.IsUnspecified() ||
+			cgnatPrefix.Contains(addr) {
+			return fmt.Errorf("video_url IP %q is not a public routable address", host)
+		}
+	}
+	return nil
+}
+
+func validateVideoKeyframesPayload(payloadJSON string) error {
+	var p struct {
+		VideoURL        string  `json:"video_url"`
+		OutputGCSPrefix string  `json:"output_gcs_prefix"`
+		MaxKeyframes    int     `json:"max_keyframes"`
+		SceneThreshold  float64 `json:"scene_threshold"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+		return fmt.Errorf("invalid video_keyframes payload json: %w", err)
+	}
+	if err := ValidateVideoURL(p.VideoURL); err != nil {
+		return err
+	}
+	prefix := strings.TrimSpace(p.OutputGCSPrefix)
+	rest := strings.TrimPrefix(prefix, "gs://")
+	slash := strings.IndexByte(rest, '/')
+	if !strings.HasPrefix(prefix, "gs://") || slash <= 0 || slash >= len(rest)-1 {
+		return fmt.Errorf("invalid output_gcs_prefix %q", p.OutputGCSPrefix)
+	}
+	if p.MaxKeyframes < 0 || p.MaxKeyframes > 24 {
+		return fmt.Errorf("max_keyframes %d out of bounds [1..24]", p.MaxKeyframes)
+	}
+	if p.SceneThreshold < 0 || p.SceneThreshold > 1.0 {
+		return fmt.Errorf("scene_threshold %v out of bounds (0..1]", p.SceneThreshold)
+	}
+	return nil
 }
