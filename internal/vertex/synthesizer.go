@@ -268,7 +268,37 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		}
 	}
 
-	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	var mediaParts []MediaPart
+	for _, kf := range req.Keyframes {
+		uri := strings.TrimSpace(kf.GCSURI)
+		if uri == "" {
+			continue
+		}
+		label := strings.TrimSpace(kf.Label)
+		if label == "" {
+			mins := int(kf.TimestampSec) / 60
+			secs := int(kf.TimestampSec) % 60
+			label = fmt.Sprintf("%02d:%02d", mins, secs)
+		}
+		mediaParts = append(mediaParts, MediaPart{
+			MimeType: "image/jpeg",
+			FileURI:  uri,
+			Caption:  fmt.Sprintf("[Meeting video keyframe at %s (%.1fs)]", label, kf.TimestampSec),
+		})
+	}
+	if len(mediaParts) > 0 {
+		sysPrompt += " Attached meeting video keyframes show shared screens, slide decks, live demos, and participant camera views. " +
+			"Extract concrete details clearly visible on shared screens (UI architecture, slide figures, URLs, product screens) and cross-check camera views for speaker attribution. " +
+			"Never hallucinate or guess unreadable or blurry pixels."
+	}
+
+	var out string
+	var err error
+	if len(mediaParts) > 0 {
+		out, err = s.client.GenerateWithMediaParts(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), mediaParts, false)
+	} else {
+		out, err = s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	}
 	if err != nil {
 		return "", err
 	}

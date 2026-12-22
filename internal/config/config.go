@@ -76,6 +76,8 @@ type Whitelist struct {
 	SelfImproveMaxPRsPerDay              int                  `json:"self_improve_max_prs_per_day,omitempty"`
 	SelfImproveMinScore                  float64              `json:"self_improve_min_score,omitempty"`
 	SelfImproveRequireApproval           bool                 `json:"self_improve_require_approval,omitempty"`
+	EnableMeetingVideoScreenshots        bool                 `json:"enable_meeting_video_screenshots,omitempty"`
+	MaxMeetingVideoKeyframes             int                  `json:"max_meeting_video_keyframes,omitempty"`
 	PRCommitAuthor                       string               `json:"pr_commit_author,omitempty"`
 	PRCoAuthor                           string               `json:"pr_co_author,omitempty"`
 	PRReviewers                          []string             `json:"pr_reviewers,omitempty"`
@@ -398,4 +400,20 @@ func (w *Whitelist) AdminUsers() []User {
 		}
 	}
 	return admins
+}
+
+const (
+	DefaultMaxMeetingVideoKeyframes = 12
+	MaxMeetingVideoKeyframesCap     = 24
+)
+
+// EffectiveMaxMeetingVideoKeyframes returns the bounded keyframe cap (default 12, max 24).
+func (w *Whitelist) EffectiveMaxMeetingVideoKeyframes() int {
+	if w == nil || w.MaxMeetingVideoKeyframes <= 0 {
+		return DefaultMaxMeetingVideoKeyframes
+	}
+	if w.MaxMeetingVideoKeyframes > MaxMeetingVideoKeyframesCap {
+		return MaxMeetingVideoKeyframesCap
+	}
+	return w.MaxMeetingVideoKeyframes
 }

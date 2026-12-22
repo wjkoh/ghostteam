@@ -288,8 +288,9 @@ func (o *Orchestrator) handleInboundCalendarICS(ctx context.Context, senderEmail
 				return nil
 			}
 			bot, bErr := o.recall.CreateBot(ctx, recall.BotRequest{
-				MeetingURL: ev.MeetingURL,
-				JoinAt:     joinAt,
+				MeetingURL:   ev.MeetingURL,
+				JoinAt:       joinAt,
+				CaptureVideo: o.wl != nil && o.wl.EnableMeetingVideoScreenshots,
 				Metadata: map[string]string{
 					"team_id":     o.wl.TeamID,
 					"meeting_uid": meetingKey,

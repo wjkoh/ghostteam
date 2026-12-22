@@ -73,10 +73,11 @@ func (c Config) Enabled() bool {
 
 // BotRequest configures a silent meeting bot launch or scheduled join_at dispatch.
 type BotRequest struct {
-	MeetingURL string
-	BotName    string
-	JoinAt     *time.Time
-	Metadata   map[string]string
+	MeetingURL   string
+	BotName      string
+	JoinAt       *time.Time
+	Metadata     map[string]string
+	CaptureVideo bool
 }
 
 // ChatMessage represents a single in-meeting chat message captured by Recall participant events.
@@ -209,20 +210,26 @@ func (c *Client) CreateBot(ctx context.Context, req BotRequest) (Bot, error) {
 		botName = c.cfg.BotName
 	}
 
-	body := map[string]any{
-		"meeting_url": meetingURL,
-		"bot_name":    botName,
-		"recording_config": map[string]any{
-			"video_mixed_mp4":    nil,
-			"audio_mixed_mp3":    map[string]any{},
-			"participant_events": map[string]any{},
-			"meeting_metadata":   map[string]any{},
-			"transcript": map[string]any{
-				"provider": map[string]any{
-					"recallai_streaming": map[string]any{},
-				},
+	recordingConfig := map[string]any{
+		"video_mixed_mp4":    nil,
+		"audio_mixed_mp3":    map[string]any{},
+		"participant_events": map[string]any{},
+		"meeting_metadata":   map[string]any{},
+		"transcript": map[string]any{
+			"provider": map[string]any{
+				"recallai_streaming": map[string]any{},
 			},
 		},
+	}
+	if req.CaptureVideo {
+		recordingConfig["video_mixed_mp4"] = map[string]any{}
+		recordingConfig["video_mixed_layout"] = "speaker_view"
+		recordingConfig["video_mixed_participant_video_when_screenshare"] = "beside"
+	}
+	body := map[string]any{
+		"meeting_url":      meetingURL,
+		"bot_name":         botName,
+		"recording_config": recordingConfig,
 	}
 	if req.JoinAt != nil && !req.JoinAt.IsZero() {
 		body["join_at"] = req.JoinAt.UTC().Format(time.RFC3339)
@@ -783,7 +790,14 @@ func parseWebhookEvent(raw []byte) (WebhookEvent, error) {
 				Metadata map[string]string `json:"metadata"`
 			} `json:"bot"`
 			Recording struct {
-				ID string `json:"id"`
+				ID             string `json:"id"`
+				MediaShortcuts struct {
+					VideoMixed struct {
+						Data struct {
+							DownloadURL string `json:"download_url"`
+						} `json:"data"`
+					} `json:"video_mixed"`
+				} `json:"media_shortcuts"`
 			} `json:"recording"`
 			Data struct {
 				Code        string `json:"code"`
@@ -812,6 +826,7 @@ func parseWebhookEvent(raw []byte) (WebhookEvent, error) {
 		RecordingID: strings.TrimSpace(envelope.Data.Recording.ID),
 		StatusCode:  strings.TrimSpace(envelope.Data.Data.Code),
 		Metadata:    envelope.Data.Bot.Metadata,
+		VideoURL:    strings.TrimSpace(envelope.Data.Recording.MediaShortcuts.VideoMixed.Data.DownloadURL),
 		RawPayload:  string(raw),
 	}
 	if ev.Event == "participant_events.chat_message" && envelope.Data.Data.Data != nil {

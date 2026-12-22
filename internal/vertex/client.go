@@ -395,6 +395,51 @@ func (c *Client) UploadMediaToGeminiFiles(ctx context.Context, displayName, mime
 	return uri, nil
 }
 
+// MediaPart represents a single multimodal attachment (GCS fileData or inlineData) with an optional text caption.
+type MediaPart struct {
+	MimeType    string
+	FileURI     string
+	InlineBytes []byte
+	Caption     string
+}
+
+// GenerateWithMediaParts invokes a Gemini model with a user prompt plus multiple multimodal parts (e.g. image/jpeg keyframes).
+func (c *Client) GenerateWithMediaParts(
+	ctx context.Context,
+	model string,
+	systemPrompt string,
+	userPrompt string,
+	mediaParts []MediaPart,
+	jsonMode bool,
+) (string, error) {
+	parts := []map[string]any{{"text": userPrompt}}
+	for _, mp := range mediaParts {
+		mime := strings.TrimSpace(mp.MimeType)
+		if mime == "" {
+			continue
+		}
+		if cap := strings.TrimSpace(mp.Caption); cap != "" {
+			parts = append(parts, map[string]any{"text": cap})
+		}
+		if uri := strings.TrimSpace(mp.FileURI); uri != "" {
+			parts = append(parts, map[string]any{
+				"fileData": map[string]any{
+					"mimeType": mime,
+					"fileUri":  uri,
+				},
+			})
+		} else if len(mp.InlineBytes) > 0 {
+			parts = append(parts, map[string]any{
+				"inlineData": map[string]any{
+					"mimeType": mime,
+					"data":     base64.StdEncoding.EncodeToString(mp.InlineBytes),
+				},
+			})
+		}
+	}
+	return c.generateWithParts(ctx, model, "LOW", systemPrompt, parts, jsonMode)
+}
+
 func (c *Client) generateWithMedia(
 	ctx context.Context,
 	model string,
@@ -406,15 +451,6 @@ func (c *Client) generateWithMedia(
 	fileURI string,
 	jsonMode bool,
 ) (string, error) {
-	cfg := c.cfg.Normalized()
-	if !cfg.Enabled() {
-		return "", ErrNotConfigured
-	}
-	model = strings.TrimSpace(model)
-	if model == "" {
-		model = cfg.NeonModel
-	}
-
 	parts := []map[string]any{{"text": userPrompt}}
 	if strings.TrimSpace(mediaMime) != "" {
 		if strings.TrimSpace(fileURI) != "" {
@@ -432,6 +468,25 @@ func (c *Client) generateWithMedia(
 				},
 			})
 		}
+	}
+	return c.generateWithParts(ctx, model, thinkingLevel, systemPrompt, parts, jsonMode)
+}
+
+func (c *Client) generateWithParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	parts []map[string]any,
+	jsonMode bool,
+) (string, error) {
+	cfg := c.cfg.Normalized()
+	if !cfg.Enabled() {
+		return "", ErrNotConfigured
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		model = cfg.NeonModel
 	}
 
 	genCfg := map[string]any{}
