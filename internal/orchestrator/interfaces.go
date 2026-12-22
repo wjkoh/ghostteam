@@ -73,6 +73,7 @@ type MeetingSummaryRequest struct {
 	Participants []string
 	Transcript   string
 	ChatMessages []store.MeetingChatMessage
+	Keyframes    []store.VideoKeyframe
 	AudioSaved   bool
 	AudioBytes   int64
 	GhostbookURL string

@@ -268,6 +268,39 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		}
 	}
 
+	if len(req.Keyframes) > 0 {
+		fmt.Fprintf(&b, "\nAttached video keyframes (%d scene-change screenshots from the meeting):\n"+
+			"Extract concrete details visible on shared screens (UI architecture, slide figures, URLs, product screens) "+
+			"and cross-check camera views for speaker attribution. Do not hallucinate unreadable pixels.\n", len(req.Keyframes))
+		files := make([]MediaFilePart, 0, len(req.Keyframes))
+		for _, kf := range req.Keyframes {
+			uri := strings.TrimSpace(kf.GCSURI)
+			if uri == "" {
+				continue
+			}
+			sec := int(kf.TimestampSec)
+			if sec < 0 {
+				sec = 0
+			}
+			label := fmt.Sprintf("[Video keyframe at %02d:%02d (%.0fs)]", sec/60, sec%60, kf.TimestampSec)
+			if strings.TrimSpace(kf.Label) != "" {
+				label = fmt.Sprintf("[Video keyframe at %02d:%02d (%.0fs) - %s]", sec/60, sec%60, kf.TimestampSec, strings.TrimSpace(kf.Label))
+			}
+			files = append(files, MediaFilePart{
+				MimeType: "image/jpeg",
+				FileURI:  uri,
+				Label:    label,
+			})
+		}
+		if len(files) > 0 {
+			out, err := s.client.GenerateWithFileParts(ctx, s.client.cfg.NeonModel, "LOW", sysPrompt, b.String(), files, false)
+			if err != nil {
+				return "", err
+			}
+			return TruncateTelegramHTML(SanitizeTelegramStyle(out), maxChars), nil
+		}
+	}
+
 	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
 	if err != nil {
 		return "", err

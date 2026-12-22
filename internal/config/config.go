@@ -54,6 +54,8 @@ type Whitelist struct {
 	EnableAutonomousGoalLoops            bool                 `json:"enable_autonomous_goal_loops,omitempty"`
 	UnscheduledAudioMode                 string               `json:"unscheduled_audio_mode,omitempty"`
 	RawMediaRetentionDays                int                  `json:"raw_media_retention_days,omitempty"`
+	EnableMeetingVideoScreenshots        bool                 `json:"enable_meeting_video_screenshots,omitempty"`
+	MaxMeetingVideoKeyframes             int                  `json:"max_meeting_video_keyframes,omitempty"`
 	EditorialPersonaGateMode             string               `json:"editorial_persona_gate_mode,omitempty"`
 	SelfImproveRepos                     []string             `json:"self_improve_repos,omitempty"`
 	ProductIntakeRepos                   []string             `json:"product_intake_repos,omitempty"`
@@ -398,4 +400,20 @@ func (w *Whitelist) AdminUsers() []User {
 		}
 	}
 	return admins
+}
+
+const (
+	DefaultMaxMeetingVideoKeyframes = 12
+	HardMaxMeetingVideoKeyframes    = 24
+)
+
+// EffectiveMaxMeetingVideoKeyframes returns the bounded keyframe cap (default 12, hard cap 24).
+func (w *Whitelist) EffectiveMaxMeetingVideoKeyframes() int {
+	if w == nil || w.MaxMeetingVideoKeyframes <= 0 {
+		return DefaultMaxMeetingVideoKeyframes
+	}
+	if w.MaxMeetingVideoKeyframes > HardMaxMeetingVideoKeyframes {
+		return HardMaxMeetingVideoKeyframes
+	}
+	return w.MaxMeetingVideoKeyframes
 }

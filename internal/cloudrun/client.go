@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -98,6 +99,44 @@ type Execution struct {
 	ResultGCSURI string `json:"result_gcs_uri,omitempty"`
 }
 
+// ValidateVideoURL verifies that rawURL is a public HTTPS URL and rejects
+// non-HTTPS schemes, localhost, internal hosts, and private/loopback IPs fail-closed.
+func ValidateVideoURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Hostname()) == "" {
+		return errors.New("video_url must be a valid https:// URL")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("video_url host %q is not allowed", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return fmt.Errorf("video_url IP %q is not allowed", host)
+		}
+	}
+	return nil
+}
+
+func validateVideoKeyframesPayload(payloadJSON string) error {
+	var p struct {
+		VideoURL        string  `json:"video_url"`
+		OutputGCSPrefix string  `json:"output_gcs_prefix"`
+		MaxKeyframes    int     `json:"max_keyframes"`
+		SceneThreshold  float64 `json:"scene_threshold"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+		return fmt.Errorf("invalid video_keyframes payload json: %w", err)
+	}
+	if err := ValidateVideoURL(p.VideoURL); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(strings.TrimSpace(p.OutputGCSPrefix), "gs://") {
+		return errors.New("output_gcs_prefix must be a gs:// URI")
+	}
+	return nil
+}
+
 // JobRunner abstracts ephemeral Cloud Run Job dispatch for hermetic tests.
 type JobRunner interface {
 	DispatchJob(ctx context.Context, req JobRequest) (Execution, error)
@@ -151,7 +190,7 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	switch kind {
-	case "ping", "audio_slice", "web_snapshot", "agent_task":
+	case "ping", "audio_slice", "video_keyframes", "web_snapshot", "agent_task":
 	default:
 		return Execution{}, fmt.Errorf("%w: unsupported kind %q", ErrInvalidTask, req.Kind)
 	}
@@ -162,6 +201,11 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	payloadJSON := strings.TrimSpace(req.PayloadJSON)
 	if payloadJSON == "" {
 		payloadJSON = "{}"
+	}
+	if kind == "video_keyframes" {
+		if err := validateVideoKeyframesPayload(payloadJSON); err != nil {
+			return Execution{}, fmt.Errorf("%w: %v", ErrInvalidTask, err)
+		}
 	}
 	resultURI := strings.TrimSpace(req.ResultGCSURI)
 	if resultURI == "" && cfg.ResultBucket != "" {

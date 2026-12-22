@@ -194,6 +194,9 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 	if in.AudioBytes > 0 {
 		merged.AudioBytes = in.AudioBytes
 	}
+	if len(in.Keyframes) > 0 {
+		merged.Keyframes = in.Keyframes
+	}
 	if in.Summary != "" {
 		merged.Summary = in.Summary
 	}
@@ -249,6 +252,12 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 		return MeetingArtifact{}, err
 	}
 	attEmailsJSON := normalizeLowerEmailsJSON(merged.AttendeeEmails)
+	keyframesJSON := "[]"
+	if len(merged.Keyframes) > 0 {
+		if b, mErr := json.Marshal(merged.Keyframes); mErr == nil {
+			keyframesJSON = string(b)
+		}
+	}
 	now := time.Now().UTC()
 	nowStr := now.Format(time.RFC3339)
 	ccInt := 0
@@ -256,8 +265,8 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 		ccInt = 1
 	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO meeting_artifacts(bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO meeting_artifacts(bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, keyframes_json, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(bot_id) DO UPDATE SET
 			meeting_uid=excluded.meeting_uid,
 			title=excluded.title,
@@ -267,6 +276,7 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 			audio_url=excluded.audio_url,
 			audio_path=excluded.audio_path,
 			audio_bytes=excluded.audio_bytes,
+			keyframes_json=excluded.keyframes_json,
 			summary=excluded.summary,
 			last_event=excluded.last_event,
 			conflict_checked=excluded.conflict_checked,
@@ -281,7 +291,7 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 			raw_purged_at=excluded.raw_purged_at,
 			exported_at=excluded.exported_at,
 			updated_at=excluded.updated_at
-	`, merged.BotID, merged.MeetingUID, merged.Title, merged.Transcript, string(chatJSON), string(partJSON), merged.AudioURL, merged.AudioPath, merged.AudioBytes, merged.Summary, merged.LastEvent, ccInt, merged.NotifiedAt, merged.CompiledAt, merged.AudioTranscribedAt, merged.SourceKind, merged.OwnerUserID, attEmailsJSON, merged.Visibility, merged.RawExpiresAt, merged.RawPurgedAt, merged.ExportedAt, nowStr, nowStr)
+	`, merged.BotID, merged.MeetingUID, merged.Title, merged.Transcript, string(chatJSON), string(partJSON), merged.AudioURL, merged.AudioPath, merged.AudioBytes, keyframesJSON, merged.Summary, merged.LastEvent, ccInt, merged.NotifiedAt, merged.CompiledAt, merged.AudioTranscribedAt, merged.SourceKind, merged.OwnerUserID, attEmailsJSON, merged.Visibility, merged.RawExpiresAt, merged.RawPurgedAt, merged.ExportedAt, nowStr, nowStr)
 	if err != nil {
 		return MeetingArtifact{}, err
 	}
@@ -297,12 +307,12 @@ func (s *Store) UpsertMeetingArtifact(ctx context.Context, in MeetingArtifact) (
 
 func getMeetingArtifactTx(ctx context.Context, tx *sql.Tx, botID string) (MeetingArtifact, error) {
 	var a MeetingArtifact
-	var chatRaw, partRaw, attRaw, createdRaw, updatedRaw string
+	var chatRaw, partRaw, kfRaw, attRaw, createdRaw, updatedRaw string
 	var ccInt int
 	err := tx.QueryRowContext(ctx, `
-		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at
+		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, keyframes_json, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at
 		FROM meeting_artifacts WHERE bot_id=?
-	`, botID).Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &a.SourceKind, &a.OwnerUserID, &attRaw, &a.Visibility, &a.RawExpiresAt, &a.RawPurgedAt, &a.ExportedAt, &createdRaw, &updatedRaw)
+	`, botID).Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &kfRaw, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &a.SourceKind, &a.OwnerUserID, &attRaw, &a.Visibility, &a.RawExpiresAt, &a.RawPurgedAt, &a.ExportedAt, &createdRaw, &updatedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MeetingArtifact{}, ErrNotFound
 	}
@@ -312,6 +322,7 @@ func getMeetingArtifactTx(ctx context.Context, tx *sql.Tx, botID string) (Meetin
 	a.ConflictChecked = ccInt == 1
 	_ = json.Unmarshal([]byte(chatRaw), &a.ChatMessages)
 	_ = json.Unmarshal([]byte(partRaw), &a.Participants)
+	_ = json.Unmarshal([]byte(kfRaw), &a.Keyframes)
 	_ = json.Unmarshal([]byte(attRaw), &a.AttendeeEmails)
 	a.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
 	a.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
@@ -320,12 +331,12 @@ func getMeetingArtifactTx(ctx context.Context, tx *sql.Tx, botID string) (Meetin
 
 func (s *Store) GetMeetingArtifact(ctx context.Context, botID string) (MeetingArtifact, error) {
 	var a MeetingArtifact
-	var chatRaw, partRaw, attRaw, createdRaw, updatedRaw string
+	var chatRaw, partRaw, kfRaw, attRaw, createdRaw, updatedRaw string
 	var ccInt int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at
+		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, keyframes_json, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at
 		FROM meeting_artifacts WHERE bot_id=?
-	`, botID).Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &a.SourceKind, &a.OwnerUserID, &attRaw, &a.Visibility, &a.RawExpiresAt, &a.RawPurgedAt, &a.ExportedAt, &createdRaw, &updatedRaw)
+	`, botID).Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &kfRaw, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &a.SourceKind, &a.OwnerUserID, &attRaw, &a.Visibility, &a.RawExpiresAt, &a.RawPurgedAt, &a.ExportedAt, &createdRaw, &updatedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MeetingArtifact{}, ErrNotFound
 	}
@@ -335,6 +346,7 @@ func (s *Store) GetMeetingArtifact(ctx context.Context, botID string) (MeetingAr
 	a.ConflictChecked = ccInt == 1
 	_ = json.Unmarshal([]byte(chatRaw), &a.ChatMessages)
 	_ = json.Unmarshal([]byte(partRaw), &a.Participants)
+	_ = json.Unmarshal([]byte(kfRaw), &a.Keyframes)
 	_ = json.Unmarshal([]byte(attRaw), &a.AttendeeEmails)
 	a.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
 	a.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
@@ -346,7 +358,7 @@ func (s *Store) ListRecentMeetingArtifacts(ctx context.Context, limit int) ([]Me
 		limit = 5
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at
+		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, keyframes_json, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at
 		FROM meeting_artifacts ORDER BY updated_at DESC LIMIT ?
 	`, limit)
 	if err != nil {
@@ -356,14 +368,15 @@ func (s *Store) ListRecentMeetingArtifacts(ctx context.Context, limit int) ([]Me
 	var out []MeetingArtifact
 	for rows.Next() {
 		var a MeetingArtifact
-		var chatRaw, partRaw, attRaw, createdRaw, updatedRaw string
+		var chatRaw, partRaw, kfRaw, attRaw, createdRaw, updatedRaw string
 		var ccInt int
-		if err := rows.Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &a.SourceKind, &a.OwnerUserID, &attRaw, &a.Visibility, &a.RawExpiresAt, &a.RawPurgedAt, &a.ExportedAt, &createdRaw, &updatedRaw); err != nil {
+		if err := rows.Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &kfRaw, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &a.SourceKind, &a.OwnerUserID, &attRaw, &a.Visibility, &a.RawExpiresAt, &a.RawPurgedAt, &a.ExportedAt, &createdRaw, &updatedRaw); err != nil {
 			return nil, err
 		}
 		a.ConflictChecked = ccInt == 1
 		_ = json.Unmarshal([]byte(chatRaw), &a.ChatMessages)
 		_ = json.Unmarshal([]byte(partRaw), &a.Participants)
+		_ = json.Unmarshal([]byte(kfRaw), &a.Keyframes)
 		_ = json.Unmarshal([]byte(attRaw), &a.AttendeeEmails)
 		a.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
 		a.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
@@ -378,9 +391,9 @@ func (s *Store) ListUnpurgedMeetingArtifacts(ctx context.Context, limit int) ([]
 		limit = 50
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at
+		SELECT bot_id, meeting_uid, title, transcript, chat_json, participants_json, audio_url, audio_path, audio_bytes, keyframes_json, summary, last_event, conflict_checked, notified_at, compiled_at, audio_transcribed_at, source_kind, owner_user_id, attendee_emails_json, visibility, raw_expires_at, raw_purged_at, exported_at, created_at, updated_at
 		FROM meeting_artifacts
-		WHERE raw_purged_at = '' AND (audio_path != '' OR visibility = 'uploader_only')
+		WHERE raw_purged_at = '' AND (audio_path != '' OR keyframes_json != '[]' OR visibility = 'uploader_only')
 		ORDER BY created_at ASC
 		LIMIT ?`, limit)
 	if err != nil {
@@ -390,14 +403,15 @@ func (s *Store) ListUnpurgedMeetingArtifacts(ctx context.Context, limit int) ([]
 	var out []MeetingArtifact
 	for rows.Next() {
 		var a MeetingArtifact
-		var chatRaw, partRaw, attRaw, createdRaw, updatedRaw string
+		var chatRaw, partRaw, kfRaw, attRaw, createdRaw, updatedRaw string
 		var ccInt int
-		if err := rows.Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &a.SourceKind, &a.OwnerUserID, &attRaw, &a.Visibility, &a.RawExpiresAt, &a.RawPurgedAt, &a.ExportedAt, &createdRaw, &updatedRaw); err != nil {
+		if err := rows.Scan(&a.BotID, &a.MeetingUID, &a.Title, &a.Transcript, &chatRaw, &partRaw, &a.AudioURL, &a.AudioPath, &a.AudioBytes, &kfRaw, &a.Summary, &a.LastEvent, &ccInt, &a.NotifiedAt, &a.CompiledAt, &a.AudioTranscribedAt, &a.SourceKind, &a.OwnerUserID, &attRaw, &a.Visibility, &a.RawExpiresAt, &a.RawPurgedAt, &a.ExportedAt, &createdRaw, &updatedRaw); err != nil {
 			return nil, err
 		}
 		a.ConflictChecked = ccInt == 1
 		_ = json.Unmarshal([]byte(chatRaw), &a.ChatMessages)
 		_ = json.Unmarshal([]byte(partRaw), &a.Participants)
+		_ = json.Unmarshal([]byte(kfRaw), &a.Keyframes)
 		_ = json.Unmarshal([]byte(attRaw), &a.AttendeeEmails)
 		a.CreatedAt, _ = time.Parse(time.RFC3339, createdRaw)
 		a.UpdatedAt, _ = time.Parse(time.RFC3339, updatedRaw)
@@ -406,7 +420,7 @@ func (s *Store) ListUnpurgedMeetingArtifacts(ctx context.Context, limit int) ([]
 	return out, rows.Err()
 }
 
-// MarkMeetingArtifactRawPurged clears raw audio metadata and optionally scrubs the raw transcript once TTL expires.
+// MarkMeetingArtifactRawPurged clears raw audio and keyframe metadata and optionally scrubs the raw transcript once TTL expires.
 func (s *Store) MarkMeetingArtifactRawPurged(ctx context.Context, botID string, now time.Time, scrubTranscript bool) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -415,13 +429,13 @@ func (s *Store) MarkMeetingArtifactRawPurged(ctx context.Context, botID string, 
 	if scrubTranscript {
 		_, err := s.db.ExecContext(ctx, `
 			UPDATE meeting_artifacts
-			SET audio_path='', audio_bytes=0, transcript='', raw_purged_at=?, updated_at=?
+			SET audio_path='', audio_bytes=0, keyframes_json='[]', transcript='', raw_purged_at=?, updated_at=?
 			WHERE bot_id=?`, ts, ts, strings.TrimSpace(botID))
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE meeting_artifacts
-		SET audio_path='', audio_bytes=0, raw_purged_at=?, updated_at=?
+		SET audio_path='', audio_bytes=0, keyframes_json='[]', raw_purged_at=?, updated_at=?
 		WHERE bot_id=?`, ts, ts, strings.TrimSpace(botID))
 	return err
 }

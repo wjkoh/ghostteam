@@ -65,8 +65,9 @@ func (o *Orchestrator) ScheduleUpcomingRecurringBots(ctx context.Context, now ti
 			}
 			joinAt := occ.StartUTC.UTC().Add(-1 * time.Minute)
 			bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
-				MeetingURL: ev.MeetingURL,
-				JoinAt:     &joinAt,
+				MeetingURL:   ev.MeetingURL,
+				JoinAt:       &joinAt,
+				CaptureVideo: o.wl != nil && o.wl.EnableMeetingVideoScreenshots,
 				Metadata: map[string]string{
 					"team_id":     o.wl.TeamID,
 					"meeting_uid": occKey,
@@ -267,6 +268,22 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 		}
 	}
 
+	// Opt-in scene-change keyframe extraction via Cloud Run (never download raw MP4 on the daemon VM).
+	// Keep uploader_only personal audio artifacts isolated from video capture.
+	if o.wl != nil && o.wl.EnableMeetingVideoScreenshots &&
+		strings.TrimSpace(ev.VideoURL) != "" &&
+		art.Visibility != "uploader_only" &&
+		len(art.Keyframes) == 0 {
+		if frames := o.extractVideoKeyframesViaCloudRun(ctx, ev.BotID, ev.VideoURL); len(frames) > 0 {
+			if updated, kfErr := o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+				BotID:     ev.BotID,
+				Keyframes: frames,
+			}); kfErr == nil {
+				art = updated
+			}
+		}
+	}
+
 	// Send one concise Telegram HTML recap to pilot_admin once meaningful artifacts arrive.
 	shouldNotify := art.NotifiedAt == "" &&
 		(strings.TrimSpace(art.Transcript) != "" ||
@@ -281,6 +298,7 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 			Participants: art.Participants,
 			Transcript:   art.Transcript,
 			ChatMessages: art.ChatMessages,
+			Keyframes:    art.Keyframes,
 			AudioSaved:   art.AudioPath != "",
 			AudioBytes:   art.AudioBytes,
 		}, o.directReplyLimit())
@@ -1219,4 +1237,63 @@ func (o *Orchestrator) ReconcileCompletedBots(ctx context.Context, now time.Time
 		reconciled++
 	}
 	return reconciled, nil
+}
+
+// extractVideoKeyframesViaCloudRun dispatches an ephemeral Cloud Run video_keyframes job once per bot_id.
+// It never downloads MP4 bytes onto the daemon VM and fails gracefully on any Cloud Run error or timeout.
+func (o *Orchestrator) extractVideoKeyframesViaCloudRun(ctx context.Context, botID, videoURL string) []store.VideoKeyframe {
+	if o.cloudrun == nil {
+		return nil
+	}
+	waiter, okWait := o.cloudrun.(CloudRunResultWaiter)
+	if !okWait || strings.TrimSpace(waiter.ResultBucket()) == "" {
+		return nil
+	}
+	stateKey := "video_keyframes_attempted:" + strings.TrimSpace(botID)
+	if _, ok, _ := o.store.GetRuntimeValue(ctx, stateKey); ok {
+		return nil
+	}
+	_ = o.store.SetRuntimeValue(ctx, stateKey, time.Now().UTC().Format(time.RFC3339))
+
+	maxKF := config.DefaultMaxMeetingVideoKeyframes
+	if o.wl != nil {
+		maxKF = o.wl.EffectiveMaxMeetingVideoKeyframes()
+	}
+	bucket := strings.TrimSpace(waiter.ResultBucket())
+	payloadBytes, err := json.Marshal(map[string]any{
+		"video_url":         strings.TrimSpace(videoURL),
+		"output_gcs_prefix": fmt.Sprintf("gs://%s/media/keyframes/%s", bucket, strings.TrimSpace(botID)),
+		"max_keyframes":     maxKF,
+		"scene_threshold":   0.25,
+	})
+	if err != nil {
+		o.log.Warn("video_keyframes payload marshal failed", "bot_id", botID, "err", err)
+		return nil
+	}
+	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+		TaskID:      fmt.Sprintf("video_keyframes_%s_%d", strings.TrimSpace(botID), time.Now().UTC().Unix()),
+		Kind:        "video_keyframes",
+		PayloadJSON: string(payloadBytes),
+	})
+	if err != nil {
+		o.log.Warn("video_keyframes dispatch failed; continuing audio-only", "bot_id", botID, "err", err)
+		return nil
+	}
+	raw, err := waiter.WaitForResult(ctx, exec.ResultGCSURI, 5*time.Second, 5*time.Minute)
+	if err != nil {
+		o.log.Warn("video_keyframes wait failed; continuing audio-only", "bot_id", botID, "err", err)
+		return nil
+	}
+	var res struct {
+		Status string                `json:"status"`
+		Frames []store.VideoKeyframe `json:"frames"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		o.log.Warn("video_keyframes result parse failed; continuing audio-only", "bot_id", botID, "err", err)
+		return nil
+	}
+	if len(res.Frames) > maxKF {
+		res.Frames = res.Frames[:maxKF]
+	}
+	return res.Frames
 }
