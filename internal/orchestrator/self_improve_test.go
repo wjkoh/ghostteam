@@ -178,7 +178,7 @@ func TestAutonomousSelfImprovementIdleGateApprovalGateAndAutonomousModes(t *test
 		SelfImprove: panel,
 	})
 	ctx := context.Background()
-	t0 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	t0 := time.Date(2025, 1, 10, 10, 0, 0, 0, time.UTC)
 
 	// 1. First tick in approval-gated mode:
 	// - Unanimous PR proposal queues a `self_improve_pr` approval card (ZERO auto Cloud Run dispatch!).

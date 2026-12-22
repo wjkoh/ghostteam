@@ -350,7 +350,7 @@ func (o *Orchestrator) QueueGroupRecapApproval(ctx context.Context, sourceKind, 
 	if strings.TrimSpace(routed.Rationale) != "" {
 		preview = fmt.Sprintf("Target Group: %s (p=%.2f)\nWhy this room: %s\n\n%s", grp.Name, impScore, routed.Rationale, routed.Message)
 	}
-	o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Group Post (p=%.2f) -> %s", impScore, grp.Name), truncateRunes(preview, 600))
+	o.notifyAdminsApproval(ctx, aprID, fmt.Sprintf("Group Post (p=%.2f) -> %s", impScore, grp.Name), truncateTelegramHTML(preview, 600))
 	return aprID
 }
 

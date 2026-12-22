@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/policy"
@@ -352,9 +353,20 @@ func (o *Orchestrator) notifyAdminsApproval(ctx context.Context, aprID, subject,
 	if o.tg == nil {
 		return
 	}
-	text := fmt.Sprintf("[Approval %s] %s\n%s", aprID, subject, preview)
+	headerHTML := fmt.Sprintf("<b>[Approval %s]</b> %s\n", html.EscapeString(aprID), html.EscapeString(subject))
+	bodyHTML := markdownToTelegramHTML(preview)
+	footerHTML := ""
 	if o.publicBaseURL != "" {
-		text += fmt.Sprintf("\nReview & edit: %s/", o.publicBaseURL)
+		dashURL := strings.TrimRight(o.publicBaseURL, "/") + "/"
+		footerHTML = fmt.Sprintf("\n\n<a href=\"%s\">Review &amp; edit</a>", html.EscapeString(dashURL))
+	}
+	limit := o.directReplyLimit()
+	bodyBudget := limit - utf8.RuneCountInString(headerHTML) - utf8.RuneCountInString(footerHTML)
+	var text string
+	if bodyBudget > 80 {
+		text = headerHTML + truncateTelegramHTML(bodyHTML, bodyBudget) + footerHTML
+	} else {
+		text = truncateTelegramHTML(headerHTML+bodyHTML+footerHTML, limit)
 	}
 	markup := &telegram.InlineKeyboardMarkup{
 		InlineKeyboard: [][]telegram.InlineKeyboardButton{
@@ -366,9 +378,10 @@ func (o *Orchestrator) notifyAdminsApproval(ctx context.Context, aprID, subject,
 	}
 	for _, admin := range o.wl.AdminUsers() {
 		_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
-			ChatID: admin.TelegramID,
-			Kind:   policy.KindAdminControl,
-			Text:   text,
+			ChatID:    admin.TelegramID,
+			Kind:      policy.KindAdminControl,
+			Text:      text,
+			ParseMode: "HTML",
 		}, markup)
 	}
 }

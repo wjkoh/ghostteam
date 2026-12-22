@@ -522,10 +522,11 @@ func (s *Synthesizer) SanitizeQuarantineTranscript(ctx context.Context, title, t
 	}
 	sysPrompt := "You are a strict confidentiality sanitizer extracting team-safe product and execution takeaways from an unscheduled recording. " +
 		"RULES: " +
-		"1) Output ONLY concise, factual, speaker-neutral bullet points covering product scope, architecture, regulatory constraints, GTM insights, and concrete next steps. " +
+		"1) Output ONLY concise, factual, speaker-neutral section bullets covering product scope, architecture, regulatory constraints, GTM insights, and concrete next steps. " +
 		"2) COMPLETELY OMIT all verbatim executive quotes, senior leadership names or initials, corporate restructuring, HR/recruiting/compensation remarks, unrelated business unit strategy, and personal or off-the-record comments. " +
 		"3) Write in the recording's primary language (English or Korean). Never include speculation or confidential source attribution. " +
-		"4) If no team-safe project takeaways remain after redaction, output literally: NONE. " +
+		"4) Apply Strunk & White prose standards: active voice, crisp 12-20 word sentences, omit needless words, ZERO inline parentheses (...), ZERO middots (·), ZERO em dashes (—), and ZERO Korean-English parenthetical glosses. Use flat bold section titles (**Section**) with blank lines between sections and concise single-level bullet lines (- Lead-in: factual point). " +
+		"5) If no team-safe project takeaways remain after redaction, output literally: NONE. " +
 		"Keep strictly under 1800 characters."
 	userPrompt := fmt.Sprintf("Context label: %s\n\nRaw ephemeral transcript to sanitize:\n%s", strings.TrimSpace(title), truncateRunes(trimmed, 40000))
 	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, userPrompt, "", nil, false)
@@ -536,7 +537,7 @@ func (s *Synthesizer) SanitizeQuarantineTranscript(ctx context.Context, title, t
 	if strings.EqualFold(cleaned, "NONE") {
 		return "", nil
 	}
-	return truncateRunes(cleaned, 1800), nil
+	return truncateRunes(SanitizeTelegramStyle(cleaned), 1800), nil
 }
 
 // Compiler implements orchestrator.KnowledgeCompiler using Gemini 4 Neon at HIGH thinking level

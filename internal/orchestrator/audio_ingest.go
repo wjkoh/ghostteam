@@ -12,12 +12,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wjkoh/ghostteam/internal/audiowatch"
 	"github.com/wjkoh/ghostteam/internal/calendar"
 	"github.com/wjkoh/ghostteam/internal/config"
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telegram"
 )
 
 const (
@@ -692,17 +694,45 @@ func (o *Orchestrator) ingestQuarantineAudio(ctx context.Context, sha string, in
 						Visibility:  "uploader_only",
 						Reason:      fmt.Sprintf("retained_private_sanitized_pending_approval (%s)", scoreNote),
 					})
-					preview := fmt.Sprintf("Saved privately. Review sanitized takeaways (%d min, rel=%.2f exec=%.2f):\n\n%s",
-						(in.DurationSec+30)/60, scores.ProjectRelevant, scores.ConfidentialExec, truncateRunes(sanitized, 900))
+					sanitizedHTML := markdownToTelegramHTML(sanitized)
 					if in.OwnerUserID > 0 && o.tg != nil {
 						if u, ok := o.wl.LookupUser(in.OwnerUserID); ok && u.Tier != config.TierNeverDM {
+							headerHTML := fmt.Sprintf("<b>Sanitized Brief</b> <code>%s</code>\n<i>Saved privately, %d min, rel %.2f, exec %.2f</i>\n\n",
+								html.EscapeString(aprID), (in.DurationSec+30)/60, scores.ProjectRelevant, scores.ConfidentialExec)
+							var markup *telegram.InlineKeyboardMarkup
+							footerHTML := ""
+							if u.Tier == config.TierPilotAdmin {
+								markup = &telegram.InlineKeyboardMarkup{
+									InlineKeyboard: [][]telegram.InlineKeyboardButton{
+										{
+											{Text: "Approve", CallbackData: "approve:" + aprID},
+											{Text: "Reject", CallbackData: "reject:" + aprID},
+										},
+									},
+								}
+								if o.publicBaseURL != "" {
+									dashURL := strings.TrimRight(o.publicBaseURL, "/") + "/"
+									footerHTML = fmt.Sprintf("\n\n<a href=\"%s\">Review &amp; edit</a>", html.EscapeString(dashURL))
+								}
+							}
+							limit := o.directReplyLimit()
+							bodyBudget := limit - utf8.RuneCountInString(headerHTML) - utf8.RuneCountInString(footerHTML)
+							var dmText string
+							if bodyBudget > 80 {
+								dmText = headerHTML + truncateTelegramHTML(sanitizedHTML, bodyBudget) + footerHTML
+							} else {
+								dmText = truncateTelegramHTML(headerHTML+sanitizedHTML+footerHTML, limit)
+							}
 							_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
-								ChatID: in.OwnerUserID,
-								Kind:   policy.KindDirectReply,
-								Text:   truncateRunes(fmt.Sprintf("[Sanitized Brief %s]\n%s", aprID, preview), o.directReplyLimit()),
-							}, nil)
+								ChatID:    in.OwnerUserID,
+								Kind:      policy.KindDirectReply,
+								Text:      dmText,
+								ParseMode: "HTML",
+							}, markup)
 						}
 					} else {
+						preview := fmt.Sprintf("<i>Saved privately, %d min, rel %.2f, exec %.2f</i>\n\n%s",
+							(in.DurationSec+30)/60, scores.ProjectRelevant, scores.ConfidentialExec, sanitizedHTML)
 						o.notifyAdminsApproval(ctx, aprID, "Sanitized Spontaneous Brief", preview)
 					}
 					return audiowatch.UploadResponse{

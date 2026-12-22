@@ -165,3 +165,48 @@ func TestFormatTeammatePromptLineOmitsDuplicateHonorificAndEmptyRole(t *testing.
 		t.Fatalf("unexpected full prompt line: %q", got)
 	}
 }
+
+func TestMarkdownToTelegramHTMLConvertsMarkdownAndBalancesTags(t *testing.T) {
+	raw := `* **제품 범위 및 우선순위**
+  * 핵심 구조: 컨텍스트 레이어, 실행 레이어, 피드백 루프 설계.
+  * 추진 순서: 내부 데이터 통합 -> 외부 발굴 -> 펀드레이징.
+
+* **아키텍처**
+  * **컨텍스트 레이어**: 지식 그래프 적용 & 멀티합 추론 지원.
+  * 코드 예시: ` + "`apr_1234`" + ` 및 [Master Book](https://book.example.com/chapters/01-overview)
+
+## Next Steps
+- Keep *focused* scope & check x < 5 and y > 2.`
+
+	got := markdownToTelegramHTML(raw)
+	if err := validateStrictTelegramHTML(got); err != nil {
+		t.Fatalf("markdownToTelegramHTML produced invalid Telegram HTML (%v):\n%s", err, got)
+	}
+	if strings.Contains(got, "**") {
+		t.Fatalf("raw Markdown bold markers leaked:\n%s", got)
+	}
+	for _, want := range []string{
+		"• <b>제품 범위 및 우선순위</b>",
+		"  ◦ 핵심 구조: 컨텍스트 레이어, 실행 레이어, 피드백 루프 설계.",
+		"내부 데이터 통합 -&gt; 외부 발굴 -&gt; 펀드레이징.",
+		"  ◦ <b>컨텍스트 레이어</b>: 지식 그래프 적용 &amp; 멀티합 추론 지원.",
+		"<code>apr_1234</code>",
+		`<a href="https://book.example.com/chapters/01-overview">Master Book</a>`,
+		"<b>Next Steps</b>",
+		"• Keep <i>focused</i> scope &amp; check x &lt; 5 and y &gt; 2.",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in rendered HTML, got:\n%s", want, got)
+		}
+	}
+
+	// Already-valid Telegram HTML mixed with broken/unsafe tags must stay strictly valid.
+	mixed := `<b>Title</b> &amp; <i>note</i> with <script>alert(1)</script> and <b>unclosed`
+	gotMixed := markdownToTelegramHTML(mixed)
+	if err := validateStrictTelegramHTML(gotMixed); err != nil {
+		t.Fatalf("mixed HTML failed strict validation (%v): %q", err, gotMixed)
+	}
+	if !strings.Contains(gotMixed, "&lt;script&gt;") || !strings.HasSuffix(gotMixed, "</b>") {
+		t.Fatalf("unexpected mixed HTML sanitization: %q", gotMixed)
+	}
+}

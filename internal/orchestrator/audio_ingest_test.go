@@ -279,6 +279,12 @@ func TestIngestQuarantineAudio_AllBucketsRetained(t *testing.T) {
 		if synth.sanitizeN != 1 || len(tg.sent) == 0 {
 			t.Fatalf("expected sanitizer call and approval ping, sanitizeN=%d sent=%d", synth.sanitizeN, len(tg.sent))
 		}
+		if tg.sent[0].ParseMode != "HTML" {
+			t.Fatalf("expected HTML parse mode on approval ping, got %+v", tg.sent[0])
+		}
+		if err := validateStrictTelegramHTML(tg.sent[0].Text); err != nil {
+			t.Fatalf("approval ping invalid Telegram HTML (%v): %q", err, tg.sent[0].Text)
+		}
 		// Full transcript must be retained privately while shared Master Book still waits for human approval.
 		arts, _ := st.ListRecentMeetingArtifacts(ctx, 5)
 		if len(arts) != 1 || arts[0].Visibility != "uploader_only" {
@@ -296,6 +302,57 @@ func TestIngestQuarantineAudio_AllBucketsRetained(t *testing.T) {
 		}
 		if comp.calls != 1 {
 			t.Fatalf("expected compiler invoked once after admin approval, got %d", comp.calls)
+		}
+	})
+
+	t.Run("owner_sanitized_brief_dm_renders_telegram_html_without_raw_markdown", func(t *testing.T) {
+		gate := &fakeQuarantineGate{scores: AudioQuarantineScores{
+			ProjectRelevant: 0.86, ConfidentialExec: 0.41, PersonalPrivate: 0.05, SafeForTeamBook: 0.45,
+		}}
+		synth := &fakeAudioSynth{
+			transcript: "Discussion on product scope and architecture with sensitive side notes.",
+			sanitized: "* **Product Scope & Priorities**\n" +
+				"  * Core architecture: context layer -> execution layer -> feedback loop.\n" +
+				"  * Initial focus: index internal reports & deal pipeline.\n\n" +
+				"* **Compliance Constraints**\n" +
+				"  * Keep entity silos separated per legal rules.",
+		}
+		orch, _, tg, _ := newAudioTestOrchestrator(t, gate, synth, config.UnscheduledAudioQuarantine)
+		tmp := writeTmpMP3(t)
+
+		sha := "5555555555555555eeeeeeeeeeeeeeee"
+		res, err := orch.IngestLocalAudio(ctx, LocalAudioUploadInput{
+			SHA256: sha, Mode: audiowatch.ModeQuarantine, AudioPath: tmp, AudioBytes: 20, DurationSec: 3480, OwnerUserID: 1001,
+		})
+		if err != nil || res.Status != "processed" || res.Reason != "retained_private_sanitized_pending_approval" {
+			t.Fatalf("unexpected ingest result: %+v err=%v", res, err)
+		}
+		if len(tg.sent) == 0 {
+			t.Fatalf("expected sanitized brief DM to owner, got 0 messages")
+		}
+		var msg policy.TelegramRequest
+		found := false
+		for _, m := range tg.sent {
+			if strings.Contains(m.Text, "Sanitized Brief") {
+				msg = m
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected Sanitized Brief DM to owner, got %+v", tg.sent)
+		}
+		if msg.ChatID != 1001 || msg.ParseMode != "HTML" {
+			t.Fatalf("expected HTML owner DM to 1001, got chat=%d parse_mode=%q", msg.ChatID, msg.ParseMode)
+		}
+		if err := validateStrictTelegramHTML(msg.Text); err != nil {
+			t.Fatalf("owner sanitized brief DM invalid Telegram HTML (%v):\n%s", err, msg.Text)
+		}
+		if strings.Contains(msg.Text, "**") || strings.Contains(msg.Text, "\n* ") || strings.Contains(msg.Text, "  * ") {
+			t.Fatalf("owner sanitized brief DM leaked raw Markdown:\n%s", msg.Text)
+		}
+		if !strings.Contains(msg.Text, "<b>Sanitized Brief</b>") || !strings.Contains(msg.Text, "• <b>Product Scope &amp; Priorities</b>") {
+			t.Fatalf("owner sanitized brief DM missing expected HTML formatting:\n%s", msg.Text)
 		}
 	})
 
