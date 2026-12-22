@@ -309,9 +309,15 @@ func (o *Orchestrator) ReviewOutreachApprovalWithMention(ctx context.Context, ap
 		if err := o.executeStagingPromotion(ctx, apr, actorID); err != nil {
 			return apr, err
 		}
-	case status == "approved" && apr.Kind == "meeting_join":
-		if err := o.executeMeetingJoinApproval(ctx, apr, actorID); err != nil {
-			return apr, err
+	case apr.Kind == "meeting_join":
+		if status == "approved" {
+			if _, err := o.executeMeetingJoinApproval(ctx, apr, actorID); err != nil {
+				return rollbackPending(err)
+			}
+		} else {
+			if err := o.rejectMeetingJoinApproval(ctx, apr); err != nil {
+				o.log.Warn("failed to mark rejected meeting_join cancelled", "approval_id", apr.ID, "err", err)
+			}
 		}
 	case status == "approved" && apr.Kind == "calendar_invite":
 		if err := o.executeCalendarInviteApproval(ctx, apr); err != nil {

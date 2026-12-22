@@ -433,6 +433,21 @@ func (o *Orchestrator) buildAgentToolsForCaller(readOnly bool, caller config.Use
 			},
 		})
 	}
+	if o.recall != nil && caller.Tier == config.TierPilotAdmin {
+		tools = append(tools, AgentToolSpec{
+			Name:        "schedule_meeting_bot",
+			Description: "Schedule or immediately launch a silent Recall.ai notetaker bot for a Google Meet, Zoom, or Microsoft Teams HTTPS link (pilot_admin only). Provide start_rfc3339 to schedule join_at one minute before start, or omit it to join immediately.",
+			Parameters: map[string]any{
+				"type": "OBJECT",
+				"properties": map[string]any{
+					"meeting_url":   map[string]any{"type": "STRING", "description": "HTTPS Google Meet, Zoom, or Microsoft Teams URL"},
+					"title":         map[string]any{"type": "STRING", "description": "Optional meeting title saved on the meeting record"},
+					"start_rfc3339": map[string]any{"type": "STRING", "description": "Optional RFC3339 start timestamp (e.g. 2026-12-23T17:00:00-08:00) to schedule join_at one minute early"},
+				},
+				"required": []string{"meeting_url"},
+			},
+		})
+	}
 	if o.mcp != nil {
 		for _, t := range o.mcp.Tools(readOnly) {
 			tools = append(tools, AgentToolSpec{
@@ -1148,6 +1163,44 @@ func (o *Orchestrator) executeAgentTool(ctx context.Context, readOnly bool, call
 			"launch_stage":  stage,
 			"smoke_test":    probe,
 			"release_notes": releaseNote,
+		}, nil
+
+	case "schedule_meeting_bot":
+		if caller.Tier != config.TierPilotAdmin {
+			return map[string]any{"error": "schedule_meeting_bot is restricted to pilot_admin"}, nil
+		}
+		if o.recall == nil {
+			return map[string]any{"error": "meeting bot integration is not configured"}, nil
+		}
+		rawURL := unwrapMeetingRedirectURL(strArg("meeting_url"))
+		title := strArg("title")
+		startRaw := strArg("start_rfc3339")
+		if startRaw != "" {
+			if _, pErr := time.Parse(time.RFC3339, startRaw); pErr != nil {
+				return map[string]any{"error": "start_rfc3339 must be valid RFC3339 (e.g. 2026-12-23T17:00:00-08:00)"}, nil
+			}
+		}
+		res, err := o.scheduleOrLaunchTelegramMeeting(ctx, meetingJoinMeta{
+			MeetingURL:  rawURL,
+			Title:       title,
+			StartUTC:    startRaw,
+			RequestedBy: caller.TelegramID,
+			SenderName:  caller.DisplayName,
+		}, caller.TelegramID, false)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, nil
+		}
+		joinAtStr := ""
+		if res.JoinAt != nil {
+			joinAtStr = res.JoinAt.UTC().Format(time.RFC3339)
+		}
+		return map[string]any{
+			"bot_id":      res.BotID,
+			"meeting_uid": res.MeetingUID,
+			"title":       res.Title,
+			"meeting_url": res.MeetingURL,
+			"join_at":     joinAtStr,
+			"scheduled":   res.JoinAt != nil,
 		}, nil
 	}
 

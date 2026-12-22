@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +38,7 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 			PayloadJSON: string(raw),
 		})
 		o.log.Info("scout recorded silent group event", "chat_id", msg.Chat.ID)
+		o.maybeProposeGroupMeetingJoin(ctx, msg)
 		// If a whitelisted teammate directly replies to one of our bot's group questions inside an approval-gated group,
 		// quietly capture their answer into working memory and Compiler without posting an unapproved group reply.
 		if _, isApprovalGroup := o.wl.LookupApprovalGroup(msg.Chat.ID); isApprovalGroup &&
@@ -202,7 +204,16 @@ func (o *Orchestrator) HandleTelegramUpdate(ctx context.Context, upd telegram.Up
 	}
 
 	if strings.HasPrefix(text, "/join") {
-		return o.handleJoinMeetingCommand(ctx, user, text)
+		return o.handleJoinMeetingCommand(ctx, user, msg, text)
+	}
+
+	// Forwarded or pasted Zoom / Google Meet / Teams invite in DM: schedule or launch directly
+	// (or queue admin approval for non-admin teammates) at zero LLM cost.
+	if o.recall != nil && shouldHandleDirectMeetingInvite(msg, text) {
+		loc := userLocation(user, o.primaryAdminLocation())
+		if parsed, ok := parseTelegramMeetingInvite(*msg, "", loc, time.Now().UTC()); ok {
+			return o.handleDetectedDMMeetingInvite(ctx, user, parsed)
+		}
 	}
 
 	// Fast-path bare greetings (<200ms) without invoking heavy reasoning models or SRE jargon.
@@ -397,6 +408,41 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 		return nil
 	}
 
+	if strings.HasPrefix(data, "mjoin_now:") {
+		aprID := strings.TrimPrefix(data, "mjoin_now:")
+		if user.Tier != config.TierPilotAdmin {
+			_ = o.tg.AnswerCallback(ctx, cb.ID, "Admin only.")
+			return nil
+		}
+		decided, err := o.ReviewApproval(ctx, aprID, "approve", "", "join_now", user.TelegramID)
+		if err != nil {
+			return err
+		}
+		_ = o.tg.AnswerCallback(ctx, cb.ID, "Joining meeting now.")
+		o.updateMeetingJoinCallbackMessage(ctx, cb, decided, user)
+		return nil
+	}
+
+	if strings.HasPrefix(data, "mbot_cancel:") {
+		uid := strings.TrimPrefix(data, "mbot_cancel:")
+		if user.Tier != config.TierPilotAdmin {
+			_ = o.tg.AnswerCallback(ctx, cb.ID, "Admin only.")
+			return nil
+		}
+		mtg, err := o.cancelScheduledMeetingBot(ctx, uid, user.TelegramID)
+		if err != nil {
+			_ = o.tg.AnswerCallback(ctx, cb.ID, "Cancel failed.")
+			return err
+		}
+		_ = o.tg.AnswerCallback(ctx, cb.ID, "Meeting bot cancelled.")
+		if editor, ok := o.tg.(telegram.MessageEditor); ok && cb.Message != nil && cb.Message.MessageID > 0 {
+			emptyKeyboard := &telegram.InlineKeyboardMarkup{InlineKeyboard: [][]telegram.InlineKeyboardButton{}}
+			updated := fmt.Sprintf("<b>Silent Meeting Bot Cancelled</b>\n• Title: %s", html.EscapeString(mtg.Summary))
+			_ = editor.EditMessageText(ctx, cb.Message.Chat.ID, cb.Message.MessageID, updated, "HTML", emptyKeyboard)
+		}
+		return nil
+	}
+
 	if strings.HasPrefix(data, "approve:") || strings.HasPrefix(data, "reject:") {
 		parts := strings.SplitN(data, ":", 2)
 		action, aprID := parts[0], parts[1]
@@ -414,6 +460,9 @@ func (o *Orchestrator) handleCallback(ctx context.Context, cb *telegram.Callback
 			return err
 		}
 		_ = o.tg.AnswerCallback(ctx, cb.ID, "Decision saved: "+decided.Status)
+		if decided.Kind == "meeting_join" {
+			o.updateMeetingJoinCallbackMessage(ctx, cb, decided, user)
+		}
 		return nil
 	}
 

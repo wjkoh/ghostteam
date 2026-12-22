@@ -13,11 +13,18 @@ import (
 	"github.com/wjkoh/ghostteam/internal/policy"
 	"github.com/wjkoh/ghostteam/internal/recall"
 	"github.com/wjkoh/ghostteam/internal/store"
+	"github.com/wjkoh/ghostteam/internal/telegram"
 )
 
 type meetingJoinMeta struct {
-	MeetingURL  string `json:"meeting_url"`
-	RequestedBy int64  `json:"requested_by"`
+	MeetingURL   string `json:"meeting_url"`
+	Title        string `json:"title,omitempty"`
+	MeetingUID   string `json:"meeting_uid,omitempty"`
+	StartUTC     string `json:"start_utc,omitempty"`
+	SourceChatID int64  `json:"source_chat_id,omitempty"`
+	SourceRoom   string `json:"source_room,omitempty"`
+	RequestedBy  int64  `json:"requested_by,omitempty"`
+	SenderName   string `json:"sender_name,omitempty"`
 }
 
 func (o *Orchestrator) handleRunWorkerCommand(ctx context.Context, admin config.User, text string) error {
@@ -242,7 +249,7 @@ func (o *Orchestrator) handleAskCommand(ctx context.Context, admin config.User, 
 	return err
 }
 
-func (o *Orchestrator) handleJoinMeetingCommand(ctx context.Context, user config.User, text string) error {
+func (o *Orchestrator) handleJoinMeetingCommand(ctx context.Context, user config.User, msg *telegram.Message, text string) error {
 	if o.recall == nil {
 		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 			ChatID: user.TelegramID,
@@ -251,17 +258,29 @@ func (o *Orchestrator) handleJoinMeetingCommand(ctx context.Context, user config
 		}, nil)
 		return err
 	}
-	parts := strings.Fields(strings.TrimSpace(text))
-	if len(parts) < 2 {
+	trimmed := strings.TrimSpace(text)
+	rest := ""
+	if idx := strings.IndexAny(trimmed, " \t\n"); idx >= 0 {
+		rest = strings.TrimSpace(trimmed[idx+1:])
+	}
+	var synthetic telegram.Message
+	if msg != nil {
+		synthetic = *msg
+	}
+	synthetic.Text = rest
+	synthetic.Caption = ""
+
+	if rest == "" && len(synthetic.Entities) == 0 {
 		_, err := o.tg.SendMessage(ctx, policy.TelegramRequest{
 			ChatID: user.TelegramID,
 			Kind:   policy.KindDirectReply,
-			Text:   "Usage: /join https://meet.google.com/...",
+			Text:   "Usage: /join https://meet.google.com/... (or paste/forward a Zoom, Meet, or Teams invite)",
 		}, nil)
 		return err
 	}
-	meetingURL, err := recall.ValidateMeetingURL(parts[1])
-	if err != nil {
+	loc := userLocation(user, o.primaryAdminLocation())
+	parsed, ok := parseTelegramMeetingInvite(synthetic, "", loc, time.Now().UTC())
+	if !ok {
 		_, sErr := o.tg.SendMessage(ctx, policy.TelegramRequest{
 			ChatID: user.TelegramID,
 			Kind:   policy.KindDirectReply,
@@ -269,92 +288,37 @@ func (o *Orchestrator) handleJoinMeetingCommand(ctx context.Context, user config
 		}, nil)
 		return sErr
 	}
-	if paused, err := o.store.IsPaused(ctx); err != nil {
-		return err
-	} else if paused {
-		return policy.ErrSystemPaused
-	}
-
-	if user.Tier != config.TierPilotAdmin {
-		metaBytes, _ := json.Marshal(meetingJoinMeta{
-			MeetingURL:  meetingURL,
-			RequestedBy: user.TelegramID,
-		})
-		aprID, err := o.store.CreateApproval(ctx, store.Approval{
-			Kind:         "meeting_join",
-			TargetUserID: user.TelegramID,
-			Body:         fmt.Sprintf("%s requested silent bot join: %s", user.DisplayName, meetingURL),
-			MetadataJSON: string(metaBytes),
-		})
-		if err != nil {
-			return err
-		}
-		o.notifyAdminsApproval(ctx, aprID, "Meeting Bot Join", fmt.Sprintf("%s -> %s", user.DisplayName, meetingURL))
-		_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
-			ChatID: user.TelegramID,
-			Kind:   policy.KindDirectReply,
-			Text:   "Queued for pilot admin approval before joining the meeting.",
-		}, nil)
-		return err
-	}
-
-	bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
-		MeetingURL:   meetingURL,
-		CaptureVideo: o.wl.EnableMeetingVideoScreenshots,
-		Metadata: map[string]string{
-			"team_id":      o.wl.TeamID,
-			"requested_by": fmt.Sprintf("%d", user.TelegramID),
-		},
-	})
-	if err != nil {
-		return err
-	}
-	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
-		ActorID:   user.TelegramID,
-		EventType: "meeting_bot_launched",
-		AfterText: fmt.Sprintf("bot_id=%s url=%s", bot.ID, meetingURL),
-		Decision:  "launched",
-	})
-	_, err = o.tg.SendMessage(ctx, policy.TelegramRequest{
-		ChatID: user.TelegramID,
-		Kind:   policy.KindAdminControl,
-		Text:   truncateRunes(fmt.Sprintf("Silent meeting bot launched (id=%s).", bot.ID), o.wl.MaxTelegramChars),
-	}, nil)
-	return err
+	return o.handleDetectedDMMeetingInvite(ctx, user, parsed)
 }
 
-func (o *Orchestrator) executeMeetingJoinApproval(ctx context.Context, apr store.Approval, adminID int64) error {
+func (o *Orchestrator) executeMeetingJoinApproval(ctx context.Context, apr store.Approval, adminID int64) (scheduledMeetingResult, error) {
 	if o.recall == nil {
-		return recall.ErrNotConfigured
+		return scheduledMeetingResult{}, recall.ErrNotConfigured
 	}
 	var meta meetingJoinMeta
 	if err := json.Unmarshal([]byte(apr.MetadataJSON), &meta); err != nil {
-		return err
+		return scheduledMeetingResult{}, err
 	}
-	bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
-		MeetingURL:   meta.MeetingURL,
-		CaptureVideo: o.wl.EnableMeetingVideoScreenshots,
-		Metadata: map[string]string{
-			"team_id":      o.wl.TeamID,
-			"requested_by": fmt.Sprintf("%d", meta.RequestedBy),
-			"approved_by":  fmt.Sprintf("%d", adminID),
-		},
-	})
+	forceNow := strings.EqualFold(strings.TrimSpace(apr.DecisionReason), "join_now")
+	res, err := o.scheduleOrLaunchTelegramMeeting(ctx, meta, adminID, forceNow)
 	if err != nil {
-		return err
+		return scheduledMeetingResult{}, err
 	}
-	_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
-		ActorID:   adminID,
-		EventType: "meeting_bot_launched",
-		AfterText: fmt.Sprintf("bot_id=%s url=%s", bot.ID, meta.MeetingURL),
-		Decision:  "approved_and_launched",
-	})
-	if meta.RequestedBy > 0 {
+	if meta.RequestedBy > 0 && meta.RequestedBy != adminID {
+		msgText := fmt.Sprintf("Approved. Silent meeting bot joining (id=%s).", res.BotID)
+		if res.JoinAt != nil {
+			reqLoc := o.primaryAdminLocation()
+			if reqUser, ok := o.lookupUser(ctx, meta.RequestedBy); ok {
+				reqLoc = userLocation(reqUser, reqLoc)
+			}
+			msgText = fmt.Sprintf("Approved. Silent meeting bot scheduled for %s (id=%s).",
+				res.JoinAt.In(reqLoc).Format("2006-01-02 3:04 PM MST"), res.BotID)
+		}
 		_, _ = o.tg.SendMessage(ctx, policy.TelegramRequest{
 			ChatID: meta.RequestedBy,
 			Kind:   policy.KindDirectReply,
-			Text:   truncateRunes(fmt.Sprintf("Approved. Silent meeting bot joining (id=%s).", bot.ID), o.wl.MaxTelegramChars),
+			Text:   truncateRunes(msgText, o.wl.MaxTelegramChars),
 		}, nil)
 	}
-	return nil
+	return res, nil
 }

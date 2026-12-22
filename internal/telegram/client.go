@@ -47,6 +47,7 @@ type Message struct {
 	From            *User           `json:"from,omitempty"`
 	Chat            Chat            `json:"chat"`
 	ReplyToMessage  *Message        `json:"reply_to_message,omitempty"`
+	ForwardDate     int64           `json:"forward_date,omitempty"`
 	Text            string          `json:"text,omitempty"`
 	Caption         string          `json:"caption,omitempty"`
 	Entities        []MessageEntity `json:"entities,omitempty"`
