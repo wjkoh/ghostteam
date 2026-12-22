@@ -1384,15 +1384,15 @@ func formatPRReviewFeedbackForRetry(review PRDiffReviewResult) string {
 }
 
 func formatPriorRejectedAttemptsSection(stored []rejectedPRAttempt, comments []builder.PRComment) string {
-	attempts := append([]rejectedPRAttempt(nil), stored...)
-	seen := make(map[string]struct{}, len(attempts))
-	for _, a := range attempts {
+	seen := make(map[string]struct{}, len(stored))
+	for _, a := range stored {
 		if ref := strings.ToLower(strings.TrimSpace(a.PRURL)); ref != "" {
 			seen[ref] = struct{}{}
 		}
 	}
-	// Backfill from existing GhostTeam issue status comments if any prior rejections happened
-	// before SQLite rejected-PR tracking existed.
+	// Backfill older status comments BEFORE stored attempts so newer SQLite entries
+	// with full persona findings and required fixes are never pushed out by the 5-item cap.
+	var backfilled []rejectedPRAttempt
 	for _, c := range comments {
 		if !isOwnIssueStatusComment(c) {
 			continue
@@ -1417,12 +1417,15 @@ func formatPriorRejectedAttemptsSection(stored []rejectedPRAttempt, comments []b
 			}
 			seen[key] = struct{}{}
 		}
-		attempts = append(attempts, rejectedPRAttempt{
+		backfilled = append(backfilled, rejectedPRAttempt{
 			PRURL:   prRef,
 			Source:  "automated_review",
 			Summary: truncateRunes(strings.TrimSpace(firstLine), 500),
 		})
 	}
+	attempts := make([]rejectedPRAttempt, 0, len(backfilled)+len(stored))
+	attempts = append(attempts, backfilled...)
+	attempts = append(attempts, stored...)
 	if len(attempts) == 0 {
 		return ""
 	}
@@ -1430,9 +1433,10 @@ func formatPriorRejectedAttemptsSection(stored []rejectedPRAttempt, comments []b
 		attempts = attempts[len(attempts)-maxStoredRejectedPRAttempts:]
 	}
 	var b strings.Builder
-	b.WriteString("Previous Rejected PR Attempts (CRITICAL: read every prior veto and required fix below; do NOT repeat these mistakes):\n")
-	for i, a := range attempts {
-		header := fmt.Sprintf("- Attempt %d", i+1)
+	b.WriteString("Previous Rejected PR Attempts (most recent first; CRITICAL: address every prior veto and required fix below and do NOT repeat these mistakes):\n")
+	for idx := len(attempts) - 1; idx >= 0; idx-- {
+		a := attempts[idx]
+		header := fmt.Sprintf("- Attempt %d", idx+1)
 		if a.PRURL != "" {
 			header += " (" + a.PRURL
 			if a.Source != "" {

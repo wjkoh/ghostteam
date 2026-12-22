@@ -1363,4 +1363,30 @@ func TestManualPRCloseHoldsAutoDispatchAndLegacyCommentsBackfill(t *testing.T) {
 		!strings.Contains(cr.dispatched[0].PayloadJSON, "missing bounds check") {
 		t.Fatalf("expected legacy rejected-PR comment backfilled into objective, got: %s", cr.dispatched[0].PayloadJSON)
 	}
+
+	// Verify stored recent feedback is NEVER evicted by >5 older legacy comments and appears first.
+	var manyLegacy []builder.PRComment
+	for i := 1; i <= 7; i++ {
+		manyLegacy = append(manyLegacy, builder.PRComment{
+			ID:     int64(i),
+			Author: "barbell-agent-team",
+			Body:   fmt.Sprintf("Closed pull request https://github.com/acme/ghostteam/pull/%d during automated review: old failure %d.\n\n<!-- ghostteam-issue-sync -->", 100+i, i),
+		})
+	}
+	stored := []rejectedPRAttempt{
+		{
+			PRURL:    "https://github.com/acme/ghostteam/pull/200",
+			Source:   "automated_review",
+			Summary:  "Latest veto",
+			Feedback: "Required Fix: Pin verified IP with custom HTTPSConnection.",
+		},
+	}
+	section := formatPriorRejectedAttemptsSection(stored, manyLegacy)
+	if !strings.Contains(section, "https://github.com/acme/ghostteam/pull/200") ||
+		!strings.Contains(section, "Pin verified IP with custom HTTPSConnection.") {
+		t.Fatalf("expected newest stored feedback preserved ahead of legacy comments, got: %s", section)
+	}
+	if strings.Index(section, "pull/200") > strings.Index(section, "pull/107") {
+		t.Fatalf("expected newest attempt pull/200 rendered before older pull/107, got: %s", section)
+	}
 }
