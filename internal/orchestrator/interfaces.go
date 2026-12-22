@@ -68,14 +68,15 @@ type DMReplyRequest struct {
 }
 
 type MeetingSummaryRequest struct {
-	Title        string
-	BotID        string
-	Participants []string
-	Transcript   string
-	ChatMessages []store.MeetingChatMessage
-	AudioSaved   bool
-	AudioBytes   int64
-	GhostbookURL string
+	Title          string
+	BotID          string
+	Participants   []string
+	Transcript     string
+	ChatMessages   []store.MeetingChatMessage
+	VideoKeyframes []store.MeetingVideoKeyframe
+	AudioSaved     bool
+	AudioBytes     int64
+	GhostbookURL   string
 }
 
 type MeetingAudioRequest struct {

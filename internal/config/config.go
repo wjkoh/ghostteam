@@ -54,6 +54,8 @@ type Whitelist struct {
 	EnableAutonomousGoalLoops            bool                 `json:"enable_autonomous_goal_loops,omitempty"`
 	UnscheduledAudioMode                 string               `json:"unscheduled_audio_mode,omitempty"`
 	RawMediaRetentionDays                int                  `json:"raw_media_retention_days,omitempty"`
+	EnableMeetingVideoScreenshots        bool                 `json:"enable_meeting_video_screenshots,omitempty"`
+	MaxMeetingVideoKeyframes             int                  `json:"max_meeting_video_keyframes,omitempty"`
 	EditorialPersonaGateMode             string               `json:"editorial_persona_gate_mode,omitempty"`
 	SelfImproveRepos                     []string             `json:"self_improve_repos,omitempty"`
 	ProductIntakeRepos                   []string             `json:"product_intake_repos,omitempty"`
@@ -232,6 +234,12 @@ func (w *Whitelist) Validate() error {
 	}
 	if w.RawMediaRetentionDays <= 0 {
 		w.RawMediaRetentionDays = 30
+	}
+	if w.MaxMeetingVideoKeyframes <= 0 {
+		w.MaxMeetingVideoKeyframes = 12
+	}
+	if w.MaxMeetingVideoKeyframes > 24 {
+		w.MaxMeetingVideoKeyframes = 24
 	}
 	w.UnscheduledAudioMode = strings.ToLower(strings.TrimSpace(w.UnscheduledAudioMode))
 	if w.UnscheduledAudioMode == "" {

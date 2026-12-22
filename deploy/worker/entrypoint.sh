@@ -138,6 +138,103 @@ const fs = require('fs');
 NODEEOF
     ;;
 
+  video_keyframes)
+    VIDEO_URL=$(python3 -c 'import json,os; print(str(json.loads(os.environ["TASK_PAYLOAD_JSON"]).get("video_url","")).strip())')
+    OUT_PREFIX=$(python3 -c 'import json,os; print(str(json.loads(os.environ["TASK_PAYLOAD_JSON"]).get("output_gcs_prefix","")).strip().rstrip("/"))')
+    MAX_KEYFRAMES=$(python3 -c 'import json,os; v=int(json.loads(os.environ["TASK_PAYLOAD_JSON"]).get("max_keyframes",12)); print(max(1,min(24,v)))')
+    SCENE_THRESHOLD=$(python3 -c 'import json,os; v=float(json.loads(os.environ["TASK_PAYLOAD_JSON"]).get("scene_threshold",0.25)); print(max(0.05,min(0.95,v)))')
+    if [[ "$VIDEO_URL" != https://* ]] || [[ "$OUT_PREFIX" != gs://* ]]; then
+      echo "video_keyframes requires https video_url and gs:// output_gcs_prefix" >&2
+      exit 2
+    fi
+    curl -fsSL --max-time 300 --max-filesize 1073741824 -o "$TMPDIR/input.mp4" "$VIDEO_URL"
+    mkdir -p "$TMPDIR/frames"
+    ffmpeg -hide_banner -loglevel info -i "$TMPDIR/input.mp4" \
+      -vf "select='gt(scene,${SCENE_THRESHOLD})',scale='min(1280,iw)':-2,showinfo" \
+      -vsync vfr -q:v 3 "$TMPDIR/frames/scene_%04d.jpg" 2>"$TMPDIR/scene.log" || true
+    python3 - "$TMPDIR" "$MAX_KEYFRAMES" <<'PYEOF' > "$TMPDIR/selected.json"
+import glob, json, os, re, subprocess, sys
+
+tmpdir = sys.argv[1]
+max_kf = int(sys.argv[2])
+scene_files = sorted(glob.glob(os.path.join(tmpdir, "frames", "scene_*.jpg")))
+timestamps = []
+if os.path.exists(os.path.join(tmpdir, "scene.log")):
+    with open(os.path.join(tmpdir, "scene.log"), "r", errors="replace") as f:
+        for line in f:
+            m = re.search(r"pts_time:([0-9]+(?:\.[0-9]+)?)", line)
+            if m:
+                timestamps.append(float(m.group(1)))
+
+entries = []
+if len(scene_files) >= 3:
+    for idx, path in enumerate(scene_files):
+        ts = timestamps[idx] if idx < len(timestamps) else float(idx)
+        entries.append((path, ts))
+else:
+    dur_out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", os.path.join(tmpdir, "input.mp4")],
+        text=True,
+    ).strip()
+    try:
+        duration = max(1.0, float(dur_out))
+    except ValueError:
+        duration = 60.0
+    count = min(max_kf, max(3, min(6, int(duration // 15) + 1)))
+    fps = count / duration
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", os.path.join(tmpdir, "input.mp4"),
+         "-vf", f"fps={fps:.6f},scale='min(1280,iw)':-2", "-q:v", "3", os.path.join(tmpdir, "frames", "even_%04d.jpg")],
+        check=True,
+    )
+    even_files = sorted(glob.glob(os.path.join(tmpdir, "frames", "even_*.jpg")))
+    step = duration / max(1, len(even_files))
+    for idx, path in enumerate(even_files):
+        entries.append((path, round(idx * step, 2)))
+
+if len(entries) > max_kf:
+    if max_kf == 1:
+        entries = [entries[0]]
+    else:
+        step = (len(entries) - 1) / float(max_kf - 1)
+        entries = [entries[int(round(i * step))] for i in range(max_kf)]
+
+out = []
+for idx, (path, ts) in enumerate(entries, start=1):
+    sec = max(0, int(round(ts)))
+    label = f"{sec // 60:02d}:{sec % 60:02d}"
+    out.append({"path": path, "index": idx, "timestamp_sec": round(ts, 2), "label": label})
+print(json.dumps(out))
+PYEOF
+    FRAMES_JSON="[]"
+    while IFS=$'\t' read -r fpath fidx fts flabel; do
+      [[ -n "$fpath" ]] || continue
+      GS_URI="${OUT_PREFIX}/frame_$(printf '%03d' "$fidx").jpg"
+      upload_gcs "$fpath" "$GS_URI" "image/jpeg"
+      FRAMES_JSON=$(python3 - "$FRAMES_JSON" "$GS_URI" "$fts" "$flabel" <<'PYEOF'
+import json, sys
+arr = json.loads(sys.argv[1])
+arr.append({"gcs_uri": sys.argv[2], "timestamp_sec": float(sys.argv[3]), "label": sys.argv[4]})
+print(json.dumps(arr))
+PYEOF
+)
+    done < <(python3 - "$TMPDIR/selected.json" <<'PYEOF'
+import json, sys
+for item in json.load(open(sys.argv[1])):
+    print(f"{item['path']}\t{item['index']}\t{item['timestamp_sec']}\t{item['label']}")
+PYEOF
+)
+    python3 - "$TASK_ID" "$FRAMES_JSON" <<'PYEOF' > "$RESULT_FILE"
+import json, sys
+print(json.dumps({
+    "status": "ok",
+    "task_id": sys.argv[1],
+    "kind": "video_keyframes",
+    "frames": json.loads(sys.argv[2]),
+}))
+PYEOF
+    ;;
+
   agent_task)
     python3 /usr/local/bin/agent_runner.py "$RESULT_FILE"
     ;;

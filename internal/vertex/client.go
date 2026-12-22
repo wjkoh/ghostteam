@@ -434,6 +434,37 @@ func (c *Client) generateWithMedia(
 		}
 	}
 
+	return c.generateWithParts(ctx, model, thinkingLevel, systemPrompt, parts, jsonMode)
+}
+
+// GenerateWithParts invokes the specified model with custom multimodal parts (text + fileData/inlineData).
+func (c *Client) GenerateWithParts(
+	ctx context.Context,
+	model string,
+	systemPrompt string,
+	parts []map[string]any,
+	jsonMode bool,
+) (string, error) {
+	return c.generateWithParts(ctx, model, "", systemPrompt, parts, jsonMode)
+}
+
+func (c *Client) generateWithParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	parts []map[string]any,
+	jsonMode bool,
+) (string, error) {
+	cfg := c.cfg.Normalized()
+	if !cfg.Enabled() {
+		return "", ErrNotConfigured
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		model = cfg.NeonModel
+	}
+
 	genCfg := map[string]any{}
 	if supportsThinkingLevel(model) {
 		level := strings.ToUpper(strings.TrimSpace(thinkingLevel))

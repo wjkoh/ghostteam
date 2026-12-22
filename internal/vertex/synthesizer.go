@@ -268,6 +268,52 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		}
 	}
 
+	var validKeyframes []struct {
+		uri   string
+		label string
+		ts    float64
+	}
+	for _, kf := range req.VideoKeyframes {
+		uri := strings.TrimSpace(kf.GCSURI)
+		if uri == "" {
+			continue
+		}
+		label := strings.TrimSpace(kf.Label)
+		if label == "" {
+			sec := int(kf.TimestampSec)
+			if sec < 0 {
+				sec = 0
+			}
+			label = fmt.Sprintf("%02d:%02d", sec/60, sec%60)
+		}
+		validKeyframes = append(validKeyframes, struct {
+			uri   string
+			label string
+			ts    float64
+		}{uri: uri, label: label, ts: kf.TimestampSec})
+	}
+	if len(validKeyframes) > 0 {
+		sysPrompt += " When video keyframes are attached, extract concrete details visible on shared screens (UI architecture, slide figures, URLs, product screens) and cross-check camera views for speaker attribution, without hallucinating unreadable pixels."
+		parts := make([]map[string]any, 0, 1+len(validKeyframes)*2)
+		parts = append(parts, map[string]any{"text": b.String()})
+		for _, kf := range validKeyframes {
+			parts = append(parts,
+				map[string]any{"text": fmt.Sprintf("[Video keyframe at %s (%.1fs)]", kf.label, kf.ts)},
+				map[string]any{
+					"fileData": map[string]any{
+						"mimeType": "image/jpeg",
+						"fileUri":  kf.uri,
+					},
+				},
+			)
+		}
+		out, err := s.client.GenerateWithParts(ctx, s.client.cfg.NeonModel, sysPrompt, parts, false)
+		if err != nil {
+			return "", err
+		}
+		return TruncateTelegramHTML(SanitizeTelegramStyle(out), maxChars), nil
+	}
+
 	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
 	if err != nil {
 		return "", err
