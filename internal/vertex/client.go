@@ -395,6 +395,45 @@ func (c *Client) UploadMediaToGeminiFiles(ctx context.Context, displayName, mime
 	return uri, nil
 }
 
+// FileDataPart represents a multimodal fileData reference (for example, a GCS JPEG keyframe)
+// attached alongside text in a Gemini generateContent request.
+type FileDataPart struct {
+	MimeType string
+	FileURI  string
+	Caption  string
+}
+
+// GenerateWithFileParts invokes a Gemini model with a user prompt and zero or more fileData parts.
+func (c *Client) GenerateWithFileParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	userPrompt string,
+	files []FileDataPart,
+	jsonMode bool,
+) (string, error) {
+	parts := make([]map[string]any, 0, 1+len(files)*2)
+	parts = append(parts, map[string]any{"text": userPrompt})
+	for _, f := range files {
+		uri := strings.TrimSpace(f.FileURI)
+		mime := strings.TrimSpace(f.MimeType)
+		if uri == "" || mime == "" {
+			continue
+		}
+		if cap := strings.TrimSpace(f.Caption); cap != "" {
+			parts = append(parts, map[string]any{"text": cap})
+		}
+		parts = append(parts, map[string]any{
+			"fileData": map[string]any{
+				"mimeType": mime,
+				"fileUri":  uri,
+			},
+		})
+	}
+	return c.generateWithParts(ctx, model, thinkingLevel, systemPrompt, parts, jsonMode)
+}
+
 func (c *Client) generateWithMedia(
 	ctx context.Context,
 	model string,
@@ -406,15 +445,6 @@ func (c *Client) generateWithMedia(
 	fileURI string,
 	jsonMode bool,
 ) (string, error) {
-	cfg := c.cfg.Normalized()
-	if !cfg.Enabled() {
-		return "", ErrNotConfigured
-	}
-	model = strings.TrimSpace(model)
-	if model == "" {
-		model = cfg.NeonModel
-	}
-
 	parts := []map[string]any{{"text": userPrompt}}
 	if strings.TrimSpace(mediaMime) != "" {
 		if strings.TrimSpace(fileURI) != "" {
@@ -432,6 +462,25 @@ func (c *Client) generateWithMedia(
 				},
 			})
 		}
+	}
+	return c.generateWithParts(ctx, model, thinkingLevel, systemPrompt, parts, jsonMode)
+}
+
+func (c *Client) generateWithParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	parts []map[string]any,
+	jsonMode bool,
+) (string, error) {
+	cfg := c.cfg.Normalized()
+	if !cfg.Enabled() {
+		return "", ErrNotConfigured
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		model = cfg.NeonModel
 	}
 
 	genCfg := map[string]any{}

@@ -112,6 +112,83 @@ case "$TASK_KIND" in
       '{status:"ok", task_id:$task_id, kind:$kind, slices:$slices}' > "$RESULT_FILE"
     ;;
 
+  video_keyframes)
+    VIDEO_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.video_url // empty')
+    OUT_PREFIX=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.output_gcs_prefix // empty' | sed 's:/*$::')
+    MAX_KEYFRAMES=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.max_keyframes // 12')
+    SCENE_THRESHOLD=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.scene_threshold // 0.25')
+    if [[ "$VIDEO_URL" != https://* || "$OUT_PREFIX" != gs://* ]]; then
+      echo "video_keyframes requires https:// video_url and gs:// output_gcs_prefix" >&2
+      exit 2
+    fi
+    if [[ "$MAX_KEYFRAMES" -lt 1 ]]; then MAX_KEYFRAMES=1; fi
+    if [[ "$MAX_KEYFRAMES" -gt 24 ]]; then MAX_KEYFRAMES=24; fi
+
+    curl -fsSL --max-filesize 524288000 --max-time 180 -o "$TMPDIR/input.mp4" "$VIDEO_URL"
+    mkdir -p "$TMPDIR/scenes" "$TMPDIR/selected"
+
+    ffmpeg -hide_banner -loglevel info -i "$TMPDIR/input.mp4" \
+      -vf "select='gt(scene,${SCENE_THRESHOLD})',scale='min(1280,iw)':-2,showinfo" \
+      -vsync vfr -q:v 3 "$TMPDIR/scenes/scene_%04d.jpg" 2> "$TMPDIR/ffmpeg_scene.log" || true
+
+    SCENE_COUNT=$(find "$TMPDIR/scenes" -maxdepth 1 -name 'scene_*.jpg' | wc -l | tr -d ' ')
+    if [[ "$SCENE_COUNT" -lt 3 ]]; then
+      rm -rf "$TMPDIR/scenes"/*
+      DURATION=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$TMPDIR/input.mp4" 2>/dev/null || echo "60")
+      INTERVAL=$(python3 -c "d=max(float('${DURATION}' or 60), 1.0); m=max(int('${MAX_KEYFRAMES}'), 1); print(f'{max(d/m, 1.0):.3f}')")
+      ffmpeg -hide_banner -loglevel info -i "$TMPDIR/input.mp4" \
+        -vf "fps=1/${INTERVAL},scale='min(1280,iw)':-2,showinfo" \
+        -vsync vfr -q:v 3 "$TMPDIR/scenes/scene_%04d.jpg" 2> "$TMPDIR/ffmpeg_scene.log" || true
+    fi
+
+    python3 - "$TMPDIR/scenes" "$TMPDIR/selected" "$TMPDIR/ffmpeg_scene.log" "$MAX_KEYFRAMES" "$OUT_PREFIX" "$TASK_ID" "$TMPDIR/manifest_plan.json" << 'PYEOF'
+import glob, json, os, re, shutil, sys
+
+scenes_dir, sel_dir, log_path, max_kf_s, out_prefix, task_id, plan_path = sys.argv[1:8]
+max_kf = max(1, min(24, int(max_kf_s)))
+files = sorted(glob.glob(os.path.join(scenes_dir, "scene_*.jpg")))
+
+pts_times = []
+if os.path.exists(log_path):
+    with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            m = re.search(r"pts_time:([0-9]+(?:\.[0-9]+)?)", line)
+            if m:
+                pts_times.append(float(m.group(1)))
+
+if len(files) > max_kf:
+    step = len(files) / float(max_kf)
+    indices = [min(len(files) - 1, int(i * step)) for i in range(max_kf)]
+else:
+    indices = list(range(len(files)))
+
+frames = []
+for out_i, src_i in enumerate(indices, start=1):
+    src = files[src_i]
+    name = f"frame_{out_i:03d}.jpg"
+    dst = os.path.join(sel_dir, name)
+    shutil.copy2(src, dst)
+    ts = pts_times[src_i] if src_i < len(pts_times) else 0.0
+    mins, secs = divmod(int(ts), 60)
+    frames.append({
+        "local_path": dst,
+        "gcs_uri": f"{out_prefix}/{name}",
+        "timestamp_sec": round(ts, 2),
+        "label": f"{mins:02d}:{secs:02d}",
+    })
+
+with open(plan_path, "w", encoding="utf-8") as f:
+    json.dump({"status": "ok", "task_id": task_id, "kind": "video_keyframes", "frames": frames}, f)
+PYEOF
+
+    jq -r '.frames[] | "\(.local_path)\t\(.gcs_uri)"' "$TMPDIR/manifest_plan.json" | while IFS=$'\t' read -r local_f gcs_f; do
+      [[ -n "$local_f" && -f "$local_f" ]] || continue
+      upload_gcs "$local_f" "$gcs_f" "image/jpeg"
+    done
+
+    jq '{status, task_id, kind, frames: [.frames[] | {gcs_uri, timestamp_sec, label}]}' "$TMPDIR/manifest_plan.json" > "$RESULT_FILE"
+    ;;
+
   web_snapshot)
     TARGET_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.url // empty')
     if [[ "$TARGET_URL" != https://* ]]; then

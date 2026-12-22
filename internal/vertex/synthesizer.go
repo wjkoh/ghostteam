@@ -268,7 +268,38 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		}
 	}
 
-	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	var fileParts []FileDataPart
+	for _, kf := range req.Keyframes {
+		uri := strings.TrimSpace(kf.GCSURI)
+		if uri == "" {
+			continue
+		}
+		label := strings.TrimSpace(kf.Label)
+		if label == "" {
+			mins := int(kf.TimestampSec) / 60
+			secs := int(kf.TimestampSec) % 60
+			label = fmt.Sprintf("%02d:%02d", mins, secs)
+		}
+		fileParts = append(fileParts, FileDataPart{
+			MimeType: "image/jpeg",
+			FileURI:  uri,
+			Caption:  fmt.Sprintf("Meeting video keyframe at %s (%.1fs):", label, kf.TimestampSec),
+		})
+	}
+	if len(fileParts) > 0 {
+		sysPrompt += " Attached JPEG keyframes are deduplicated scene-change captures from the meeting video (screen shares, slide decks, live demos, and participant camera views). Extract concrete details clearly visible on shared screens (UI architecture, slide figures, URLs, product screens) and cross-check camera views for speaker attribution, without hallucinating or guessing unreadable pixels."
+		fmt.Fprintf(&b, "\nAttached %d meeting video keyframes (ordered by timestamp).\n", len(fileParts))
+	}
+
+	var (
+		out string
+		err error
+	)
+	if len(fileParts) > 0 {
+		out, err = s.client.GenerateWithFileParts(ctx, s.client.cfg.NeonModel, "", sysPrompt, b.String(), fileParts, false)
+	} else {
+		out, err = s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	}
 	if err != nil {
 		return "", err
 	}

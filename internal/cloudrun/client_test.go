@@ -180,3 +180,80 @@ func TestCloudRunUploadGCSObject(t *testing.T) {
 		t.Fatal("expected error when ResultBucket empty")
 	}
 }
+
+func TestCloudRunVideoKeyframesDispatchAndURLValidation(t *testing.T) {
+	badURLs := []string{
+		"",
+		"http://cdn.recall.ai/video.mp4",
+		"https://localhost/video.mp4",
+		"https://127.0.0.1/video.mp4",
+		"https://10.0.0.5/video.mp4",
+		"https://169.254.169.254/latest/meta-data",
+		"https://worker.internal/video.mp4",
+	}
+	for _, u := range badURLs {
+		if err := ValidateVideoURL(u); err == nil {
+			t.Errorf("expected ValidateVideoURL(%q) to fail", u)
+		}
+	}
+	if err := ValidateVideoURL("https://media.recall.ai/recordings/bot_1/video.mp4"); err != nil {
+		t.Fatalf("expected valid https Recall URL to pass, got %v", err)
+	}
+
+	var gotKind, gotPayload string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		overrides, _ := body["overrides"].(map[string]any)
+		co, _ := overrides["containerOverrides"].([]any)
+		if len(co) > 0 {
+			m, _ := co[0].(map[string]any)
+			envs, _ := m["env"].([]any)
+			for _, e := range envs {
+				em, _ := e.(map[string]any)
+				switch em["name"] {
+				case "TASK_KIND":
+					gotKind, _ = em["value"].(string)
+				case "TASK_PAYLOAD_JSON":
+					gotPayload, _ = em["value"].(string)
+				}
+			}
+		}
+		_, _ = w.Write([]byte(`{"name":"projects/p/locations/us-west1/jobs/j/executions/exec_kf_1"}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{
+		Project:      "demo-proj",
+		Region:       "us-west1",
+		JobName:      "ghostteam-worker",
+		ResultBucket: "demo-bucket",
+		BaseURL:      srv.URL,
+	})
+	cli.SetHTTPClient(srv.Client())
+	cli.SetTokenSource(staticToken("tok_kf"))
+
+	if _, err := cli.DispatchJob(context.Background(), JobRequest{
+		TaskID:      "kf_bad",
+		Kind:        "video_keyframes",
+		PayloadJSON: `{"video_url":"http://insecure.example/video.mp4","output_gcs_prefix":"gs://demo-bucket/media/keyframes/bot_1"}`,
+	}); !errors.Is(err, ErrInvalidTask) {
+		t.Fatalf("expected ErrInvalidTask for non-HTTPS video_url, got %v", err)
+	}
+
+	exec, err := cli.DispatchJob(context.Background(), JobRequest{
+		TaskID:       "kf_ok_1",
+		Kind:         "video_keyframes",
+		PayloadJSON:  `{"video_url":"https://media.recall.ai/rec/video.mp4","output_gcs_prefix":"gs://demo-bucket/media/keyframes/bot_1","max_keyframes":12,"scene_threshold":0.25}`,
+		ResultGCSURI: "gs://demo-bucket/results/kf_ok_1.json",
+	})
+	if err != nil {
+		t.Fatalf("DispatchJob video_keyframes failed: %v", err)
+	}
+	if exec.Name == "" || gotKind != "video_keyframes" {
+		t.Fatalf("unexpected dispatch result: exec=%+v kind=%q", exec, gotKind)
+	}
+	if !strings.Contains(gotPayload, "https://media.recall.ai/rec/video.mp4") || !strings.Contains(gotPayload, "gs://demo-bucket/media/keyframes/bot_1") {
+		t.Fatalf("unexpected video_keyframes payload: %s", gotPayload)
+	}
+}

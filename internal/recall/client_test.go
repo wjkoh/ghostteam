@@ -3,9 +3,12 @@ package recall
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -195,5 +198,85 @@ func TestRecallCreateBotScheduledAndWebhookVerification(t *testing.T) {
 	handler.ServeHTTP(repRec, repReq)
 	if repRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on webhook replay, got %d", repRec.Code)
+	}
+}
+
+func TestRecallCreateBotCaptureVideoAndVideoMixedDoneWebhook(t *testing.T) {
+	secretRaw := []byte("0123456789abcdef0123456789abcdef")
+	secret := "whsec_" + base64.StdEncoding.EncodeToString(secretRaw)
+
+	var srv *httptest.Server
+	var gotLayout, gotBeside string
+	var gotVideoMixedMap bool
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/bot":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			rc, _ := body["recording_config"].(map[string]any)
+			if m, ok := rc["video_mixed_mp4"].(map[string]any); ok && m != nil {
+				gotVideoMixedMap = true
+			}
+			gotLayout, _ = rc["video_mixed_layout"].(string)
+			gotBeside, _ = rc["video_mixed_participant_video_when_screenshare"].(string)
+			_, _ = w.Write([]byte(`{"id":"bot_vid_1","meeting_url":"https://meet.google.com/abc-defg-hij"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/bot/bot_vid_1":
+			resp := fmt.Sprintf(`{
+				"id":"bot_vid_1",
+				"recordings":[{
+					"id":"rec_vid_1",
+					"media_shortcuts":{
+						"video_mixed":{"data":{"download_url":"%s/download/video.mp4"}}
+					}
+				}]
+			}`, srv.URL)
+			_, _ = w.Write([]byte(resp))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{
+		APIKey:        "test-recall-key",
+		BaseURL:       srv.URL,
+		WebhookSecret: secret,
+	})
+	cli.SetHTTPClient(srv.Client())
+
+	bot, err := cli.CreateBot(context.Background(), BotRequest{
+		MeetingURL:   "https://meet.google.com/abc-defg-hij",
+		CaptureVideo: true,
+	})
+	if err != nil || bot.ID != "bot_vid_1" {
+		t.Fatalf("CreateBot(CaptureVideo=true) failed: bot=%+v err=%v", bot, err)
+	}
+	if !gotVideoMixedMap || gotLayout != "speaker_view" || gotBeside != "beside" {
+		t.Fatalf("expected video_mixed_mp4={}, layout=speaker_view, beside=beside; got map=%v layout=%q beside=%q", gotVideoMixedMap, gotLayout, gotBeside)
+	}
+
+	var received WebhookEvent
+	handler := cli.WebhookHandler(func(_ context.Context, ev WebhookEvent) error {
+		received = ev
+		return nil
+	})
+	payload := []byte(`{"event":"video_mixed.done","data":{"bot":{"id":"bot_vid_1"}}}`)
+	tsStr := fmt.Sprintf("%d", time.Now().UTC().Unix())
+	mac := hmac.New(sha256.New, secretRaw)
+	mac.Write([]byte("msg_vid_1." + tsStr + "."))
+	mac.Write(payload)
+	sig := "v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/recall", bytes.NewReader(payload))
+	req.Header.Set("webhook-id", "msg_vid_1")
+	req.Header.Set("webhook-timestamp", tsStr)
+	req.Header.Set("webhook-signature", sig)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for video_mixed.done webhook, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if received.VideoURL != srv.URL+"/download/video.mp4" {
+		t.Fatalf("expected hydrated VideoURL, got %q", received.VideoURL)
 	}
 }

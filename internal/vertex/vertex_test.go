@@ -17,6 +17,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/email"
 	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
 func TestMetadataTokenProviderCachingAndFailure(t *testing.T) {
@@ -879,5 +880,44 @@ func TestSummarizeMeetingOmitsBareMasterBookHomepageURL(t *testing.T) {
 	}
 	if !strings.Contains(capturedBody, "Do NOT add a Master Book section or bare Master Book homepage link") {
 		t.Fatalf("expected SummarizeMeeting system prompt to forbid bare homepage link, got %q", capturedBody)
+	}
+	if strings.Contains(capturedBody, `"fileData"`) {
+		t.Fatalf("expected text-only SummarizeMeeting without keyframes to omit fileData, got %q", capturedBody)
+	}
+}
+
+func TestSynthesizerSummarizeMeetingWithVideoKeyframes(t *testing.T) {
+	var capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capturedBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"<b>Demo Recap</b>\nScreen share showed v2 architecture."}]}}]}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL})
+	cli.SetHTTPClient(srv.Client())
+	synth := NewSynthesizer(cli, "https://book.example.com")
+
+	out, err := synth.SummarizeMeeting(context.Background(), orchestrator.MeetingSummaryRequest{
+		Title:        "Product Demo",
+		BotID:        "bot_kf_1",
+		Participants: []string{"Alice", "Bob"},
+		Transcript:   "Alice: Here is the new dashboard.",
+		Keyframes: []store.MeetingKeyframe{
+			{GCSURI: "gs://demo-bucket/media/keyframes/bot_kf_1/frame_001.jpg", TimestampSec: 15.5, Label: "00:15"},
+			{GCSURI: "gs://demo-bucket/media/keyframes/bot_kf_1/frame_002.jpg", TimestampSec: 92.0, Label: "01:32"},
+		},
+	}, 800)
+	if err != nil || out == "" {
+		t.Fatalf("SummarizeMeeting with keyframes failed: out=%q err=%v", out, err)
+	}
+	if !strings.Contains(capturedBody, `"fileData"`) ||
+		!strings.Contains(capturedBody, `"mimeType":"image/jpeg"`) ||
+		!strings.Contains(capturedBody, `gs://demo-bucket/media/keyframes/bot_kf_1/frame_001.jpg`) ||
+		!strings.Contains(capturedBody, `00:15`) ||
+		!strings.Contains(capturedBody, `without hallucinating or guessing unreadable pixels`) {
+		t.Fatalf("expected multimodal keyframe fileData parts and prompt instructions, got %q", capturedBody)
 	}
 }
