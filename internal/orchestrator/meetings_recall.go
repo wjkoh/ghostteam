@@ -542,6 +542,132 @@ func stripBareMasterBookHomepageSection(text, bookURL string) string {
 	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
+func lineHasMasterBookLink(line, baseURL string) bool {
+	if baseURL == "" {
+		return false
+	}
+	urls := httpURLRE.FindAllString(line, -1)
+	if len(urls) == 0 {
+		return false
+	}
+	baseLower := strings.ToLower(baseURL)
+	for _, raw := range urls {
+		cleaned := strings.TrimRight(strings.TrimSpace(raw), ".,);]>")
+		cleanedLower := strings.ToLower(cleaned)
+		if cleanedLower == baseLower || strings.HasPrefix(cleanedLower, baseLower+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// stripAllMasterBookLinksSection removes all private GhostBook URLs and any orphaned
+// Master Book heading so external meeting participants never receive internal Master Book links.
+func stripAllMasterBookLinksSection(text, bookURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(bookURL), "/")
+	if base == "" || strings.TrimSpace(text) == "" {
+		return strings.TrimSpace(text)
+	}
+	baseLower := strings.ToLower(base)
+	lines := strings.Split(text, "\n")
+	keep := make([]bool, len(lines))
+	removedForHeading := make(map[int]bool)
+	underHeading := false
+	lastHeading := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			keep[i] = true
+			underHeading = false
+			continue
+		}
+		if isMasterBookSectionHeading(trimmed) {
+			keep[i] = true
+			underHeading = true
+			lastHeading = i
+			continue
+		}
+		if lineHasMasterBookLink(line, base) {
+			if underHeading {
+				keep[i] = false
+				if lastHeading >= 0 {
+					removedForHeading[lastHeading] = true
+				}
+				continue
+			}
+			// Remove bullet/link-only lines referencing GhostBook; scrub inline URLs from prose lines.
+			scrubbed := httpURLRE.ReplaceAllStringFunc(line, func(u string) string {
+				cleaned := strings.ToLower(strings.TrimRight(strings.TrimSpace(u), ".,);]>"))
+				if cleaned == baseLower || strings.HasPrefix(cleaned, baseLower+"/") {
+					return ""
+				}
+				return u
+			})
+			cleanedTrimmed := strings.TrimSpace(strings.TrimLeft(scrubbed, "•-* \t"))
+			cleanedTrimmed = strings.TrimSpace(strings.TrimRight(cleanedTrimmed, ":-—·"))
+			lowerLabel := strings.ToLower(cleanedTrimmed)
+			if cleanedTrimmed == "" ||
+				strings.Contains(lowerLabel, "master book") ||
+				strings.Contains(lowerLabel, "ghostbook") ||
+				strings.Contains(cleanedTrimmed, "마스터북") ||
+				strings.Contains(cleanedTrimmed, "바로가기") {
+				keep[i] = false
+				if lastHeading >= 0 {
+					removedForHeading[lastHeading] = true
+				}
+				continue
+			}
+			lines[i] = strings.Join(strings.Fields(scrubbed), " ")
+			keep[i] = true
+			underHeading = false
+			lastHeading = -1
+			continue
+		}
+		keep[i] = true
+		underHeading = false
+		lastHeading = -1
+	}
+
+	for i, line := range lines {
+		if !keep[i] || !removedForHeading[i] || !isMasterBookSectionHeading(line) {
+			continue
+		}
+		hasContent := false
+		for j := i + 1; j < len(lines); j++ {
+			if !keep[j] {
+				continue
+			}
+			if strings.TrimSpace(lines[j]) == "" {
+				break
+			}
+			hasContent = true
+			break
+		}
+		if !hasContent {
+			keep[i] = false
+		}
+	}
+
+	var kept []string
+	blankRun := 0
+	for i, line := range lines {
+		if !keep[i] {
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			if len(kept) == 0 || blankRun >= 1 {
+				continue
+			}
+			blankRun++
+			kept = append(kept, "")
+			continue
+		}
+		blankRun = 0
+		kept = append(kept, line)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
 func stripTelegramHTMLForEmail(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -607,8 +733,10 @@ func (o *Orchestrator) collectMeetingAttendeeEmails(ctx context.Context, art sto
 }
 
 // SendMeetingDebriefEmails delivers plain-text meeting debriefs to meeting participants strictly through
-// internal/policy.Engine: whitelisted internal attendees receive direct emails, never_dm_observer_only
-// users are hard-blocked, and external or unlisted attendees fail closed into email_draft approvals.
+// internal/policy.Engine: whitelisted internal attendees receive direct emails with Master Book links,
+// never_dm_observer_only users are hard-blocked, and external calendar attendees either fail closed into
+// email_draft approvals or receive direct debriefs (with private Master Book links stripped) when
+// auto_send_external_meeting_debrief_emails is enabled.
 // Personal uploader_only audio artifacts never trigger participant emails.
 func (o *Orchestrator) SendMeetingDebriefEmails(ctx context.Context, art store.MeetingArtifact, recap, chapterLinksNote, shareLink string) int {
 	if o.wl == nil || !o.wl.AutoSendMeetingDebriefEmails || o.mail == nil {
@@ -635,30 +763,37 @@ func (o *Orchestrator) SendMeetingDebriefEmails(ctx context.Context, art store.M
 	}
 	subject := fmt.Sprintf("[Meeting Debrief] %s (%s)", title, eventTime.UTC().Format("2006-01-02"))
 
-	cleanRecap := stripBareMasterBookHomepageSection(stripTelegramHTMLForEmail(recap), o.wl.GhostbookURL)
+	plainRecap := stripTelegramHTMLForEmail(recap)
+	cleanRecap := stripBareMasterBookHomepageSection(plainRecap, o.wl.GhostbookURL)
 	if cleanRecap == "" {
 		cleanRecap = "Meeting recap recorded."
 	}
 	if o.isBareMasterBookHomepage(shareLink) {
 		shareLink = ""
 	}
-	var body strings.Builder
-	body.WriteString(cleanRecap)
+	var internalBody strings.Builder
+	internalBody.WriteString(cleanRecap)
 	if links := strings.TrimSpace(chapterLinksNote); links != "" {
 		if !strings.Contains(cleanRecap, shareLink) || shareLink == "" {
-			body.WriteString("\n\n")
-			body.WriteString(links)
+			internalBody.WriteString("\n\n")
+			internalBody.WriteString(links)
 		}
 	} else if trimmedShare := strings.TrimSpace(shareLink); trimmedShare != "" && !strings.Contains(cleanRecap, trimmedShare) {
 		if strings.Contains(trimmedShare, "#") {
-			body.WriteString("\n\nRelated Master Book pages and sections: ")
+			internalBody.WriteString("\n\nRelated Master Book pages and sections: ")
 		} else {
-			body.WriteString("\n\nRelated Master Book pages: ")
+			internalBody.WriteString("\n\nRelated Master Book pages: ")
 		}
-		body.WriteString(trimmedShare)
+		internalBody.WriteString(trimmedShare)
 	}
-	body.WriteString("\n\nSent automatically by GhostTeam.")
-	emailBody := strings.TrimSpace(body.String())
+	internalBody.WriteString("\n\nSent automatically by GhostTeam.")
+	internalEmailBody := strings.TrimSpace(internalBody.String())
+
+	externalCleanRecap := stripAllMasterBookLinksSection(plainRecap, o.wl.GhostbookURL)
+	if externalCleanRecap == "" {
+		externalCleanRecap = "Meeting recap recorded."
+	}
+	externalEmailBody := strings.TrimSpace(externalCleanRecap + "\n\nSent automatically by GhostTeam.")
 
 	sentCount := 0
 	for _, addr := range recipients {
@@ -666,10 +801,14 @@ func (o *Orchestrator) SendMeetingDebriefEmails(ctx context.Context, art store.M
 		if prev, ok, _ := o.store.GetRuntimeValue(ctx, stateKey); ok && strings.TrimSpace(prev) != "" {
 			continue
 		}
+		recipientBody := internalEmailBody
+		if !o.wl.IsAllowedEmailDomain(addr) {
+			recipientBody = externalEmailBody
+		}
 		dec, err := o.mail.SendReply(ctx, policy.EmailRequest{
 			To:             addr,
 			Subject:        subject,
-			Body:           emailBody,
+			Body:           recipientBody,
 			Summary:        false,
 			MeetingDebrief: true,
 		})

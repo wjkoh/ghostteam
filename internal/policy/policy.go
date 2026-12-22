@@ -248,6 +248,9 @@ func (e *Engine) CheckEmailSend(ctx context.Context, req EmailRequest) (Decision
 		if req.CalendarRSVP {
 			return Decision{Allow: true, Reason: "calendar_rsvp_reply"}, nil
 		}
+		if req.MeetingDebrief && e.wl.AutoSendExternalMeetingDebriefEmails {
+			return Decision{Allow: true, Reason: "external_meeting_debrief"}, nil
+		}
 		return Decision{
 			Allow:           false,
 			RequireApproval: true,

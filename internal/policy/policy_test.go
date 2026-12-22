@@ -481,4 +481,52 @@ func TestMeetingDebriefEmailPolicyFailClosed(t *testing.T) {
 	}); !errors.Is(err, ErrUserNeverDM) {
 		t.Fatalf("expected ErrUserNeverDM for observer account, got %v", err)
 	}
+
+	// 4. Opt-in AutoSendExternalMeetingDebriefEmails allows external MeetingDebrief ONLY,
+	// while keeping non-debrief external emails draft_only, external TierNeverDM blocked, and /pause enforced.
+	wl.AutoSendExternalMeetingDebriefEmails = true
+	wl.Users = append(wl.Users, config.User{
+		TelegramID:  3,
+		DisplayName: "External Observer",
+		Emails:      []string{"observer@external.org"},
+		Tier:        config.TierNeverDM,
+		Timezone:    "UTC",
+	})
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate external observer: %v", err)
+	}
+	decExtAllowed, err := eng.CheckEmailSend(ctx, EmailRequest{
+		To:             "guest@external.org",
+		Subject:        "[Meeting Debrief] External Call",
+		Body:           "Clean summary without internal links.",
+		MeetingDebrief: true,
+	})
+	if err != nil || !decExtAllowed.Allow || decExtAllowed.Reason != "external_meeting_debrief" {
+		t.Fatalf("expected external_meeting_debrief allowed when opted in, got dec=%+v err=%v", decExtAllowed, err)
+	}
+	decExtNormal, err := eng.CheckEmailSend(ctx, EmailRequest{
+		To:      "guest@external.org",
+		Subject: "Random follow-up",
+		Body:    "Not a meeting debrief.",
+	})
+	if err != nil || decExtNormal.Allow || !decExtNormal.DraftOnly || decExtNormal.Reason != "external_recipient_draft_only" {
+		t.Fatalf("non-debrief external email must remain draft_only even with opt-in, got dec=%+v err=%v", decExtNormal, err)
+	}
+	if _, err := eng.CheckEmailSend(ctx, EmailRequest{
+		To:             "observer@external.org",
+		Subject:        "[Meeting Debrief] External Call",
+		Body:           "Summary",
+		MeetingDebrief: true,
+	}); !errors.Is(err, ErrUserNeverDM) {
+		t.Fatalf("expected ErrUserNeverDM for external observer even with opt-in, got %v", err)
+	}
+	_ = st.SetPaused(ctx, true, "test_pause")
+	if _, err := eng.CheckEmailSend(ctx, EmailRequest{
+		To:             "guest@external.org",
+		Subject:        "[Meeting Debrief] External Call",
+		Body:           "Summary",
+		MeetingDebrief: true,
+	}); !errors.Is(err, ErrSystemPaused) {
+		t.Fatalf("expected ErrSystemPaused for external debrief while paused, got %v", err)
+	}
 }

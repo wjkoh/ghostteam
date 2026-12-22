@@ -1231,3 +1231,95 @@ func TestMeetingDebriefEmailsStripBareHomepageAndLinkRelatedSectionsOnly(t *test
 		t.Fatalf("expected exactly one Master Book URL (the related section link), got %q", gotBody)
 	}
 }
+
+func TestAutoSendExternalMeetingDebriefEmailsScrubsMasterBookLinks(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.GhostbookURL = "https://book.example.com"
+	wl.AutoSendMeetingDebriefEmails = true
+	wl.AutoSendExternalMeetingDebriefEmails = true
+	wl.Users = append(wl.Users, config.User{
+		TelegramID:  10099,
+		DisplayName: "External Observer",
+		Emails:      []string{"observer@partner.io"},
+		Tier:        config.TierNeverDM,
+		Timezone:    "UTC",
+	})
+	if err := wl.Validate(); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "debrief_ext.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	pol := policy.New(wl, st)
+	tg := &fakeTG{pol: pol, store: st}
+	mail := &fakeMail{pol: pol}
+	orch := New(Dependencies{Whitelist: wl, Store: st, Policy: pol, Telegram: tg, Email: mail})
+	ctx := context.Background()
+
+	_ = st.UpsertMeeting(ctx, store.Meeting{
+		UID:            "mtg_ext_1",
+		Summary:        "Partner Architecture Sync",
+		OrganizerEmail: "host@partner.io",
+		Attendees: []string{
+			"alice@example.com",
+			"guest@external.org",
+			"observer@partner.io",
+			"desk@example.com",
+		},
+		Status: "scheduled",
+		BotID:  "bot_ext_1",
+	})
+	_, _ = st.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+		BotID:        "bot_ext_1",
+		MeetingUID:   "mtg_ext_1",
+		Title:        "Partner Architecture Sync",
+		Participants: []string{"Alice Smith", "Partner Host", "Guest Engineer"},
+		Summary:      "<b>Partner Architecture Sync</b>\n• Agreed on HTTP JSON federation.\n\n<b>Master Book Updates</b>\n• <a href=\"https://book.example.com/chapters/briefing-1\">Briefing 1</a>",
+		Transcript:   "Alice and Partner aligned on HTTP JSON federation.",
+		Visibility:   "attendees_only",
+	})
+
+	_, sentCount, err := orch.DeliverMeetingDebrief(ctx, "bot_ext_1", []string{"https://book.example.com/chapters/briefing-1#federation"}, true)
+	if err != nil {
+		t.Fatalf("DeliverMeetingDebrief: %v", err)
+	}
+	if sentCount != 3 {
+		t.Fatalf("expected 3 emails (alice@example.com, guest@external.org, host@partner.io; observer and bot skipped), got %d sent=%+v", sentCount, mail.sent)
+	}
+
+	byTo := make(map[string]policy.EmailRequest)
+	for _, em := range mail.sent {
+		byTo[em.To] = em
+	}
+	if _, ok := byTo["observer@partner.io"]; ok {
+		t.Fatal("never_dm_observer_only external user must never be emailed")
+	}
+	if _, ok := byTo["desk@example.com"]; ok {
+		t.Fatal("bot email address must never be emailed")
+	}
+	aliceMail, ok := byTo["alice@example.com"]
+	if !ok {
+		t.Fatal("expected internal attendee alice@example.com to receive debrief")
+	}
+	if !strings.Contains(aliceMail.Body, "https://book.example.com/chapters/briefing-1#federation") {
+		t.Fatalf("expected internal attendee email to include Master Book link, got %q", aliceMail.Body)
+	}
+	for _, extAddr := range []string{"guest@external.org", "host@partner.io"} {
+		extMail, ok := byTo[extAddr]
+		if !ok {
+			t.Fatalf("expected external calendar attendee %q to receive debrief", extAddr)
+		}
+		if !strings.Contains(extMail.Body, "Agreed on HTTP JSON federation.") {
+			t.Fatalf("expected summary content preserved for %q, got %q", extAddr, extMail.Body)
+		}
+		if strings.Contains(extMail.Body, "book.example.com") || strings.Contains(extMail.Body, "Master Book") {
+			t.Fatalf("expected private Master Book links and heading stripped for external recipient %q, got %q", extAddr, extMail.Body)
+		}
+	}
+}
