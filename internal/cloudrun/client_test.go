@@ -180,3 +180,60 @@ func TestCloudRunUploadGCSObject(t *testing.T) {
 		t.Fatal("expected error when ResultBucket empty")
 	}
 }
+
+func TestDispatchVideoKeyframesValidationAndPayload(t *testing.T) {
+	t.Parallel()
+	var dispatchedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, 4096)
+		n, _ := r.Body.Read(buf)
+		dispatchedBody = string(buf[:n])
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"metadata":{"name":"projects/acme-proj/locations/us-west1/jobs/ghostteam-worker/executions/exec-kf-1"}}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{
+		Project:      "acme-proj",
+		Region:       "us-west1",
+		JobName:      "ghostteam-worker",
+		ResultBucket: "acme-media",
+		BaseURL:      srv.URL,
+	})
+	cli.SetHTTPClient(srv.Client())
+	cli.SetTokenSource(staticToken("tok_kf"))
+
+	// Reject non-HTTPS, localhost, private/loopback IP, and missing gs:// prefix fail-closed.
+	badPayloads := []string{
+		`{"video_url":"http://media.example.com/v.mp4","output_gcs_prefix":"gs://acme-media/kf/b1"}`,
+		`{"video_url":"https://localhost/v.mp4","output_gcs_prefix":"gs://acme-media/kf/b1"}`,
+		`{"video_url":"https://127.0.0.1/v.mp4","output_gcs_prefix":"gs://acme-media/kf/b1"}`,
+		`{"video_url":"https://10.0.0.5/v.mp4","output_gcs_prefix":"gs://acme-media/kf/b1"}`,
+		`{"video_url":"https://media.example.com/v.mp4","output_gcs_prefix":"https://not-gs"}`,
+	}
+	for _, p := range badPayloads {
+		if _, err := cli.DispatchJob(context.Background(), JobRequest{
+			TaskID:      "kf_bad",
+			Kind:        "video_keyframes",
+			PayloadJSON: p,
+		}); !errors.Is(err, ErrInvalidTask) {
+			t.Fatalf("expected ErrInvalidTask for payload %s, got %v", p, err)
+		}
+	}
+
+	// Valid payload dispatches cleanly.
+	exec, err := cli.DispatchJob(context.Background(), JobRequest{
+		TaskID:      "kf_bot_1",
+		Kind:        "video_keyframes",
+		PayloadJSON: `{"video_url":"https://cdn.example.com/rec/video.mp4","output_gcs_prefix":"gs://acme-media/media/keyframes/bot_1","max_keyframes":12,"scene_threshold":0.25}`,
+	})
+	if err != nil {
+		t.Fatalf("DispatchJob video_keyframes: %v", err)
+	}
+	if exec.TaskID != "kf_bot_1" || exec.ResultGCSURI != "gs://acme-media/worker-results/kf_bot_1.json" {
+		t.Fatalf("unexpected exec: %+v", exec)
+	}
+	if !strings.Contains(dispatchedBody, `"video_keyframes"`) || !strings.Contains(dispatchedBody, `cdn.example.com/rec/video.mp4`) {
+		t.Fatalf("unexpected dispatched body: %s", dispatchedBody)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -85,7 +86,7 @@ func (c Config) Enabled() bool {
 // JobRequest describes an isolated ephemeral worker execution.
 type JobRequest struct {
 	TaskID       string
-	Kind         string // "ping" | "audio_slice" | "web_snapshot" | "agent_task"
+	Kind         string // "ping" | "audio_slice" | "video_keyframes" | "web_snapshot" | "agent_task"
 	PayloadJSON  string
 	ResultGCSURI string
 }
@@ -151,7 +152,7 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	switch kind {
-	case "ping", "audio_slice", "web_snapshot", "agent_task":
+	case "ping", "audio_slice", "video_keyframes", "web_snapshot", "agent_task":
 	default:
 		return Execution{}, fmt.Errorf("%w: unsupported kind %q", ErrInvalidTask, req.Kind)
 	}
@@ -162,6 +163,11 @@ func (c *Client) DispatchJob(ctx context.Context, req JobRequest) (Execution, er
 	payloadJSON := strings.TrimSpace(req.PayloadJSON)
 	if payloadJSON == "" {
 		payloadJSON = "{}"
+	}
+	if kind == "video_keyframes" {
+		if err := validateVideoKeyframesPayload(payloadJSON); err != nil {
+			return Execution{}, fmt.Errorf("%w: %v", ErrInvalidTask, err)
+		}
 	}
 	resultURI := strings.TrimSpace(req.ResultGCSURI)
 	if resultURI == "" && cfg.ResultBucket != "" {
@@ -344,4 +350,38 @@ func (c *Client) WaitForResult(ctx context.Context, gsURI string, pollInterval, 
 		case <-time.After(pollInterval):
 		}
 	}
+}
+
+func validateVideoKeyframesPayload(payloadJSON string) error {
+	var p struct {
+		VideoURL        string  `json:"video_url"`
+		OutputGCSPrefix string  `json:"output_gcs_prefix"`
+		MaxKeyframes    int     `json:"max_keyframes"`
+		SceneThreshold  float64 `json:"scene_threshold"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+		return fmt.Errorf("invalid video_keyframes payload json: %w", err)
+	}
+	rawURL := strings.TrimSpace(p.VideoURL)
+	if rawURL == "" {
+		return errors.New("video_keyframes requires video_url")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("video_url must be a valid https:// URL")
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return fmt.Errorf("video_url host %q is not allowed", host)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return fmt.Errorf("video_url IP %q is not allowed", host)
+		}
+	}
+	prefix := strings.TrimSpace(p.OutputGCSPrefix)
+	if !strings.HasPrefix(prefix, "gs://") || strings.Count(strings.TrimPrefix(prefix, "gs://"), "/") < 1 {
+		return errors.New("video_keyframes requires valid gs:// output_gcs_prefix")
+	}
+	return nil
 }

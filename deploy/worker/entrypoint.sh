@@ -112,6 +112,118 @@ case "$TASK_KIND" in
       '{status:"ok", task_id:$task_id, kind:$kind, slices:$slices}' > "$RESULT_FILE"
     ;;
 
+  video_keyframes)
+    VIDEO_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.video_url // empty')
+    OUTPUT_PREFIX=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.output_gcs_prefix // empty')
+    MAX_KEYFRAMES=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.max_keyframes // 12')
+    SCENE_THRESHOLD=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.scene_threshold // 0.25')
+    if [[ -z "$VIDEO_URL" || "$VIDEO_URL" != https://* ]]; then
+      echo "video_keyframes requires an https:// video_url" >&2
+      exit 2
+    fi
+    if [[ -z "$OUTPUT_PREFIX" || "$OUTPUT_PREFIX" != gs://* ]]; then
+      echo "video_keyframes requires a gs:// output_gcs_prefix" >&2
+      exit 2
+    fi
+    if [[ "$MAX_KEYFRAMES" -lt 1 ]]; then MAX_KEYFRAMES=1; fi
+    if [[ "$MAX_KEYFRAMES" -gt 24 ]]; then MAX_KEYFRAMES=24; fi
+
+    INPUT_FILE="$TMPDIR/input.mp4"
+    # Strict time (300s) and size (2 GiB) ceiling; ephemeral $TMPDIR is wiped on container exit.
+    curl -fsSL --max-time 300 --max-filesize 2147483648 "$VIDEO_URL" -o "$INPUT_FILE"
+
+    mkdir -p "$TMPDIR/scene" "$TMPDIR/selected"
+    FFMPEG_LOG="$TMPDIR/ffmpeg_scene.log"
+    ffmpeg -hide_banner -loglevel info -i "$INPUT_FILE" \
+      -vf "select='gt(scene,${SCENE_THRESHOLD})',scale='min(1280,iw)':-2,showinfo" \
+      -vsync vfr -q:v 3 "$TMPDIR/scene/frame_%04d.jpg" 2> "$FFMPEG_LOG" || true
+
+    SELECTED_MANIFEST="$TMPDIR/selected_frames.json"
+    python3 - "$INPUT_FILE" "$TMPDIR/scene" "$FFMPEG_LOG" "$TMPDIR/selected" "$MAX_KEYFRAMES" "$SELECTED_MANIFEST" << 'PYEOF'
+import glob, json, os, re, shutil, subprocess, sys
+
+input_mp4, scene_dir, log_path, out_dir, max_k, manifest_path = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6]
+)
+
+scene_files = sorted(glob.glob(os.path.join(scene_dir, "frame_*.jpg")))
+timestamps = []
+if os.path.exists(log_path):
+    with open(log_path, "r", errors="ignore") as f:
+        for line in f:
+            m = re.search(r"pts_time:([0-9]+(?:\.[0-9]+)?)", line)
+            if m:
+                timestamps.append(float(m.group(1)))
+
+pairs = []
+for idx, path in enumerate(scene_files):
+    ts = timestamps[idx] if idx < len(timestamps) else float(idx)
+    pairs.append((path, round(ts, 2), "scene_change"))
+
+if len(pairs) < 3:
+    dur_out = subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", input_mp4
+    ], text=True).strip()
+    try:
+        duration = float(dur_out)
+    except ValueError:
+        duration = 0.0
+    fallback_count = min(max_k, 6)
+    if duration > 1.0 and fallback_count > 0:
+        pairs = []
+        step = duration / (fallback_count + 1)
+        for i in range(1, fallback_count + 1):
+            ts = round(step * i, 2)
+            dst = os.path.join(out_dir, f"frame_{i:04d}.jpg")
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-ss", str(ts), "-i", input_mp4,
+                "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "3", dst
+            ], check=False)
+            if os.path.exists(dst) and os.path.getsize(dst) > 0:
+                pairs.append((dst, ts, "evenly_spaced"))
+    else:
+        selected = []
+        for i, (src, ts, lbl) in enumerate(pairs[:max_k], start=1):
+            dst = os.path.join(out_dir, f"frame_{i:04d}.jpg")
+            shutil.copyfile(src, dst)
+            selected.append((dst, ts, lbl))
+        pairs = selected
+else:
+    if len(pairs) > max_k:
+        idxs = [int(round(i * (len(pairs) - 1) / (max_k - 1))) for i in range(max_k)]
+        pairs = [pairs[i] for i in idxs]
+    selected = []
+    for i, (src, ts, lbl) in enumerate(pairs, start=1):
+        dst = os.path.join(out_dir, f"frame_{i:04d}.jpg")
+        shutil.copyfile(src, dst)
+        selected.append((dst, ts, lbl))
+    pairs = selected
+
+out = [{"file": os.path.basename(p), "timestamp_sec": ts, "label": lbl} for p, ts, lbl in pairs]
+with open(manifest_path, "w") as f:
+    json.dump(out, f)
+PYEOF
+
+    FRAMES_JSON="[]"
+    while IFS= read -r row; do
+      FNAME=$(echo "$row" | jq -r '.file')
+      TS_SEC=$(echo "$row" | jq -r '.timestamp_sec')
+      LABEL=$(echo "$row" | jq -r '.label')
+      GS_URI="${OUTPUT_PREFIX%/}/${FNAME}"
+      upload_gcs "$TMPDIR/selected/$FNAME" "$GS_URI" "image/jpeg"
+      FRAMES_JSON=$(echo "$FRAMES_JSON" | jq \
+        --arg uri "$GS_URI" \
+        --argjson ts "$TS_SEC" \
+        --arg lbl "$LABEL" \
+        '. + [{gcs_uri: $uri, timestamp_sec: $ts, label: $lbl}]')
+    done < <(jq -c '.[]' "$SELECTED_MANIFEST")
+
+    jq -n --arg task_id "$TASK_ID" --arg kind "$TASK_KIND" --argjson frames "$FRAMES_JSON" \
+      '{status:"ok", task_id:$task_id, kind:$kind, frames:$frames}' > "$RESULT_FILE"
+    ;;
+
   web_snapshot)
     TARGET_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.url // empty')
     if [[ "$TARGET_URL" != https://* ]]; then

@@ -17,6 +17,7 @@ import (
 	"github.com/wjkoh/ghostteam/internal/email"
 	"github.com/wjkoh/ghostteam/internal/gcpauth"
 	"github.com/wjkoh/ghostteam/internal/orchestrator"
+	"github.com/wjkoh/ghostteam/internal/store"
 )
 
 func TestMetadataTokenProviderCachingAndFailure(t *testing.T) {
@@ -879,5 +880,54 @@ func TestSummarizeMeetingOmitsBareMasterBookHomepageURL(t *testing.T) {
 	}
 	if !strings.Contains(capturedBody, "Do NOT add a Master Book section or bare Master Book homepage link") {
 		t.Fatalf("expected SummarizeMeeting system prompt to forbid bare homepage link, got %q", capturedBody)
+	}
+	if strings.Contains(capturedBody, `"fileData"`) {
+		t.Fatalf("expected no fileData parts when Keyframes is empty, got %q", capturedBody)
+	}
+}
+
+func TestSummarizeMeetingWithKeyframes(t *testing.T) {
+	t.Parallel()
+
+	var capturedBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capturedBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"<b>Architecture Review</b>\n• Slide 1 showed Q3 target."}]}}]}`))
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{APIKey: "test-key", BaseURL: srv.URL})
+	cli.SetHTTPClient(srv.Client())
+	synth := NewSynthesizer(cli, "https://book.example.com")
+
+	out, err := synth.SummarizeMeeting(context.Background(), orchestrator.MeetingSummaryRequest{
+		Title:        "Architecture Review",
+		BotID:        "bot_kf_1",
+		Participants: []string{"Alice Smith", "Bob Jones"},
+		Transcript:   "Alice Smith: Here is our architecture diagram.",
+		Keyframes: []store.MeetingKeyframe{
+			{GCSURI: "gs://acme-media/media/keyframes/bot_kf_1/frame_0001.jpg", TimestampSec: 12.5, Label: "scene_change"},
+			{GCSURI: "gs://acme-media/media/keyframes/bot_kf_1/frame_0002.jpg", TimestampSec: 84.0, Label: "scene_change"},
+		},
+		AudioSaved: true,
+		AudioBytes: 4096,
+	}, 800)
+	if err != nil || out == "" {
+		t.Fatalf("SummarizeMeeting with keyframes failed: out=%q err=%v", out, err)
+	}
+	if !strings.Contains(capturedBody, `"mimeType":"image/jpeg"`) {
+		t.Fatalf("expected image/jpeg fileData part, got %q", capturedBody)
+	}
+	if !strings.Contains(capturedBody, `gs://acme-media/media/keyframes/bot_kf_1/frame_0001.jpg`) ||
+		!strings.Contains(capturedBody, `gs://acme-media/media/keyframes/bot_kf_1/frame_0002.jpg`) {
+		t.Fatalf("expected both keyframe GCS URIs in request body, got %q", capturedBody)
+	}
+	if !strings.Contains(capturedBody, "12.5s") || !strings.Contains(capturedBody, "84.0s") {
+		t.Fatalf("expected keyframe timestamps in prompt, got %q", capturedBody)
+	}
+	if !strings.Contains(capturedBody, "without hallucinating unreadable pixels") {
+		t.Fatalf("expected multimodal visual grounding instruction, got %q", capturedBody)
 	}
 }

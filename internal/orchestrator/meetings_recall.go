@@ -65,8 +65,9 @@ func (o *Orchestrator) ScheduleUpcomingRecurringBots(ctx context.Context, now ti
 			}
 			joinAt := occ.StartUTC.UTC().Add(-1 * time.Minute)
 			bot, err := o.recall.CreateBot(ctx, recall.BotRequest{
-				MeetingURL: ev.MeetingURL,
-				JoinAt:     &joinAt,
+				MeetingURL:   ev.MeetingURL,
+				JoinAt:       &joinAt,
+				CaptureVideo: o.wl.EnableMeetingVideoScreenshots,
 				Metadata: map[string]string{
 					"team_id":     o.wl.TeamID,
 					"meeting_uid": occKey,
@@ -267,6 +268,29 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 		}
 	}
 
+	// Opt-in scene-change video keyframe extraction via Cloud Run (never download raw MP4 on VM).
+	// Isolated from uploader_only personal audio artifacts and idempotent per bot_id under botLocks.
+	if o.wl.EnableMeetingVideoScreenshots &&
+		strings.TrimSpace(ev.VideoURL) != "" &&
+		art.Visibility != "uploader_only" &&
+		art.KeyframesExtractedAt == "" {
+		if kfs, kfErr := o.extractMeetingVideoKeyframes(ctx, ev.BotID, ev.VideoURL); kfErr != nil {
+			o.log.Warn("meeting video keyframe extraction failed; continuing with audio-only synthesis",
+				"bot_id", ev.BotID, "err", kfErr)
+		} else if len(kfs) > 0 {
+			art, _ = o.store.UpsertMeetingArtifact(ctx, store.MeetingArtifact{
+				BotID:                ev.BotID,
+				Keyframes:            kfs,
+				KeyframesExtractedAt: time.Now().UTC().Format(time.RFC3339),
+			})
+			_, _ = o.store.RecordTrajectory(ctx, store.Trajectory{
+				EventType: "meeting_video_keyframes_extracted",
+				AfterText: fmt.Sprintf("bot_id=%s frames=%d", ev.BotID, len(kfs)),
+				Decision:  "extracted",
+			})
+		}
+	}
+
 	// Send one concise Telegram HTML recap to pilot_admin once meaningful artifacts arrive.
 	shouldNotify := art.NotifiedAt == "" &&
 		(strings.TrimSpace(art.Transcript) != "" ||
@@ -281,6 +305,7 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 			Participants: art.Participants,
 			Transcript:   art.Transcript,
 			ChatMessages: art.ChatMessages,
+			Keyframes:    art.Keyframes,
 			AudioSaved:   art.AudioPath != "",
 			AudioBytes:   art.AudioBytes,
 		}, o.directReplyLimit())
@@ -292,6 +317,7 @@ func (o *Orchestrator) HandleRecallWebhook(ctx context.Context, ev recall.Webhoo
 				Participants: art.Participants,
 				Transcript:   art.Transcript,
 				ChatMessages: art.ChatMessages,
+				Keyframes:    art.Keyframes,
 				AudioSaved:   art.AudioPath != "",
 				AudioBytes:   art.AudioBytes,
 			}, o.directReplyLimit())
@@ -1120,6 +1146,59 @@ func (o *Orchestrator) transcribeViaCloudRunSlices(ctx context.Context, audioLLM
 	o.log.Info("transcribed meeting via cloudrun ffmpeg audio_slice fallback",
 		"bot_id", req.BotID, "slices", len(manifest.Slices), "transcript_chars", stitched.Len())
 	return stitched.String(), nil
+}
+
+func (o *Orchestrator) extractMeetingVideoKeyframes(ctx context.Context, botID, videoURL string) ([]store.MeetingKeyframe, error) {
+	if o.cloudrun == nil {
+		return nil, errors.New("cloudrun dispatcher not configured")
+	}
+	waiter, ok := o.cloudrun.(CloudRunResultWaiter)
+	if !ok || strings.TrimSpace(waiter.ResultBucket()) == "" {
+		return nil, errors.New("cloudrun result waiter/bucket not configured")
+	}
+	maxKF := o.wl.MaxMeetingVideoKeyframes
+	if maxKF <= 0 {
+		maxKF = 12
+	} else if maxKF > 24 {
+		maxKF = 24
+	}
+	cleanBotID := strings.ReplaceAll(strings.TrimSpace(botID), "/", "_")
+	outPrefix := fmt.Sprintf("gs://%s/media/keyframes/%s", strings.TrimSpace(waiter.ResultBucket()), cleanBotID)
+	payload, err := json.Marshal(map[string]any{
+		"video_url":         strings.TrimSpace(videoURL),
+		"output_gcs_prefix": outPrefix,
+		"max_keyframes":     maxKF,
+		"scene_threshold":   0.25,
+	})
+	if err != nil {
+		return nil, err
+	}
+	exec, err := o.cloudrun.DispatchJob(ctx, cloudrun.JobRequest{
+		TaskID:      "keyframes_" + cleanBotID,
+		Kind:        "video_keyframes",
+		PayloadJSON: string(payload),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("dispatch video_keyframes: %w", err)
+	}
+	resRaw, err := waiter.WaitForResult(ctx, exec.ResultGCSURI, 5*time.Second, 3*time.Minute)
+	if err != nil {
+		return nil, fmt.Errorf("wait video_keyframes: %w", err)
+	}
+	var manifest struct {
+		Status string                  `json:"status"`
+		Frames []store.MeetingKeyframe `json:"frames"`
+	}
+	if err := json.Unmarshal(resRaw, &manifest); err != nil {
+		return nil, fmt.Errorf("parse video_keyframes manifest: %w", err)
+	}
+	if manifest.Status != "ok" {
+		return nil, fmt.Errorf("video_keyframes returned status %q", manifest.Status)
+	}
+	if len(manifest.Frames) > maxKF {
+		manifest.Frames = manifest.Frames[:maxKF]
+	}
+	return manifest.Frames, nil
 }
 
 func buildArtifactGateText(art store.MeetingArtifact) string {

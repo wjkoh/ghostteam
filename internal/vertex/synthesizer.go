@@ -236,16 +236,21 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 	if maxChars <= 0 {
 		maxChars = 1200
 	}
+	visualInstruction := ""
+	if len(req.Keyframes) > 0 {
+		visualInstruction = " Scene-change video keyframes are attached in chronological order: extract concrete details visible on shared screens (UI architecture, slide figures, URLs, product screens) and cross-check camera views for speaker attribution, without hallucinating unreadable pixels."
+	}
 	sysPrompt := fmt.Sprintf(
 		"You are an internal AI agent team sending a post-meeting recap to the pilot admin on Telegram. "+
 			"Write in the primary language spoken in the meeting (Korean or English; bilingual if mixed). "+
 			"%s %s "+
 			"Cover clearly spaced sections for: "+
 			"1) key decisions and takeaways, 2) action items with owners if mentioned, 3) any links or notes shared in meeting chat, and 4) confirmation that audio and transcript are archived. "+
-			"Do NOT add a Master Book section or bare Master Book homepage link; specific updated Master Book pages and sections are attached after compilation. "+
-			"Use ONLY facts from the provided transcript and chat log. Keep the entire recap strictly under %d characters.",
+			"Do NOT add a Master Book section or bare Master Book homepage link; specific updated Master Book pages and sections are attached after compilation.%s "+
+			"Use ONLY facts from the provided transcript, chat log, and attached keyframes. Keep the entire recap strictly under %d characters.",
 		TelegramStyleRules,
 		TelegramHTMLRules,
+		visualInstruction,
 		maxChars,
 	)
 	var b strings.Builder
@@ -268,7 +273,35 @@ func (s *Synthesizer) SummarizeMeeting(ctx context.Context, req orchestrator.Mee
 		}
 	}
 
-	out, err := s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	var mediaParts []MediaPart
+	if len(req.Keyframes) > 0 {
+		b.WriteString("\nAttached video keyframes (chronological):\n")
+		for i, kf := range req.Keyframes {
+			uri := strings.TrimSpace(kf.GCSURI)
+			if uri == "" {
+				continue
+			}
+			lbl := strings.TrimSpace(kf.Label)
+			if lbl == "" {
+				lbl = "keyframe"
+			}
+			fmt.Fprintf(&b, "- Frame %d at %.1fs (%s)\n", i+1, kf.TimestampSec, lbl)
+			mediaParts = append(mediaParts, MediaPart{
+				MimeType: "image/jpeg",
+				FileURI:  uri,
+			})
+		}
+	}
+
+	var (
+		out string
+		err error
+	)
+	if len(mediaParts) > 0 {
+		out, err = s.client.GenerateWithMediaParts(ctx, s.client.cfg.NeonModel, "LOW", sysPrompt, b.String(), mediaParts, false)
+	} else {
+		out, err = s.client.Generate(ctx, s.client.cfg.NeonModel, sysPrompt, b.String(), "", nil, false)
+	}
 	if err != nil {
 		return "", err
 	}

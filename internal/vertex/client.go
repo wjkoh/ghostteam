@@ -395,6 +395,26 @@ func (c *Client) UploadMediaToGeminiFiles(ctx context.Context, displayName, mime
 	return uri, nil
 }
 
+// MediaPart describes a single multimodal attachment (GCS/Files API URI or inline bytes) for Gemini requests.
+type MediaPart struct {
+	MimeType    string
+	FileURI     string
+	InlineBytes []byte
+}
+
+// GenerateWithMediaParts sends a multimodal Gemini request with zero or more media parts attached alongside userPrompt.
+func (c *Client) GenerateWithMediaParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	userPrompt string,
+	media []MediaPart,
+	jsonMode bool,
+) (string, error) {
+	return c.generateWithMediaParts(ctx, model, thinkingLevel, systemPrompt, userPrompt, media, jsonMode)
+}
+
 func (c *Client) generateWithMedia(
 	ctx context.Context,
 	model string,
@@ -404,6 +424,26 @@ func (c *Client) generateWithMedia(
 	mediaMime string,
 	inlineBytes []byte,
 	fileURI string,
+	jsonMode bool,
+) (string, error) {
+	var media []MediaPart
+	if strings.TrimSpace(mediaMime) != "" && (strings.TrimSpace(fileURI) != "" || len(inlineBytes) > 0) {
+		media = []MediaPart{{
+			MimeType:    strings.TrimSpace(mediaMime),
+			FileURI:     strings.TrimSpace(fileURI),
+			InlineBytes: inlineBytes,
+		}}
+	}
+	return c.generateWithMediaParts(ctx, model, thinkingLevel, systemPrompt, userPrompt, media, jsonMode)
+}
+
+func (c *Client) generateWithMediaParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	userPrompt string,
+	media []MediaPart,
 	jsonMode bool,
 ) (string, error) {
 	cfg := c.cfg.Normalized()
@@ -416,19 +456,23 @@ func (c *Client) generateWithMedia(
 	}
 
 	parts := []map[string]any{{"text": userPrompt}}
-	if strings.TrimSpace(mediaMime) != "" {
-		if strings.TrimSpace(fileURI) != "" {
+	for _, m := range media {
+		mime := strings.TrimSpace(m.MimeType)
+		if mime == "" {
+			continue
+		}
+		if uri := strings.TrimSpace(m.FileURI); uri != "" {
 			parts = append(parts, map[string]any{
 				"fileData": map[string]any{
-					"mimeType": strings.TrimSpace(mediaMime),
-					"fileUri":  strings.TrimSpace(fileURI),
+					"mimeType": mime,
+					"fileUri":  uri,
 				},
 			})
-		} else if len(inlineBytes) > 0 {
+		} else if len(m.InlineBytes) > 0 {
 			parts = append(parts, map[string]any{
 				"inlineData": map[string]any{
-					"mimeType": strings.TrimSpace(mediaMime),
-					"data":     base64.StdEncoding.EncodeToString(inlineBytes),
+					"mimeType": mime,
+					"data":     base64.StdEncoding.EncodeToString(m.InlineBytes),
 				},
 			})
 		}
