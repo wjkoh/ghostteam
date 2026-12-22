@@ -138,6 +138,139 @@ const fs = require('fs');
 NODEEOF
     ;;
 
+  video_keyframes)
+    VIDEO_URL=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.video_url // empty')
+    OUT_PREFIX=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.output_gcs_prefix // empty')
+    MAX_KEYFRAMES=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.max_keyframes // 12')
+    SCENE_THRESHOLD=$(echo "$TASK_PAYLOAD_JSON" | jq -r '.scene_threshold // 0.25')
+    if [[ "$VIDEO_URL" != https://* || "$OUT_PREFIX" != gs://* ]]; then
+      echo "video_keyframes requires https:// video_url and gs:// output_gcs_prefix" >&2
+      exit 2
+    fi
+    if ! [[ "$MAX_KEYFRAMES" =~ ^[0-9]+$ ]] || [[ "$MAX_KEYFRAMES" -lt 1 ]]; then
+      MAX_KEYFRAMES=12
+    elif [[ "$MAX_KEYFRAMES" -gt 24 ]]; then
+      MAX_KEYFRAMES=24
+    fi
+    if ! [[ "$SCENE_THRESHOLD" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      SCENE_THRESHOLD="0.25"
+    fi
+    # Download MP4 to ephemeral $TMPDIR/input.mp4 with strict size (512 MiB) and time (180s) ceilings,
+    # rejecting private/loopback/link-local resolved IPs fail-closed.
+    python3 - "$VIDEO_URL" "$TMPDIR/input.mp4" << 'PYEOF'
+import ipaddress, socket, sys, urllib.parse, urllib.request
+
+url, dst = sys.argv[1], sys.argv[2]
+parsed = urllib.parse.urlparse(url)
+if parsed.scheme.lower() != "https" or not parsed.hostname:
+    raise SystemExit("video_url must be https:// with a valid host")
+host = parsed.hostname.lower()
+if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+    raise SystemExit(f"blocked video_url host: {host}")
+for info in socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM):
+    ip = ipaddress.ip_address(info[4][0])
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        raise SystemExit(f"blocked video_url IP: {ip}")
+
+max_bytes = 512 * 1024 * 1024
+req = urllib.request.Request(url, headers={"User-Agent": "GhostTeam-Worker/1.0"})
+total = 0
+with urllib.request.urlopen(req, timeout=180) as resp, open(dst, "wb") as out:
+    while True:
+        chunk = resp.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise SystemExit("video_url exceeds 512 MiB safety ceiling")
+        out.write(chunk)
+PYEOF
+
+    mkdir -p "$TMPDIR/frames" "$TMPDIR/selected"
+    ffmpeg -hide_banner -loglevel info -i "$TMPDIR/input.mp4" \
+      -vf "select='gt(scene,${SCENE_THRESHOLD})',scale='min(1280,iw)':-2,showinfo" \
+      -vsync vfr -q:v 3 "$TMPDIR/frames/scene_%04d.jpg" 2> "$TMPDIR/ffmpeg_scene.log" || true
+
+    SCENE_COUNT=$(find "$TMPDIR/frames" -maxdepth 1 -name 'scene_*.jpg' | wc -l | tr -d ' ')
+    if [[ "$SCENE_COUNT" -lt 3 ]]; then
+      rm -f "$TMPDIR/frames"/scene_*.jpg
+      DURATION=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$TMPDIR/input.mp4" 2>/dev/null || echo "60")
+      python3 - "$TMPDIR/input.mp4" "$TMPDIR/frames" "$DURATION" "$MAX_KEYFRAMES" "$TMPDIR/fallback_ts.json" << 'PYEOF'
+import json, math, os, subprocess, sys
+
+src, out_dir, dur_raw, max_kf, ts_file = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+try:
+    dur = float(dur_raw)
+    if not math.isfinite(dur) or dur <= 0:
+        dur = 60.0
+except Exception:
+    dur = 60.0
+count = min(max_kf, 6) if dur >= 30 else min(max_kf, 3)
+if count < 1:
+    count = 1
+timestamps = []
+for i in range(count):
+    ts = round((i + 0.5) * dur / count, 2)
+    out_jpg = os.path.join(out_dir, f"fallback_{i+1:04d}.jpg")
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(ts), "-i", src,
+         "-frames:v", "1", "-vf", "scale='min(1280,iw)':-2", "-q:v", "3", out_jpg],
+        check=False,
+    )
+    if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 0:
+        timestamps.append({"path": out_jpg, "timestamp_sec": ts})
+with open(ts_file, "w") as f:
+    json.dump(timestamps, f)
+PYEOF
+    else
+      python3 - "$TMPDIR/frames" "$TMPDIR/ffmpeg_scene.log" "$MAX_KEYFRAMES" "$TMPDIR/fallback_ts.json" << 'PYEOF'
+import glob, json, os, re, sys
+
+frames_dir, log_path, max_kf, ts_file = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+files = sorted(glob.glob(os.path.join(frames_dir, "scene_*.jpg")))
+pts = []
+with open(log_path, "r", errors="replace") as f:
+    for line in f:
+        m = re.search(r"pts_time:([0-9]+(?:\.[0-9]+)?)", line)
+        if m:
+            pts.append(round(float(m.group(1)), 2))
+items = []
+for idx, path in enumerate(files):
+    ts = pts[idx] if idx < len(pts) else float(idx)
+    items.append({"path": path, "timestamp_sec": ts})
+if len(items) > max_kf:
+    if max_kf == 1:
+        items = [items[0]]
+    else:
+        step = (len(items) - 1) / float(max_kf - 1)
+        items = [items[round(i * step)] for i in range(max_kf)]
+with open(ts_file, "w") as f:
+    json.dump(items, f)
+PYEOF
+    fi
+
+    FRAMES_JSON='[]'
+    IDX=0
+    while IFS=$'\t' read -r FPATH FTS; do
+      [[ -z "$FPATH" || ! -f "$FPATH" ]] && continue
+      IDX=$((IDX + 1))
+      FNAME=$(printf "frame_%03d.jpg" "$IDX")
+      DEST_URI="${OUT_PREFIX%/}/${FNAME}"
+      upload_gcs "$FPATH" "$DEST_URI" "image/jpeg"
+      LABEL=$(printf "frame_%03d" "$IDX")
+      FRAMES_JSON=$(echo "$FRAMES_JSON" | jq \
+        --arg uri "$DEST_URI" \
+        --argjson ts "${FTS:-0}" \
+        --arg label "$LABEL" \
+        '. + [{gcs_uri: $uri, timestamp_sec: $ts, label: $label}]')
+    done < <(jq -r '.[] | [.path, (.timestamp_sec | tostring)] | @tsv' "$TMPDIR/fallback_ts.json")
+
+    jq -n \
+      --arg task_id "$TASK_ID" \
+      --argjson frames "$FRAMES_JSON" \
+      '{status: "ok", task_id: $task_id, kind: "video_keyframes", frames: $frames}' > "$RESULT_FILE"
+    ;;
+
   agent_task)
     python3 /usr/local/bin/agent_runner.py "$RESULT_FILE"
     ;;

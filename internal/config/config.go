@@ -76,6 +76,8 @@ type Whitelist struct {
 	SelfImproveMaxPRsPerDay              int                  `json:"self_improve_max_prs_per_day,omitempty"`
 	SelfImproveMinScore                  float64              `json:"self_improve_min_score,omitempty"`
 	SelfImproveRequireApproval           bool                 `json:"self_improve_require_approval,omitempty"`
+	EnableMeetingVideoScreenshots        bool                 `json:"enable_meeting_video_screenshots,omitempty"`
+	MaxMeetingVideoKeyframes             int                  `json:"max_meeting_video_keyframes,omitempty"`
 	PRCommitAuthor                       string               `json:"pr_commit_author,omitempty"`
 	PRCoAuthor                           string               `json:"pr_co_author,omitempty"`
 	PRReviewers                          []string             `json:"pr_reviewers,omitempty"`
@@ -232,6 +234,11 @@ func (w *Whitelist) Validate() error {
 	}
 	if w.RawMediaRetentionDays <= 0 {
 		w.RawMediaRetentionDays = 30
+	}
+	if w.MaxMeetingVideoKeyframes <= 0 {
+		w.MaxMeetingVideoKeyframes = 12
+	} else if w.MaxMeetingVideoKeyframes > 24 {
+		w.MaxMeetingVideoKeyframes = 24
 	}
 	w.UnscheduledAudioMode = strings.ToLower(strings.TrimSpace(w.UnscheduledAudioMode))
 	if w.UnscheduledAudioMode == "" {

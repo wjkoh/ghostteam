@@ -395,6 +395,35 @@ func (c *Client) UploadMediaToGeminiFiles(ctx context.Context, displayName, mime
 	return uri, nil
 }
 
+// FilePart represents a GCS/Gemini fileData attachment with an optional text caption.
+type FilePart struct {
+	MimeType string
+	FileURI  string
+	Caption  string
+}
+
+// GenerateWithFiles invokes Gemini with a text prompt plus one or more fileData parts.
+func (c *Client) GenerateWithFiles(ctx context.Context, model, systemPrompt, userPrompt string, files []FilePart, jsonMode bool) (string, error) {
+	extra := make([]map[string]any, 0, len(files)*2)
+	for _, f := range files {
+		uri := strings.TrimSpace(f.FileURI)
+		mime := strings.TrimSpace(f.MimeType)
+		if uri == "" || mime == "" {
+			continue
+		}
+		if capText := strings.TrimSpace(f.Caption); capText != "" {
+			extra = append(extra, map[string]any{"text": capText})
+		}
+		extra = append(extra, map[string]any{
+			"fileData": map[string]any{
+				"mimeType": mime,
+				"fileUri":  uri,
+			},
+		})
+	}
+	return c.generateWithParts(ctx, model, "", systemPrompt, userPrompt, extra, jsonMode)
+}
+
 func (c *Client) generateWithMedia(
 	ctx context.Context,
 	model string,
@@ -406,6 +435,36 @@ func (c *Client) generateWithMedia(
 	fileURI string,
 	jsonMode bool,
 ) (string, error) {
+	var extra []map[string]any
+	if strings.TrimSpace(mediaMime) != "" {
+		if strings.TrimSpace(fileURI) != "" {
+			extra = append(extra, map[string]any{
+				"fileData": map[string]any{
+					"mimeType": strings.TrimSpace(mediaMime),
+					"fileUri":  strings.TrimSpace(fileURI),
+				},
+			})
+		} else if len(inlineBytes) > 0 {
+			extra = append(extra, map[string]any{
+				"inlineData": map[string]any{
+					"mimeType": strings.TrimSpace(mediaMime),
+					"data":     base64.StdEncoding.EncodeToString(inlineBytes),
+				},
+			})
+		}
+	}
+	return c.generateWithParts(ctx, model, thinkingLevel, systemPrompt, userPrompt, extra, jsonMode)
+}
+
+func (c *Client) generateWithParts(
+	ctx context.Context,
+	model string,
+	thinkingLevel string,
+	systemPrompt string,
+	userPrompt string,
+	extraParts []map[string]any,
+	jsonMode bool,
+) (string, error) {
 	cfg := c.cfg.Normalized()
 	if !cfg.Enabled() {
 		return "", ErrNotConfigured
@@ -415,24 +474,9 @@ func (c *Client) generateWithMedia(
 		model = cfg.NeonModel
 	}
 
-	parts := []map[string]any{{"text": userPrompt}}
-	if strings.TrimSpace(mediaMime) != "" {
-		if strings.TrimSpace(fileURI) != "" {
-			parts = append(parts, map[string]any{
-				"fileData": map[string]any{
-					"mimeType": strings.TrimSpace(mediaMime),
-					"fileUri":  strings.TrimSpace(fileURI),
-				},
-			})
-		} else if len(inlineBytes) > 0 {
-			parts = append(parts, map[string]any{
-				"inlineData": map[string]any{
-					"mimeType": strings.TrimSpace(mediaMime),
-					"data":     base64.StdEncoding.EncodeToString(inlineBytes),
-				},
-			})
-		}
-	}
+	parts := make([]map[string]any, 0, 1+len(extraParts))
+	parts = append(parts, map[string]any{"text": userPrompt})
+	parts = append(parts, extraParts...)
 
 	genCfg := map[string]any{}
 	if supportsThinkingLevel(model) {
