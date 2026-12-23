@@ -660,6 +660,7 @@ def preclone_workspace(payload: dict) -> str:
     repo_slug = str(payload.get("repo", "")).strip().strip("/")
     branch = str(payload.get("branch", "")).strip()
     mode = str(payload.get("mode", "")).strip()
+    submode = str(payload.get("submode", "")).strip()
     token = os.environ.get("GITHUB_TOKEN", "").strip()
 
     if branch and (not SAFE_BRANCH_RE.match(branch) or branch.startswith("-") or ".." in branch):
@@ -671,11 +672,14 @@ def preclone_workspace(payload: dict) -> str:
     if not repo_url.startswith("https://"):
         return ""
 
+    is_rebase = submode == "auto_rebase"
     clone_cmd = ["git"]
     if token:
         auth_b64 = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
         clone_cmd += ["-c", f"http.extraHeader=Authorization: Basic {auth_b64}"]
-    clone_cmd += ["clone", "--depth", "1"]
+    clone_cmd += ["clone"]
+    if not is_rebase:
+        clone_cmd += ["--depth", "1"]
     if branch and mode == "self_improve_pr_fix":
         clone_cmd += ["--branch", branch]
     clone_cmd += ["--", repo_url, str(repo_dir)]
@@ -691,6 +695,8 @@ def preclone_workspace(payload: dict) -> str:
             subprocess.run(["git", "config", "user.email", author_email], cwd=str(repo_dir), check=True, timeout=15)
         install_pre_push_hook(repo_dir)
         notes = [f"Pre-cloned repository into /workspace/repo on branch `{branch or 'default'}`."]
+        if is_rebase:
+            notes.append("Full git history and origin/main are already available for rebase; do NOT run git fetch --unshallow.")
         if author_name and author_email:
             notes.append(f"Pre-configured git author `{author_name} <{author_email}>`.")
         notes.append("Do NOT run git clone or git checkout -b again; start inspecting and editing directly.")

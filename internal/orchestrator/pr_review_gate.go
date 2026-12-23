@@ -23,6 +23,7 @@ const (
 	prReviewFixWaitMax           = 25 * time.Minute
 	prReviewMaxFixRounds         = 2
 	prReviewMaxHumanFixRounds    = 8
+	prReviewMaxRebaseRetries     = 1
 	prReviewMaxSpendUSD          = 25.00
 	prReviewBlindRoundEstUSD     = 0.15
 	prReviewWorkerDispatchEstUSD = 0.45
@@ -61,6 +62,7 @@ type trackedPRReview struct {
 	HumanFixRounds      int       `json:"human_fix_rounds,omitempty"`
 	LastHumanFeedbackAt time.Time `json:"last_human_feedback_at,omitempty"`
 	LastRebasedSHA      string    `json:"last_rebased_sha,omitempty"`
+	RebaseRetries       int       `json:"rebase_retries,omitempty"`
 	EstimatedSpendUSD   float64   `json:"estimated_spend_usd,omitempty"`
 	SpendCapNotified    bool      `json:"spend_cap_notified,omitempty"`
 	LastReviewedSHA     string    `json:"last_reviewed_sha,omitempty"`
@@ -1149,6 +1151,23 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 			}
 			// Clear timed-out worker marker without closing a human-reviewed PR.
 			item.FixDispatchedAt = time.Time{}
+			if strings.EqualFold(snap.MergeableState, "dirty") && item.LastRebasedSHA == snap.HeadSHA {
+				if item.RebaseRetries < prReviewMaxRebaseRetries {
+					item.RebaseRetries++
+					item.LastRebasedSHA = ""
+					return true, true
+				}
+				snap.Body = o.updatePRStatusBlock(ctx, *item, snap, PRMergeStatus{
+					Verdict:    "🟡 Auto-Rebase Needs Human Attention",
+					HeadSHA:    snap.HeadSHA,
+					CIStatus:   snap.CIStatus,
+					CISummary:  snap.CISummary,
+					Scores:     item.LastScores,
+					PreviewURL: item.PreviewURL,
+					UpdatedAt:  now,
+				})
+				return true, true
+			}
 			return true, false
 		}
 		if snap.HeadSHA != item.LastSeenSHA {
@@ -1163,6 +1182,7 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 		}
 		item.LastReviewedSHA = snap.HeadSHA
 		item.FixDispatchedAt = time.Time{}
+		item.RebaseRetries = 0
 		item.ReadyForHumanAt = now.UTC()
 		shortSHA := snap.HeadSHA
 		if len(shortSHA) > 7 {
@@ -1387,8 +1407,8 @@ func (o *Orchestrator) dispatchPRRebase(ctx context.Context, item trackedPRRevie
 	objective := fmt.Sprintf(
 		"Rebase open GitHub Pull Request #%d (%s) in repository %s on branch %s onto latest origin/main to resolve merge conflicts.\n"+
 			"Steps:\n"+
-			"1) Inside /workspace/repo on branch %s, run git fetch origin main and git rebase origin/main, resolving any conflicts cleanly without dropping PR behavior.\n"+
-			"2) Run gofmt, go vet ./..., and go test -race -count=1 ./... (or the repo's native test suite) until all checks pass.\n"+
+			"1) Inside /workspace/repo on branch %s, if git rev-parse --is-shallow-repository is true run git fetch --unshallow origin; then run git fetch origin main and git rebase origin/main, resolving any conflicts cleanly without dropping PR behavior.\n"+
+			"2) Run gofmt, go vet ./..., and targeted fast verification (e.g. go test -race -count=1 on touched packages or go test -race -short -count=1 ./...; avoid redundant slow full-repo browser E2E suites because GitHub CI runs the full matrix) until checks pass.\n"+
 			"3) Push cleanly with git push --force-with-lease origin %s.\n"+
 			"4) Use native github_pr (action='comment') on PR #%d with heading `### 🔀 Auto-Rebase Complete` summarizing conflict resolution and passing verification.\n\n%s",
 		item.PRNumber, snap.URL, item.Repo, item.Branch, item.Branch, item.Branch, item.PRNumber, o.prAuthorshipAndBodyRules(),
@@ -1400,7 +1420,7 @@ func (o *Orchestrator) dispatchPRRebase(ctx context.Context, item trackedPRRevie
 		"pr_number": item.PRNumber,
 		"mode":      "self_improve_pr_fix",
 		"submode":   "auto_rebase",
-		"max_turns": 12,
+		"max_turns": 25,
 	}
 	if authorName != "" && authorEmail != "" {
 		payloadMap["git_author_name"] = authorName

@@ -1101,3 +1101,92 @@ func TestCleanTelegramSnippetStripsRawMarkdown(t *testing.T) {
 		t.Fatalf("expected clean prose preserved, got %q", got2)
 	}
 }
+
+func TestPRReviewGateAutoRebaseBudgetAndTimeoutRetry(t *testing.T) {
+	wl, err := config.LoadWhitelist(filepath.Join("..", "..", "examples", "whitelist.example.json"))
+	if err != nil {
+		t.Fatalf("LoadWhitelist: %v", err)
+	}
+	wl.SelfImproveRepos = []string{"acme/ghostteam"}
+	wl.PRReviewers = []string{"reviewer_alice"}
+	st, err := store.Open(filepath.Join(t.TempDir(), "pr_rebase_retry.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	queue := []trackedPRReview{{
+		Repo:            "acme/ghostteam",
+		Owner:           "acme",
+		RepoName:        "ghostteam",
+		PRNumber:        34,
+		PRURL:           "https://github.com/acme/ghostteam/pull/34",
+		Branch:          "agent/dev-34",
+		Stage:           "awaiting_human",
+		ReadyForHumanAt: t0,
+		LastReviewedSHA: "sha_dirty_1",
+	}}
+	b, _ := json.Marshal(queue)
+	_ = st.SetRuntimeValue(context.Background(), prReviewGateQueueKey, string(b))
+
+	gh := &fakePRGitHubWithBodyUpdater{
+		fakePRGitHub: &fakePRGitHub{
+			snap: builder.PRSnapshot{
+				Owner:          "acme",
+				Repo:           "ghostteam",
+				Number:         34,
+				URL:            "https://github.com/acme/ghostteam/pull/34",
+				State:          "open",
+				MergeableState: "dirty",
+				UpdatedAt:      t0,
+				Author:         "acme-agent-team[bot]",
+				HeadRef:        "agent/dev-34",
+				HeadSHA:        "sha_dirty_1",
+				CIStatus:       "success",
+			},
+		},
+	}
+	cr := &fakeCloudRunFeedbackAndBackup{results: make(map[string][]byte)}
+	orch := New(Dependencies{
+		Whitelist:  wl,
+		Store:      st,
+		Policy:     policy.New(wl, st),
+		Telegram:   &fakeTG{pol: policy.New(wl, st), store: st},
+		CloudRun:   cr,
+		PRGitHub:   gh,
+		PRReviewer: &fakePRReviewPanel{},
+	})
+
+	ctx := context.Background()
+	// 1. Initial dirty state dispatches auto_rebase with max_turns=25.
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(1*time.Minute)); n != 1 {
+		t.Fatalf("expected initial auto-rebase dispatch, got %d", n)
+	}
+	if len(cr.dispatched) != 1 || !strings.Contains(cr.dispatched[0].PayloadJSON, `"max_turns":25`) {
+		t.Fatalf("expected auto_rebase dispatch with max_turns=25, got %+v", cr.dispatched)
+	}
+
+	// 2. Worker times out after prReviewFixWaitMax without pushing -> clears LastRebasedSHA for one retry.
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(30*time.Minute)); n != 1 {
+		t.Fatalf("expected timeout recovery work item, got %d", n)
+	}
+	// Next tick dispatches the retry.
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(31*time.Minute)); n != 1 {
+		t.Fatalf("expected retry auto-rebase dispatch, got %d", n)
+	}
+	if len(cr.dispatched) != 2 {
+		t.Fatalf("expected 2 total auto-rebase dispatches after retry, got %d", len(cr.dispatched))
+	}
+
+	// 3. Second worker also times out -> surfaces Auto-Rebase Needs Human Attention and stops retrying.
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(60*time.Minute)); n != 1 {
+		t.Fatalf("expected exhausted retry status update, got %d", n)
+	}
+	if !strings.Contains(gh.snap.Body, "Auto-Rebase Needs Human Attention") {
+		t.Fatalf("expected human attention verdict in PR body, got:\n%s", gh.snap.Body)
+	}
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(65*time.Minute)); n != 0 || len(cr.dispatched) != 2 {
+		t.Fatalf("expected no further auto-rebase retries after cap, got n=%d dispatched=%d", n, len(cr.dispatched))
+	}
+}

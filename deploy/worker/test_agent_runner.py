@@ -300,6 +300,45 @@ class TestPrePushLeakGuard(unittest.TestCase):
         # Second pass is idempotent.
         self.assertEqual(agent_runner.compact_history_tool_outputs(contents, keep_recent_turns=2, max_field_chars=600), 0)
 
+    def test_preclone_workspace_auto_rebase_omits_shallow_depth(self):
+        captured = []
+        orig_run = agent_runner.subprocess.run
+        orig_ws = agent_runner.WORKSPACE
+        orig_hook = agent_runner.install_pre_push_hook
+
+        def fake_run(cmd, *args, **kwargs):
+            captured.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agent_runner.WORKSPACE = pathlib.Path(tmp).resolve()
+            agent_runner.subprocess.run = fake_run
+            agent_runner.install_pre_push_hook = lambda _dir: None
+            try:
+                note = agent_runner.preclone_workspace({
+                    "repo": "acme/demo",
+                    "branch": "agent/pr-34",
+                    "mode": "self_improve_pr_fix",
+                    "submode": "auto_rebase",
+                })
+                self.assertTrue(captured, "expected git clone command")
+                self.assertNotIn("--depth", captured[0])
+                self.assertIn("--branch", captured[0])
+                self.assertIn("Full git history", note)
+
+                captured.clear()
+                agent_runner.preclone_workspace({
+                    "repo": "acme/demo",
+                    "branch": "agent/pr-34",
+                    "mode": "self_improve_pr_fix",
+                    "submode": "human_feedback",
+                })
+                self.assertIn("--depth", captured[0])
+            finally:
+                agent_runner.WORKSPACE = orig_ws
+                agent_runner.subprocess.run = orig_run
+                agent_runner.install_pre_push_hook = orig_hook
+
 
 if __name__ == "__main__":
     unittest.main()
