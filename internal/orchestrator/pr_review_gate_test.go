@@ -1189,4 +1189,19 @@ func TestPRReviewGateAutoRebaseBudgetAndTimeoutRetry(t *testing.T) {
 	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(65*time.Minute)); n != 0 || len(cr.dispatched) != 2 {
 		t.Fatalf("expected no further auto-rebase retries after cap, got n=%d dispatched=%d", n, len(cr.dispatched))
 	}
+
+	// 4. Manual rebase push lands after FixDispatchedAt cleared -> waits for pending CI, then restores green GOLD banner.
+	gh.snap.HeadSHA = "sha_manual_rebased"
+	gh.snap.MergeableState = "clean"
+	gh.snap.CIStatus = "pending"
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(70*time.Minute)); n != 0 {
+		t.Fatalf("expected reconciliation to wait while manual push CI is pending, got %d", n)
+	}
+	gh.snap.CIStatus = "success"
+	if n := orch.ReconcileOpenPRReviews(ctx, t0.Add(75*time.Minute)); n != 1 {
+		t.Fatalf("expected manual follow-up push verified once CI passed, got %d", n)
+	}
+	if !strings.Contains(gh.snap.Body, "GOLD: Follow-Up Push Verified") {
+		t.Fatalf("expected green GOLD follow-up banner in PR body, got:\n%s", gh.snap.Body)
+	}
 }

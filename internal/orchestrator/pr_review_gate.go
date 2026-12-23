@@ -1143,8 +1143,10 @@ func (o *Orchestrator) collectNewHumanFeedback(snap builder.PRSnapshot, after ti
 }
 
 func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *trackedPRReview, snap builder.PRSnapshot, now time.Time, primaryAdminID int64) (keep bool, didWork bool) {
-	// 1. If a human-feedback fix or auto-rebase worker is in flight, wait for a new HeadSHA and CI completion.
-	if !item.FixDispatchedAt.IsZero() {
+	// 1. If a worker is in flight OR a manual/late follow-up push landed while awaiting human merge,
+	// wait for CI completion, then refresh preview, status banner, and ready-to-merge label.
+	hasNewFollowUpSHA := snap.HeadSHA != "" && item.LastReviewedSHA != "" && snap.HeadSHA != item.LastReviewedSHA
+	if !item.FixDispatchedAt.IsZero() || hasNewFollowUpSHA {
 		if snap.HeadSHA == item.LastReviewedSHA {
 			if now.Sub(item.FixDispatchedAt) < prReviewFixWaitMax {
 				return true, false
@@ -1174,7 +1176,11 @@ func (o *Orchestrator) reconcileAwaitingHumanPR(ctx context.Context, item *track
 			item.LastSeenSHA = snap.HeadSHA
 			item.LastSHASeenAt = now.UTC()
 		}
-		if snap.CIStatus == "pending" && now.Sub(item.FixDispatchedAt) < prReviewCIWaitMax {
+		waitSince := item.FixDispatchedAt
+		if waitSince.IsZero() {
+			waitSince = item.LastSHASeenAt
+		}
+		if snap.CIStatus == "pending" && !waitSince.IsZero() && now.Sub(waitSince) < prReviewCIWaitMax {
 			return true, false
 		}
 		if snap.CIStatus == "none" && !item.LastSHASeenAt.IsZero() && now.Sub(item.LastSHASeenAt) < prReviewCIRegisterWait {
